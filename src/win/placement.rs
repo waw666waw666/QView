@@ -4,8 +4,8 @@
 
 use qlite::{
     file_managers::{self, Switches},
-    placement::{cascade, place, place_centered, Monitor, CASCADE_STEP},
-    settings::{self, WinSize, WindowRect},
+    placement::{cascade, place, place_for_ui, resize_centered, Monitor, CASCADE_STEP},
+    settings::{self, UiSettings, WindowRect},
 };
 use windows::Win32::{
     Foundation::{BOOL, HWND, LPARAM, RECT, TRUE},
@@ -46,10 +46,36 @@ pub fn initial_rect(saved: Option<WindowRect>) -> WindowRect {
     unsafe { place(saved, explorer_rect(), &monitors()) }
 }
 
-/// Where a fresh QView popup opens: dead-center on the active monitor (matching QuickLook)
-/// sized to `preset`, or restoring `saved` when still grabbable on screen.
-pub fn initial_rect_for(saved: Option<WindowRect>, preset: WinSize) -> WindowRect {
-    unsafe { place_centered(saved, preset.dimensions(), explorer_rect(), &monitors()) }
+/// Where a fresh QView popup opens: restores `saved` when `ui.remember_window_size` is true
+/// and `saved` is still grabbable on screen, otherwise opens dead-center on the active
+/// monitor sized to `ui.effective_dimensions()`.
+pub fn initial_rect_for(saved: Option<WindowRect>, ui: &UiSettings) -> WindowRect {
+    unsafe { place_for_ui(saved, ui, explorer_rect(), &monitors()) }
+}
+
+/// Smoothly resizes `hwnd` to `logical_size` (scaled for its current monitor) while preserving
+/// its current center point and clamping inside that monitor's work area. No-op when minimized
+/// or maximized.
+pub fn resize_to(hwnd: HWND, logical_size: (i32, i32)) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            return;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return;
+        }
+        let next = resize_centered(rect_of(r), logical_size, &monitors());
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            next.x,
+            next.y,
+            next.width,
+            next.height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 /// The Explorer window the user pressed Space in: the foreground window when the Viewer

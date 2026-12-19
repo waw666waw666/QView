@@ -495,7 +495,10 @@ fn every_setting_round_trips_through_its_edit() {
         toolbar_pos: qlite::settings::ToolbarPos::BottomCenter,
         toc_side: qlite::settings::TocSide::Right,
         settings_pos: qlite::settings::SettingsPos::BottomRight,
-        win_size: qlite::settings::WinSize::Compact,
+        win_size: qlite::settings::WinSize::Custom,
+        custom_width: 1240,
+        custom_height: 820,
+        remember_window_size: false,
         show_labels: true,
         img_auto_hide_bar: true,
         toc_visible: false,
@@ -843,7 +846,10 @@ fn admin_file_says_why_it_is_ignored() {
 #[test]
 fn ui_settings_default_to_light_classic_and_persist_atomically() {
     use qlite::documents::theme::{Accent, Scheme};
-    use qlite::settings::{ui_edits, SettingsPos, TocSide, ToolbarPos, UiSettings, WinSize, TOC_WIDTH_MAX, TOC_WIDTH_MIN};
+    use qlite::settings::{
+        ui_edits, SettingsPos, TocSide, ToolbarPos, UiSettings, WinSize, TOC_WIDTH_MAX, TOC_WIDTH_MIN,
+        WIN_H_DEFAULT, WIN_W_DEFAULT,
+    };
 
     let def = Settings::default();
     assert_eq!(def.theme, Choice::Light);
@@ -851,9 +857,13 @@ fn ui_settings_default_to_light_classic_and_persist_atomically() {
     assert_eq!(def.ui.accent, Accent::Ink);
     assert_eq!(def.ui.toolbar_pos, ToolbarPos::TopLeft);
     assert_eq!(def.ui.toc_side, TocSide::Left);
-    assert_eq!(def.ui.settings_pos, SettingsPos::BottomLeft);
+    assert_eq!(def.ui.settings_pos, SettingsPos::TopRight);
     assert_eq!(def.ui.win_size, WinSize::Standard);
     assert_eq!(def.ui.win_size.dimensions(), (980, 680));
+    assert_eq!(def.ui.custom_width, WIN_W_DEFAULT);
+    assert_eq!(def.ui.custom_height, WIN_H_DEFAULT);
+    assert!(def.ui.remember_window_size);
+    assert_eq!(def.ui.effective_dimensions(), (980, 680));
     assert!(!def.ui.show_labels);
     assert!(!def.ui.img_auto_hide_bar);
     assert!(def.ui.toc_visible);
@@ -870,6 +880,9 @@ fn ui_settings_default_to_light_classic_and_persist_atomically() {
         toc_side: TocSide::Right,
         settings_pos: SettingsPos::TopRight,
         win_size: WinSize::Wide,
+        custom_width: 1120,
+        custom_height: 760,
+        remember_window_size: false,
         show_labels: true,
         img_auto_hide_bar: true,
         toc_visible: false,
@@ -884,6 +897,11 @@ fn ui_settings_default_to_light_classic_and_persist_atomically() {
     assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
     assert_eq!(loaded.settings.ui.scheme, Scheme::LightPaper);
     assert_eq!(loaded.settings.ui.accent, Accent::Pine);
+    assert_eq!(loaded.settings.ui.win_size, WinSize::Wide);
+    assert_eq!(loaded.settings.ui.custom_width, 1120);
+    assert_eq!(loaded.settings.ui.custom_height, 760);
+    assert!(!loaded.settings.ui.remember_window_size);
+    assert_eq!(loaded.settings.ui.effective_dimensions(), (1180, 740));
     assert_eq!(loaded.settings.ui.toc_width, TOC_WIDTH_MAX);
     assert_eq!(loaded.settings.open_context(None).md_filter_ai, false);
     assert_eq!(loaded.settings.open_context(None).docx_exact_mode, false);
@@ -891,4 +909,51 @@ fn ui_settings_default_to_light_classic_and_persist_atomically() {
     // Lower clamp check
     save(&path, &Change::TocWidth(10)).unwrap();
     assert_eq!(load_or_create(&path).settings.ui.toc_width, TOC_WIDTH_MIN);
+}
+
+#[test]
+fn custom_window_size_round_trips_and_clamps_to_bounds() {
+    use qlite::settings::{ui_edits, UiSettings, WinSize, WIN_H_DEFAULT, WIN_H_MAX, WIN_H_MIN, WIN_W_DEFAULT, WIN_W_MAX, WIN_W_MIN};
+
+    let dir = TempDir::new("ui_custom_win_size");
+    let path = dir.path().join("settings.toml");
+
+    // Custom dimensions persist and drive effective_dimensions().
+    let mut draft = UiSettings::default();
+    draft.win_size = WinSize::Custom;
+    draft.custom_width = 1320;
+    draft.custom_height = 840;
+    draft.remember_window_size = false;
+    save_edits(&path, &ui_edits(&draft)).unwrap();
+
+    let loaded = load_or_create(&path);
+    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+    assert_eq!(loaded.settings.ui.win_size, WinSize::Custom);
+    assert_eq!(loaded.settings.ui.custom_width, 1320);
+    assert_eq!(loaded.settings.ui.custom_height, 840);
+    assert!(!loaded.settings.ui.remember_window_size);
+    assert_eq!(loaded.settings.ui.effective_dimensions(), (1320, 840));
+
+    // Upper clamp on write + read.
+    draft.custom_width = 9999;
+    draft.custom_height = 5555;
+    save_edits(&path, &ui_edits(&draft)).unwrap();
+    let hi = load_or_create(&path);
+    assert!(hi.problems.is_empty(), "{:?}", hi.problems);
+    assert_eq!(hi.settings.ui.effective_dimensions(), (WIN_W_MAX, WIN_H_MAX));
+
+    // Lower clamp on parse.
+    let lo = Settings::parse("[ui]\nwin_size = \"custom\"\ncustom_width = 100\ncustom_height = 50\n");
+    assert!(lo.problems.is_empty(), "{:?}", lo.problems);
+    assert_eq!(lo.settings.ui.custom_width, WIN_W_MIN);
+    assert_eq!(lo.settings.ui.custom_height, WIN_H_MIN);
+    assert_eq!(lo.settings.ui.effective_dimensions(), (WIN_W_MIN, WIN_H_MIN));
+
+    // Non-positive or malformed values fall back to defaults and report problems.
+    let bad = Settings::parse("[ui]\nwin_size = \"giant\"\ncustom_width = 0\ncustom_height = -12\nremember_window_size = maybe\n");
+    assert_eq!(bad.problems.len(), 4, "{:?}", bad.problems);
+    assert_eq!(bad.settings.ui.win_size, WinSize::Standard);
+    assert_eq!(bad.settings.ui.custom_width, WIN_W_DEFAULT);
+    assert_eq!(bad.settings.ui.custom_height, WIN_H_DEFAULT);
+    assert!(bad.settings.ui.remember_window_size);
 }

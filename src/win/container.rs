@@ -56,8 +56,8 @@ use windows::{
         Storage::FileSystem::{
             FileAttributeTagInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, GetFileType,
             GetFinalPathNameByHandleW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_TYPE_DISK,
-            GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_DOS, VOLUME_NAME_NONE,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+            FILE_TYPE_DISK, GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_DOS, VOLUME_NAME_NONE,
         },
         System::{
             Com::CoTaskMemFree,
@@ -495,6 +495,9 @@ pub fn serve(r: &FileRequest) -> Option<isize> {
                 return None;
             }
             let anchor = if r.anchor != 0 { take_anchor(viewer, r.anchor) } else { None };
+            let anchor_dir = anchor
+                .as_ref()
+                .and_then(|(f, p)| f.metadata().is_ok_and(|m| m.is_dir()).then_some(p.as_path()));
             let file = match decide(r.kind, r, anchor.as_ref()) {
                 Grant::AskUser { from } => {
                     let (ask, servers) = handover::parse_allow_servers(&r.text)?;
@@ -502,11 +505,9 @@ pub fn serve(r: &FileRequest) -> Option<isize> {
                 }
                 Grant::Refuse(why) => return refused(r, why.reason()),
                 // Either kind: what the file rule grants, and if that can't be opened, the folder.
-                granted if r.kind == FileKind::Any => carry_out(granted).or_else(|| match decide(FileKind::Folder, r, anchor.as_ref()) {
-                    Grant::Open(folder) => open_shared(&folder).ok(),
-                    _ => None,
-                }),
-                granted => carry_out(granted),
+                granted if r.kind == FileKind::Any => carry_out(granted, anchor_dir)
+                    .or_else(|| carry_out(decide(FileKind::Folder, r, anchor.as_ref()), anchor_dir)),
+                granted => carry_out(granted, anchor_dir),
             };
             let Some(file) = file else { return refused(r, "not there, or not opened") };
             let mut theirs = HANDLE::default();
@@ -563,8 +564,9 @@ fn plain(path: &str) -> String {
 /// handle, and where it really is).
 fn decide(kind: FileKind, r: &FileRequest, anchor: Option<&(File, PathBuf)>) -> Grant {
     let real = anchor.map(|(file, path)| {
-        // Whether it is a folder matters only to a folder request: one call saved otherwise.
-        let is_dir = matches!(kind, FileKind::Folder | FileKind::Any) && file.metadata().is_ok_and(|m| m.is_dir());
+        // Whether it is a folder matters when a folder anchor grants its child files, folders or pictures.
+        let is_dir = matches!(kind, FileKind::File | FileKind::Folder | FileKind::Any | FileKind::Picture)
+            && file.metadata().is_ok_and(|m| m.is_dir());
         (path.to_string_lossy(), is_dir)
     });
     let anchor = real.as_ref().map(|(real, is_dir)| Anchor { real, is_dir: *is_dir });
@@ -573,10 +575,11 @@ fn decide(kind: FileKind, r: &FileRequest, anchor: Option<&(File, PathBuf)>) -> 
 }
 
 /// Opens what a grant allows (never asks the user).
-fn carry_out(granted: Grant) -> Option<File> {
+fn carry_out(granted: Grant, anchor_dir: Option<&Path>) -> Option<File> {
     match granted {
         Grant::Open(path) => open_shared(&path).ok(),
-        Grant::OpenBeside(path) => open_beside(&path),
+        Grant::OpenBeside(path) => open_beside(&path, anchor_dir),
+        Grant::OpenDirBeside(path) => open_beside_dir(&path, anchor_dir),
         Grant::Picture { from, link } => open_picture(&from, &link),
         Grant::AskUser { .. } | Grant::Refuse(_) => None,
     }
@@ -598,20 +601,58 @@ fn refused(r: &FileRequest, why: &str) -> Option<isize> {
     None
 }
 
-/// Opens a file beside an anchor, refusing a symbolic link or junction (it could lead to
-/// another computer, which Windows would sign in to). Other reparse points, like OneDrive's,
-/// are files.
-fn open_beside(path: &Path) -> Option<File> {
+/// True if `path` is a symbolic link or directory junction (a name-surrogate reparse point).
+/// Other reparse points, like OneDrive placeholders, return `Some(false)`.
+fn is_name_surrogate(path: &Path) -> Option<bool> {
     const NAME_SURROGATE: u32 = 0x2000_0000;
-    let probe = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path).ok()?;
+    let probe = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .ok()?;
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
     let size = std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32;
     unsafe { GetFileInformationByHandleEx(HANDLE(probe.as_raw_handle()), FileAttributeTagInfo, std::ptr::from_mut(&mut tag).cast(), size) }.ok()?;
-    if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && tag.ReparseTag & NAME_SURROGATE != 0 {
+    Some(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && tag.ReparseTag & NAME_SURROGATE != 0)
+}
+
+/// Verifies that `path` (and every intermediate folder below `anchor_dir`, when applicable) has
+/// no symbolic links or junctions.
+fn no_surrogate_steps(path: &Path, anchor_dir: Option<&Path>) -> bool {
+    if let Some(base) = anchor_dir {
+        if let Ok(rel) = path.strip_prefix(base) {
+            let mut cur = base.to_path_buf();
+            let mut checked = false;
+            for comp in rel.components() {
+                cur.push(comp);
+                if is_name_surrogate(&cur) != Some(false) {
+                    return false;
+                }
+                checked = true;
+            }
+            if checked {
+                return true;
+            }
+        }
+    }
+    is_name_surrogate(path) == Some(false)
+}
+
+/// Opens a file beside or under an anchor, refusing symbolic links or junctions (they could
+/// lead to another computer, which Windows would sign in to).
+fn open_beside(path: &Path, anchor_dir: Option<&Path>) -> Option<File> {
+    if !no_surrogate_steps(path, anchor_dir) {
         return None;
     }
-    drop(probe);
     File::open(path).ok()
+}
+
+/// Opens a subfolder below a folder anchor, refusing symbolic links or junctions along the way.
+fn open_beside_dir(path: &Path, anchor_dir: Option<&Path>) -> Option<File> {
+    if !no_surrogate_steps(path, anchor_dir) {
+        return None;
+    }
+    open_shared(path).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_dir()))
 }
 
 fn allowed_for(from: &Path) -> Vec<String> {
@@ -921,7 +962,7 @@ fn open_given(path: &Path, want: Want<'_>) -> io::Result<File> {
         },
         Want::Picture(from) => match by_name() {
             Some(f) => Ok(f),
-            None => ask_file(FileKind::Picture, given(from), path),
+            None => ask_file(FileKind::Picture, given(from).or_else(|| anchor_near(FileKind::Picture, from)), path),
         },
     }
 }

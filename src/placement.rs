@@ -4,7 +4,7 @@
 //! All rectangles are outer window rectangles in physical screen pixels, as a
 //! per-monitor-DPI-aware process sees them.
 
-use crate::settings::WindowRect;
+use crate::settings::{UiSettings, WindowRect};
 
 /// The Preview's first-run size at 100% scaling; multiplied by the monitor's scale.
 pub const DEFAULT_SIZE: (i32, i32) = (1100, 800);
@@ -66,6 +66,47 @@ pub fn place_centered(
     WindowRect {
         x: work.x + (work.width - width) / 2,
         y: work.y + (work.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+/// Where the Preview opens for `ui` settings: restores `saved` when `ui.remember_window_size`
+/// is true and `saved` is still grabbable on screen, otherwise centers on the target monitor
+/// at `ui.effective_dimensions()`.
+pub fn place_for_ui(
+    saved: Option<WindowRect>,
+    ui: &UiSettings,
+    explorer: Option<WindowRect>,
+    monitors: &[Monitor],
+) -> WindowRect {
+    let saved = if ui.remember_window_size { saved } else { None };
+    place_centered(saved, ui.effective_dimensions(), explorer, monitors)
+}
+
+/// Resizes an open window `current` to logical `size` (scaled for the monitor holding most
+/// of `current`) while keeping its center point unchanged and clamping strictly inside that
+/// monitor's work area.
+pub fn resize_centered(
+    current: WindowRect,
+    size: (i32, i32),
+    monitors: &[Monitor],
+) -> WindowRect {
+    let cx = current.x + current.width / 2;
+    let cy = current.y + current.height / 2;
+    let Some(monitor) = target_monitor(Some(current), monitors) else {
+        let width = size.0.max(1);
+        let height = size.1.max(1);
+        return WindowRect { x: cx - width / 2, y: cy - height / 2, width, height };
+    };
+    let work = monitor.work;
+    let width = ((size.0 as f32 * monitor.scale).round() as i32).clamp(1, work.width.max(1));
+    let height = ((size.1 as f32 * monitor.scale).round() as i32).clamp(1, work.height.max(1));
+    let max_x = work.x + (work.width - width).max(0);
+    let max_y = work.y + (work.height - height).max(0);
+    WindowRect {
+        x: (cx - width / 2).clamp(work.x, max_x),
+        y: (cy - height / 2).clamp(work.y, max_y),
         width,
         height,
     }
@@ -206,5 +247,55 @@ mod tests {
 
         // Empty monitor list returns preset size at origin.
         assert_eq!(place_centered(None, (980, 680), None, &[]), r(0, 0, 980, 680));
+    }
+
+    #[test]
+    fn place_for_ui_honors_remember_window_size_and_custom_dimensions() {
+        use crate::settings::WinSize;
+
+        let saved = r(120, 80, 900, 620);
+        let mut ui = UiSettings::default();
+        ui.win_size = WinSize::Custom;
+        ui.custom_width = 1280;
+        ui.custom_height = 820;
+
+        // remember_window_size = true keeps grabbable saved rect.
+        ui.remember_window_size = true;
+        assert_eq!(place_for_ui(Some(saved), &ui, None, &[primary()]), saved);
+
+        // No saved rect uses custom dimensions centered on work area.
+        assert_eq!(
+            place_for_ui(None, &ui, None, &[primary()]),
+            r((1920 - 1280) / 2, (1040 - 820) / 2, 1280, 820)
+        );
+
+        // remember_window_size = false ignores saved rect and centers custom dimensions.
+        ui.remember_window_size = false;
+        assert_eq!(
+            place_for_ui(Some(saved), &ui, None, &[primary()]),
+            r((1920 - 1280) / 2, (1040 - 820) / 2, 1280, 820)
+        );
+    }
+
+    #[test]
+    fn resize_centered_preserves_center_scales_and_clamps_to_work_area() {
+        // Center (600, 500) preserved when resized from 800x600 to 1000x700.
+        let cur = r(200, 200, 800, 600);
+        assert_eq!(resize_centered(cur, (1000, 700), &[primary()]), r(100, 150, 1000, 700));
+
+        // Near top-left corner: growing clamps into work area instead of going negative.
+        let corner = r(20, 20, 500, 400);
+        assert_eq!(resize_centered(corner, (980, 680), &[primary()]), r(0, 0, 980, 680));
+
+        // Near bottom-right corner: growing clamps inside work area above taskbar.
+        let br = r(1400, 600, 500, 400);
+        assert_eq!(resize_centered(br, (1000, 700), &[primary()]), r(920, 340, 1000, 700));
+
+        // On 150% secondary monitor: logical 1000x600 -> physical 1500x900 around center (3200, 700).
+        let on_second = r(2800, 400, 800, 600);
+        assert_eq!(
+            resize_centered(on_second, (1000, 600), &[primary(), second()]),
+            r(3200 - 750, 700 - 450, 1500, 900)
+        );
     }
 }

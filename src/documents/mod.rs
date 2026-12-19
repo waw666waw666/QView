@@ -347,6 +347,12 @@ pub trait Document {
     fn image_checker(&self) -> bool {
         false
     }
+
+    /// True while a container listing (folder or archive) is showing a drilled-in child preview
+    /// with its own Back button, so an outer listing lets clicks step back one level at a time.
+    fn in_subview(&self) -> bool {
+        false
+    }
 }
 
 /// Settings a document needs when it opens. Filled from the settings file by the Viewer.
@@ -514,6 +520,64 @@ pub fn format_for(path: &Path) -> Option<&'static Format> {
 
 /// Bytes of a file's start read to tell text from anything else.
 const SNIFF_BYTES: usize = 8 * 1024;
+
+/// Bytes of a file's start read to recognize binary formats when the name has no claimed extension.
+const MAGIC_SNIFF_BYTES: usize = 512;
+
+/// Picks a known binary format from the start of an unclaimed file (archives, PDF, common images).
+/// Skips cloud-only files and reads at most [`MAGIC_SNIFF_BYTES`] bytes.
+fn sniff_magic_format(path: &Path) -> Option<&'static Format> {
+    use std::io::Read;
+    let Ok(meta) = file_access::metadata(path) else { return None };
+    if !meta.is_file() || meta.len() == 0 || cloud_only(&meta) {
+        return None;
+    }
+    let Ok(file) = file_access::open(path) else { return None };
+    let mut head = Vec::with_capacity(MAGIC_SNIFF_BYTES);
+    if file.take(MAGIC_SNIFF_BYTES as u64).read_to_end(&mut head).is_err() || head.is_empty() {
+        return None;
+    }
+    let fmt = format_by_magic(&head)?;
+    // `archive::open` delegates non-ISO `.img` files here: avoid recursing back into it.
+    if std::ptr::eq(fmt, &archive::FORMAT) && has_extension(path, "img") {
+        return None;
+    }
+    Some(fmt)
+}
+
+/// Pure magic-header matching for archives, PDF and common images.
+fn format_by_magic(b: &[u8]) -> Option<&'static Format> {
+    // Archives: ZIP (local header, empty EOCD, spanned), CRX, 7z, RAR, GZip, BZip2, XZ.
+    if b.starts_with(b"PK\x03\x04")
+        || b.starts_with(b"PK\x05\x06")
+        || b.starts_with(b"PK\x07\x08")
+        || b.starts_with(b"Cr24")
+        || b.starts_with(&[b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C])
+        || b.starts_with(b"Rar!\x1A\x07")
+        || b.starts_with(&[0x1F, 0x8B])
+        || (b.len() >= 4 && b.starts_with(b"BZh") && matches!(b[3], b'1'..=b'9'))
+        || b.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00])
+    {
+        return Some(&archive::FORMAT);
+    }
+    #[cfg(windows)]
+    if b.starts_with(b"%PDF-") {
+        return Some(&pdf::FORMAT);
+    }
+    // Common raster images: PNG, JPEG, GIF87a/GIF89a, WebP (RIFF....WEBP), BMP (with zero reserved header bytes).
+    let is_webp = b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP";
+    let is_bmp = b.len() >= 14 && b.starts_with(b"BM") && b[6..10] == [0, 0, 0, 0];
+    if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || b.starts_with(&[0xFF, 0xD8, 0xFF])
+        || b.starts_with(b"GIF87a")
+        || b.starts_with(b"GIF89a")
+        || is_webp
+        || is_bmp
+    {
+        return Some(&image::FORMAT);
+    }
+    None
+}
 
 /// True if the start of the file at `path` reads as text. A file that is only in the cloud
 /// (OneDrive and the like) is not read, since reading it would download it.
@@ -695,10 +759,14 @@ pub fn switched_off(name: &str) -> String {
     }
 }
 
-/// What [`open`] shows for a file no format claims: text if its start looks like text, else
-/// the File card. Also for a file whose extension a format shares with unrelated files
-/// (`.db`, `.img`) when its first bytes aren't that format's.
+/// What [`open`] shows for a file no format claims: a known binary format by its header,
+/// else text if its start looks like text, else the File card. Also for a file whose
+/// extension a format shares with unrelated files (`.db`, `.img`) when its first bytes aren't
+/// that format's.
 pub(crate) fn unclaimed(path: &Path, ctx: &OpenContext) -> Box<dyn Document> {
+    if let Some(format) = sniff_magic_format(path) {
+        return hand_off(format, path, ctx).unwrap_or_else(|reason| file_card::open(path, Some(&reason)));
+    }
     if ctx.types.is_on("text") && sniffs_as_text(path) {
         (text::FORMAT.open)(path, ctx).unwrap_or_else(|reason| file_card::open(path, Some(&reason)))
     } else {
@@ -709,4 +777,91 @@ pub(crate) fn unclaimed(path: &Path, ctx: &OpenContext) -> Box<dyn Document> {
 /// True if `path`'s extension is `ext` (case ignored).
 pub(crate) fn has_extension(path: &Path, ext: &str) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+#[cfg(test)]
+mod magic_tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "qlite-doc-magic-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn dot_zip_without_stem_opens_as_zip_and_lists_entries() {
+        let dir = TempDir::new("dotzip");
+        let p = dir.0.join(".zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("inner/hello.txt", opts).unwrap();
+        z.write_all(b"hello from dotzip").unwrap();
+        z.start_file("readme.md", opts).unwrap();
+        z.write_all(b"# dotzip").unwrap();
+        z.finish().unwrap();
+
+        // Keep `extension()` unchanged for leading-dot names like `.bashrc` / `.zip`.
+        assert_eq!(extension(&p), "");
+
+        let ctx = OpenContext { host: Host::INLINE, ..OpenContext::default() };
+        let mut doc = open(&p, &ctx);
+        assert_eq!(doc.kind(), "zip");
+        let frame = doc.view(&Viewport::new(800, 600), &FixedMeasure);
+        let texts = frame.texts();
+        assert!(texts.contains(&"hello.txt"), "zip entry missing: {texts:?}");
+        assert!(texts.contains(&"readme.md"), "zip entry missing: {texts:?}");
+    }
+
+    #[test]
+    fn format_by_magic_detects_archives_pdf_and_images_without_false_text_hits() {
+        assert_eq!(format_by_magic(b"PK\x03\x04rest").map(|f| f.name), Some("zip"));
+        assert_eq!(format_by_magic(b"PK\x05\x06rest").map(|f| f.name), Some("zip"));
+        assert_eq!(format_by_magic(b"PK\x07\x08rest").map(|f| f.name), Some("zip"));
+        assert_eq!(format_by_magic(b"Cr24\x03\x00\x00\x00").map(|f| f.name), Some("zip"));
+        assert_eq!(format_by_magic(&[b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C]).map(|f| f.name), Some("zip"));
+        assert_eq!(format_by_magic(b"Rar!\x1A\x07\x01\x00").map(|f| f.name), Some("zip"));
+        assert_eq!(format_by_magic(&[0x1F, 0x8B, 0x08]).map(|f| f.name), Some("zip"));
+        assert_eq!(format_by_magic(b"BZh91AY&SY").map(|f| f.name), Some("zip"));
+        assert_eq!(format_by_magic(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]).map(|f| f.name), Some("zip"));
+        #[cfg(windows)]
+        assert_eq!(format_by_magic(b"%PDF-1.7\n").map(|f| f.name), Some("pdf"));
+        assert_eq!(format_by_magic(b"\x89PNG\r\n\x1A\n\x00").map(|f| f.name), Some("image"));
+        assert_eq!(format_by_magic(&[0xFF, 0xD8, 0xFF, 0xE0]).map(|f| f.name), Some("image"));
+        assert_eq!(format_by_magic(b"GIF87a").map(|f| f.name), Some("image"));
+        assert_eq!(format_by_magic(b"GIF89a").map(|f| f.name), Some("image"));
+        assert_eq!(format_by_magic(b"RIFF\x12\x00\x00\x00WEBP").map(|f| f.name), Some("image"));
+        assert_eq!(format_by_magic(b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00").map(|f| f.name), Some("image"));
+        // Plain text starting with "BM" or "BZh " must not be misidentified.
+        assert!(format_by_magic(b"BM25 scoring notes\n").is_none());
+        assert!(format_by_magic(b"BZh text line\n").is_none());
+        assert!(format_by_magic(b"export PATH=$PATH\n").is_none());
+    }
+
+    #[test]
+    fn non_iso_img_with_zip_magic_does_not_recurse() {
+        let dir = TempDir::new("img-zip");
+        let p = dir.0.join("fake.img");
+        std::fs::write(&p, b"PK\x03\x04not an iso").unwrap();
+        let doc = open(&p, &OpenContext::default());
+        assert_eq!(doc.kind(), "file-card");
+    }
 }

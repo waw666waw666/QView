@@ -23,7 +23,7 @@ use qlite::{
     documents::{self, file_icons::FileIconKind, select::Kind, theme::{Choice, Scheme}, Document, Nav, Rect, ViewMode, Viewport},
     preview::{PaintKind, Pointer},
     shown::{Pin, ShownFile},
-    settings::{Change, Settings, WinSize, WindowRect},
+    settings::{Change, Settings, UiSettings, WindowRect},
     handover::{self, Unpin, PINNED, PIN_REFUSED, PREVIEW_KEY_CHANGED, RAISE_IF_SHOWING, SHOW_PATH, THEME, UNPINNED, VIEW, VIEWER_MUTEX, VIEWER_WINDOW_CLASS},
 };
 use windows::{
@@ -284,10 +284,10 @@ unsafe fn leave_host(hwnd: HWND) {
         return;
     }
     documents::theme::set_host_colours(None);
-    let (scheme, accent, saved, win_size) = STATE.with(|s| {
-        s.borrow().as_ref().map_or(
-            (Scheme::LightClassic, documents::theme::Accent::Ink, None, WinSize::Standard),
-            |v| (v.settings.ui.scheme, v.settings.ui.accent, v.settings.window, v.settings.ui.win_size),
+    let (scheme, accent, saved, ui_cfg) = STATE.with(|s| {
+        s.borrow().as_ref().map_or_else(
+            || (Scheme::LightClassic, documents::theme::Accent::Ink, None, UiSettings::default()),
+            |v| (v.settings.ui.scheme, v.settings.ui.accent, v.settings.window, v.settings.ui.clone()),
         )
     });
     documents::theme::set_scheme(scheme);
@@ -313,7 +313,7 @@ unsafe fn leave_host(hwnd: HWND) {
         }
         // Opened hosted: where an ordinary Preview would open.
         None => {
-            let at = placement::initial_rect_for(saved, win_size);
+            let at = placement::initial_rect_for(saved, &ui_cfg);
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, at.x, at.y, at.width, at.height, flags);
         }
     }
@@ -419,7 +419,7 @@ pub fn run(args: ViewerArgs, settings: Settings) {
         shown.preview_mut().set_pinned(None);
     }
     let window = settings.window;
-    let win_size = settings.ui.win_size;
+    let ui_cfg = settings.ui.clone();
     let host = args.host.as_deref().map(HostSpec::parse);
     let user_theme = settings.theme;
     let toc_width = settings.ui.toc_width;
@@ -443,7 +443,7 @@ pub fn run(args: ViewerArgs, settings: Settings) {
         })
     });
 
-    unsafe { run_window(&title, window, win_size, host, user_theme) };
+    unsafe { run_window(&title, window, &ui_cfg, host, user_theme) };
 
     // The window is gone: the next Space may start a fresh Viewer right away.
     if let Some(m) = STATE.with(|s| s.borrow_mut().as_mut().and_then(|v| v.mutex.take())) {
@@ -548,6 +548,7 @@ unsafe fn path_message(hwnd: HWND, tag: usize, path: &Path) -> LRESULT {
 fn swap_to(hwnd: HWND, path: &Path) -> bool {
     trace(&format!("swap {}", path.display()));
     let mut was_hidden = false;
+    let mut recenter_ui: Option<UiSettings> = None;
     let swapped = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(v) = s.as_mut() else { return false };
@@ -563,6 +564,8 @@ fn swap_to(hwnd: HWND, path: &Path) -> bool {
         if hosted() {
             // The host owns the frame: no Pin button inside it.
             v.shown.preview_mut().set_pinned(None);
+        } else if was_hidden && !v.settings.ui.remember_window_size {
+            recenter_ui = Some(v.settings.ui.clone());
         }
         if let Some(key) = v.shown.preview().document().view_key() {
             // As last saved: a change in a pinned window or the settings window is sent here.
@@ -576,6 +579,12 @@ fn swap_to(hwnd: HWND, path: &Path) -> bool {
         query_default_app(hwnd);
         unsafe {
             set_title(hwnd);
+            if let Some(ui) = &recenter_ui {
+                if !IsZoomed(hwnd).as_bool() {
+                    let at = placement::off_pinned(placement::initial_rect_for(None, ui), &win_instance::pinned_windows());
+                    let _ = SetWindowPos(hwnd, None, at.x, at.y, at.width, at.height, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
             // The live Preview stays above pinned windows, even one clicked since it opened.
             raise(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
@@ -686,7 +695,7 @@ unsafe fn dismiss(hwnd: HWND) {
     // Placement is remembered as it would be on exit.
     STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
-            if v.shown.remembers_place() && !hosted() {
+            if v.shown.remembers_place() && v.settings.ui.remember_window_size && !hosted() {
                 placement::save(hwnd);
             }
             v.shown.retire();
@@ -936,7 +945,7 @@ extern "system" fn warm_up_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
 unsafe fn run_window(
     title: &str,
     saved: Option<WindowRect>,
-    win_size: WinSize,
+    ui: &UiSettings,
     host: Option<HostSpec>,
     user_theme: Choice,
 ) {
@@ -956,8 +965,8 @@ unsafe fn run_window(
     RegisterClassExW(&wc);
 
     let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-    // QuickLook-style dead-center opening (or saved placement), stepped off pinned windows.
-    let at = placement::off_pinned(placement::initial_rect_for(saved, win_size), &win_instance::pinned_windows());
+    // QuickLook-style dead-center opening (or saved placement when remembered), stepped off pinned windows.
+    let at = placement::off_pinned(placement::initial_rect_for(saved, ui), &win_instance::pinned_windows());
     let Ok(hwnd) = CreateWindowExW(
         // Topmost: the Viewer is started from the background (the Helper) and shown without
         // activation, so Windows would otherwise put it behind the Explorer window that has
@@ -1323,6 +1332,34 @@ fn copy_action(hwnd: HWND, fallback_path: bool) {
 fn reload_with_toast(hwnd: HWND) {
     reload(hwnd);
     show_toast(hwnd, "已重新加载");
+}
+
+/// Backspace while previewing a drilled-in child inside a folder or archive listing:
+/// clicks the active Listing's top-center "‹ 返回列表" button (stepping back one level
+/// at a time) without affecting normal documents or top-level listings.
+fn listing_go_back(hwnd: HWND) {
+    let returned = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return false };
+        if !v.shown.preview().document().in_subview() {
+            return false;
+        }
+        let vp = v.shown.preview().viewport();
+        if vp.width <= 0 || vp.height <= 0 {
+            return false;
+        }
+        let bx = vp.width / 2;
+        let by = vp.px(16);
+        if !v.shown.preview_mut().document_mut().clickable_at(&vp, &v.gdi, bx, by) {
+            return false;
+        }
+        v.shown.preview_mut().click(bx, by, &v.gdi)
+    });
+    if returned {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
 }
 
 fn handle_chrome_action(hwnd: HWND, action: ChromeAction) {
@@ -1728,6 +1765,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 VK_R => rotate_image(hwnd),
                                 VK_B => toggle_image_checker(hwnd),
                                 VK_T => quick_toggle_theme(hwnd),
+                                VK_BACK => listing_go_back(hwnd),
                                 _ => {}
                             }
                         }
@@ -2090,11 +2128,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     // Live UI settings broadcast from the settings window / Helper.
                     Some((handover::UI_SETTINGS_CHANGED, Some(data))) => {
                         let loaded = Settings::parse(&data.to_string_lossy());
+                        let mut resize_dims: Option<(i32, i32)> = None;
                         STATE.with(|s| {
                             if let Some(v) = s.borrow_mut().as_mut() {
+                                let size_changed = v.settings.ui.win_size != loaded.settings.ui.win_size
+                                    || v.settings.ui.custom_width != loaded.settings.ui.custom_width
+                                    || v.settings.ui.custom_height != loaded.settings.ui.custom_height;
                                 v.settings.ui = loaded.settings.ui;
                                 v.settings.theme = loaded.settings.theme;
+                                v.settings.window = loaded.settings.window;
                                 v.chrome.set_toc_width(v.settings.ui.toc_width);
+                                if size_changed {
+                                    resize_dims = Some(v.settings.ui.effective_dimensions());
+                                }
                                 if !hosted() {
                                     documents::theme::set_scheme(v.settings.ui.scheme);
                                     documents::theme::set_accent(v.settings.ui.accent);
@@ -2104,6 +2150,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         if !hosted() {
                             win_theme::title_bar(hwnd, documents::theme::is_dark());
                             apply_win_chrome_attrs(hwnd);
+                            if let Some(dims) = resize_dims {
+                                placement::resize_to(hwnd, dims);
+                            }
                         }
                         let _ = InvalidateRect(hwnd, None, false);
                         LRESULT(1)
@@ -2232,8 +2281,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 debug::emit(|| Event::Exit {
                     previews: STATE.with(|s| s.borrow().as_ref().map_or(0, |v| v.shown.previews())),
                 });
-                // Only the live Preview's place is remembered; a pinned window's isn't.
-                let keep = !hosted() && STATE.with(|s| s.borrow().as_ref().is_some_and(|v| !v.bench && v.shown.remembers_place()));
+                // Only the live Preview's place is remembered (when enabled); a pinned window's isn't.
+                let keep = !hosted()
+                    && STATE.with(|s| {
+                        s.borrow().as_ref().is_some_and(|v| {
+                            !v.bench && v.shown.remembers_place() && v.settings.ui.remember_window_size
+                        })
+                    });
                 if keep {
                     placement::save(hwnd);
                 }

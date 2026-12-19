@@ -316,10 +316,16 @@ accent = "ink"
 toolbar_pos = "top-left"
 # Outline/TOC sidebar side: "left" or "right".
 toc_side = "left"
-# Settings trigger placement: "bottom-left", "bottom-right", "top-right".
-settings_pos = "bottom-left"
-# Default preview window size preset: "compact" (740x560), "standard" (980x680), "wide" (1180x740).
+# Settings trigger placement: "top-right" (default), "bottom-left", "bottom-right".
+settings_pos = "top-right"
+# Default preview window size preset: "compact" (740x560), "standard" (980x680), "wide" (1180x740), "custom".
 win_size = "standard"
+# Custom default preview window width in logical pixels (480..=1920), used when win_size = "custom".
+custom_width = 980
+# Custom default preview window height in logical pixels (380..=1200), used when win_size = "custom".
+custom_height = 680
+# Remember the window size/position from the last manual drag/resize.
+remember_window_size = true
 # Show text labels beside toolbar icons.
 show_labels = false
 # Auto-hide the toolbar while viewing images until the pointer moves near it.
@@ -422,12 +428,12 @@ impl TocSide {
 /// Where the settings trigger button sits in the Preview window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsPos {
-    /// 左下角（默认）
-    #[default]
+    /// 左下角
     BottomLeft,
     /// 右下角
     BottomRight,
-    /// 右上角
+    /// 顶栏右侧（默认）
+    #[default]
     TopRight,
 }
 
@@ -469,16 +475,19 @@ pub enum WinSize {
     Standard,
     /// 宽屏（1180x740）
     Wide,
+    /// 自定义宽高（取 `custom_width` × `custom_height`）
+    Custom,
 }
 
 impl WinSize {
-    pub const ALL: [WinSize; 3] = [WinSize::Compact, WinSize::Standard, WinSize::Wide];
+    pub const ALL: [WinSize; 4] = [WinSize::Compact, WinSize::Standard, WinSize::Wide, WinSize::Custom];
 
     pub fn name(self) -> &'static str {
         match self {
             WinSize::Compact => "compact",
             WinSize::Standard => "standard",
             WinSize::Wide => "wide",
+            WinSize::Custom => "custom",
         }
     }
 
@@ -487,6 +496,7 @@ impl WinSize {
             WinSize::Compact => "紧凑 (740×560)",
             WinSize::Standard => "标准 (980×680)",
             WinSize::Wide => "宽屏 (1180×740)",
+            WinSize::Custom => "自定义尺寸",
         }
     }
 
@@ -494,15 +504,24 @@ impl WinSize {
         WinSize::ALL.into_iter().find(|v| v.name() == s)
     }
 
-    /// Logical pixel `(width, height)` at 100% scaling.
+    /// Logical pixel `(width, height)` at 100% scaling (for presets; [`WinSize::Custom`]
+    /// falls back to Standard here — use [`UiSettings::effective_dimensions`] for custom size).
     pub fn dimensions(self) -> (i32, i32) {
         match self {
             WinSize::Compact => (740, 560),
-            WinSize::Standard => (980, 680),
+            WinSize::Standard | WinSize::Custom => (980, 680),
             WinSize::Wide => (1180, 740),
         }
     }
 }
+
+/// Bounds and defaults for `[ui] custom_width` / `custom_height`, in logical pixels.
+pub const WIN_W_MIN: i32 = 480;
+pub const WIN_W_MAX: i32 = 1920;
+pub const WIN_H_MIN: i32 = 380;
+pub const WIN_H_MAX: i32 = 1200;
+pub const WIN_W_DEFAULT: i32 = 980;
+pub const WIN_H_DEFAULT: i32 = 680;
 
 /// Bounds and default for `[ui] toc_width`, in logical pixels.
 pub const TOC_WIDTH_MIN: i32 = 156;
@@ -527,6 +546,9 @@ pub struct UiSettings {
     pub toc_side: TocSide,
     pub settings_pos: SettingsPos,
     pub win_size: WinSize,
+    pub custom_width: i32,
+    pub custom_height: i32,
+    pub remember_window_size: bool,
     pub show_labels: bool,
     pub img_auto_hide_bar: bool,
     pub toc_visible: bool,
@@ -537,6 +559,19 @@ pub struct UiSettings {
     pub toolbar_overflow: Vec<String>,
 }
 
+impl UiSettings {
+    /// Effective logical `(width, height)` at 100% scaling, respecting [`WinSize::Custom`].
+    pub fn effective_dimensions(&self) -> (i32, i32) {
+        match self.win_size {
+            WinSize::Custom => (
+                self.custom_width.clamp(WIN_W_MIN, WIN_W_MAX),
+                self.custom_height.clamp(WIN_H_MIN, WIN_H_MAX),
+            ),
+            preset => preset.dimensions(),
+        }
+    }
+}
+
 impl Default for UiSettings {
     fn default() -> Self {
         UiSettings {
@@ -544,8 +579,11 @@ impl Default for UiSettings {
             accent: Accent::Ink,
             toolbar_pos: ToolbarPos::TopLeft,
             toc_side: TocSide::Left,
-            settings_pos: SettingsPos::BottomLeft,
+            settings_pos: SettingsPos::TopRight,
             win_size: WinSize::Standard,
+            custom_width: WIN_W_DEFAULT,
+            custom_height: WIN_H_DEFAULT,
+            remember_window_size: true,
             show_labels: false,
             img_auto_hide_bar: false,
             toc_visible: true,
@@ -848,14 +886,19 @@ pub fn parse_volume(v: &str) -> Option<u8> {
     v.bytes().all(|b| b.is_ascii_digit()).then(|| v.parse::<u8>().ok()).flatten().filter(|&n| n <= MAX_VOLUME)
 }
 
-/// Parses `[ui] toc_width` from a settings file, clamping positive values to
-/// [`TOC_WIDTH_MIN`]..=[`TOC_WIDTH_MAX`].
-pub fn parse_toc_width(v: &str) -> Option<i32> {
+/// Parses a positive integer setting and clamps it into `min..=max`.
+pub fn parse_clamped_i32(v: &str, min: i32, max: i32) -> Option<i32> {
     let clean = v.trim().replace('_', "");
     if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    clean.parse::<i32>().ok().filter(|&n| n > 0).map(|n| n.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX))
+    clean.parse::<i32>().ok().filter(|&n| n > 0).map(|n| n.clamp(min, max))
+}
+
+/// Parses `[ui] toc_width` from a settings file, clamping positive values to
+/// [`TOC_WIDTH_MIN`]..=[`TOC_WIDTH_MAX`].
+pub fn parse_toc_width(v: &str) -> Option<i32> {
+    parse_clamped_i32(v, TOC_WIDTH_MIN, TOC_WIDTH_MAX)
 }
 
 /// Parses a toolbar button ID list, ensuring every ID belongs to [`TOOLBAR_IDS`].
@@ -1072,7 +1115,36 @@ const FIELDS: &[Field] = &[
         write: |s, _| quoted(s.ui.win_size.name()),
         read: |s, _, v| {
             s.ui.win_size = WinSize::from_name(v.trim_matches('"'))
-                .ok_or_else(|| "should be \"compact\", \"standard\" or \"wide\"".to_string())?;
+                .ok_or_else(|| "should be \"compact\", \"standard\", \"wide\" or \"custom\"".to_string())?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("custom_width"),
+        write: |s, _| s.ui.custom_width.clamp(WIN_W_MIN, WIN_W_MAX).to_string(),
+        read: |s, _, v| {
+            s.ui.custom_width = parse_clamped_i32(v, WIN_W_MIN, WIN_W_MAX)
+                .ok_or_else(|| format!("should be a whole number from {WIN_W_MIN} to {WIN_W_MAX}"))?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("custom_height"),
+        write: |s, _| s.ui.custom_height.clamp(WIN_H_MIN, WIN_H_MAX).to_string(),
+        read: |s, _, v| {
+            s.ui.custom_height = parse_clamped_i32(v, WIN_H_MIN, WIN_H_MAX)
+                .ok_or_else(|| format!("should be a whole number from {WIN_H_MIN} to {WIN_H_MAX}"))?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("remember_window_size"),
+        write: |s, _| s.ui.remember_window_size.to_string(),
+        read: |s, _, v| {
+            s.ui.remember_window_size = want_bool(v)?;
             Ok(())
         },
     },
@@ -1676,6 +1748,8 @@ pub fn edits(before: &Settings, after: &Settings) -> Vec<Edit> {
 /// entire UI draft with [`save_edits`].
 pub fn ui_edits(ui: &UiSettings) -> Vec<Edit> {
     let clamped_width = ui.toc_width.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX);
+    let custom_w = ui.custom_width.clamp(WIN_W_MIN, WIN_W_MAX);
+    let custom_h = ui.custom_height.clamp(WIN_H_MIN, WIN_H_MAX);
     vec![
         Edit::Set { section: "ui", key: "scheme", value: quoted(ui.scheme.name()) },
         Edit::Set { section: "ui", key: "accent", value: quoted(ui.accent.name()) },
@@ -1683,6 +1757,9 @@ pub fn ui_edits(ui: &UiSettings) -> Vec<Edit> {
         Edit::Set { section: "ui", key: "toc_side", value: quoted(ui.toc_side.name()) },
         Edit::Set { section: "ui", key: "settings_pos", value: quoted(ui.settings_pos.name()) },
         Edit::Set { section: "ui", key: "win_size", value: quoted(ui.win_size.name()) },
+        Edit::Set { section: "ui", key: "custom_width", value: custom_w.to_string() },
+        Edit::Set { section: "ui", key: "custom_height", value: custom_h.to_string() },
+        Edit::Set { section: "ui", key: "remember_window_size", value: ui.remember_window_size.to_string() },
         Edit::Set { section: "ui", key: "show_labels", value: ui.show_labels.to_string() },
         Edit::Set { section: "ui", key: "img_auto_hide_bar", value: ui.img_auto_hide_bar.to_string() },
         Edit::Set { section: "ui", key: "toc_visible", value: ui.toc_visible.to_string() },
@@ -2005,8 +2082,11 @@ mod ui_tests {
             accent: Accent::Clay,
             toolbar_pos: ToolbarPos::LeftRail,
             toc_side: TocSide::Right,
-            settings_pos: SettingsPos::TopRight,
-            win_size: WinSize::Wide,
+            settings_pos: SettingsPos::BottomRight,
+            win_size: WinSize::Custom,
+            custom_width: 1120,
+            custom_height: 760,
+            remember_window_size: false,
             show_labels: true,
             img_auto_hide_bar: true,
             toc_visible: false,
@@ -2024,8 +2104,12 @@ mod ui_tests {
         assert_eq!(back.settings.ui.accent, Accent::Clay);
         assert_eq!(back.settings.ui.toolbar_pos, ToolbarPos::LeftRail);
         assert_eq!(back.settings.ui.toc_side, TocSide::Right);
-        assert_eq!(back.settings.ui.settings_pos, SettingsPos::TopRight);
-        assert_eq!(back.settings.ui.win_size, WinSize::Wide);
+        assert_eq!(back.settings.ui.settings_pos, SettingsPos::BottomRight);
+        assert_eq!(back.settings.ui.win_size, WinSize::Custom);
+        assert_eq!(back.settings.ui.custom_width, 1120);
+        assert_eq!(back.settings.ui.custom_height, 760);
+        assert_eq!(back.settings.ui.effective_dimensions(), (1120, 760));
+        assert!(!back.settings.ui.remember_window_size);
         assert!(back.settings.ui.show_labels);
         assert!(back.settings.ui.img_auto_hide_bar);
         assert!(!back.settings.ui.toc_visible);

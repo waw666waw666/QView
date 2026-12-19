@@ -563,12 +563,17 @@ impl ChromeState {
 
             let mut right_cursor = min_r.x - px(4);
 
-            // Optional TopRight settings gear button inside topbar.
+            // TopRight settings gear button (default): 32x32 rounded icon button vertically
+            // centered in the 44px topbar, ~10px left of `-` with a 1px x 16px subtle divider.
             if ctx.ui_cfg.settings_pos == SettingsPos::TopRight {
-                let sbtn = px(34);
-                let sr = Rect::new(right_cursor - sbtn, (topbar_h - sbtn) / 2, sbtn, sbtn);
-                right_cursor = sr.x - px(4);
+                let sbtn = px(32);
+                let gap_to_sys = px(10);
+                let sr = Rect::new(min_r.x - gap_to_sys - sbtn, (topbar_h - sbtn) / 2, sbtn, sbtn);
+                let sep_h = px(16);
+                let sep_x = sr.right() + gap_to_sys / 2;
+                frame.fill(Rect::new(sep_x, (topbar_h - sep_h) / 2, 1, sep_h), ui.border);
                 self.draw_settings_button(&mut frame, sr, false, &ui);
+                right_cursor = sr.x - px(8);
             }
 
             let btn_h = px(34);
@@ -579,6 +584,7 @@ impl ChromeState {
                 ToolbarPos::TopLeft => {
                     let mut x = px(8);
                     let max_tb_x = (right_cursor - px(140)).max(x + btn_h + px(16));
+                    let mut drew_brick = false;
                     for b in &outer_bricks {
                         let bw = self.brick_width(b, show_labels, m);
                         if x + bw + px(48) > max_tb_x {
@@ -587,10 +593,13 @@ impl ChromeState {
                         let r = Rect::new(x, btn_y, bw, btn_h);
                         self.draw_toolbar_button(&mut frame, r, b, show_labels, &ui, m);
                         x += bw + gap;
+                        drew_brick = true;
                     }
                     // Thin divider + `···` overflow button.
-                    frame.fill(Rect::new(x + px(2), (topbar_h - px(18)) / 2, 1, px(18)), ui.border_strong);
-                    x += px(7);
+                    if drew_brick {
+                        frame.fill(Rect::new(x + px(2), (topbar_h - px(18)) / 2, 1, px(18)), ui.border_strong);
+                        x += px(7);
+                    }
                     let mr = Rect::new(x, btn_y, btn_h, btn_h);
                     more_anchor = mr;
                     self.draw_more_button(&mut frame, mr, &ui);
@@ -598,17 +607,18 @@ impl ChromeState {
                     frame.fill(Rect::new(x, (topbar_h - px(16)) / 2, 1, px(16)), ui.border_strong);
                     x += px(10);
 
-                    self.draw_topbar_title(&mut frame, x, right_cursor - px(8), topbar_h, ctx, &ui, m);
+                    self.draw_topbar_title(&mut frame, x, right_cursor - px(4), topbar_h, ctx, &ui, m);
                 }
                 ToolbarPos::TopRight => {
-                    // Place `···` + divider + outer buttons right-aligned before `right_cursor`.
+                    // Place `···` + divider + outer buttons right-aligned before `right_cursor`,
+                    // maintaining clear spacing to the TopRight settings gear when both sit top-right.
                     let mr = Rect::new(right_cursor - btn_h, btn_y, btn_h, btn_h);
                     more_anchor = mr;
                     self.draw_more_button(&mut frame, mr, &ui);
                     let sep_x = mr.x - px(6);
-                    frame.fill(Rect::new(sep_x, (topbar_h - px(18)) / 2, 1, px(18)), ui.border_strong);
                     let mut rx = sep_x - px(5);
                     let min_title_room = px(180);
+                    let mut drew_brick = false;
                     for b in outer_bricks.iter().rev() {
                         let bw = self.brick_width(b, show_labels, m);
                         if rx - bw < min_title_room {
@@ -617,11 +627,18 @@ impl ChromeState {
                         let r = Rect::new(rx - bw, btn_y, bw, btn_h);
                         self.draw_toolbar_button(&mut frame, r, b, show_labels, &ui, m);
                         rx = r.x - gap;
+                        drew_brick = true;
                     }
-                    self.draw_topbar_title(&mut frame, px(12), rx - px(10), topbar_h, ctx, &ui, m);
+                    let title_right = if drew_brick {
+                        frame.fill(Rect::new(sep_x, (topbar_h - px(18)) / 2, 1, px(18)), ui.border_strong);
+                        rx - px(10)
+                    } else {
+                        mr.x - px(10)
+                    };
+                    self.draw_topbar_title(&mut frame, px(12), title_right, topbar_h, ctx, &ui, m);
                 }
                 ToolbarPos::LeftRail | ToolbarPos::BottomCenter => {
-                    self.draw_topbar_title(&mut frame, px(12), right_cursor - px(8), topbar_h, ctx, &ui, m);
+                    self.draw_topbar_title(&mut frame, px(12), right_cursor - px(4), topbar_h, ctx, &ui, m);
                 }
             }
         }
@@ -1072,14 +1089,14 @@ impl ChromeState {
             let fill = if hovered { ui.surface_hover } else { ui.popover_bg };
             ui_icons::rounded_box(frame, rect, px(8) as f32, Some(fill), Some((ui.border_strong, 1.0, Dash::Solid)));
         } else if hovered {
-            ui_icons::rounded_box(frame, rect, px(6) as f32, Some(ui.surface_hover), None);
+            ui_icons::rounded_box(frame, rect, px(7) as f32, Some(ui.surface_hover), None);
         }
         let fg = if hovered { ui.text } else { ui.text_2 };
         let icon_s = px(16);
         let ir = Rect::new(rect.x + (rect.w - icon_s) / 2, rect.y + (rect.h - icon_s) / 2, icon_s, icon_s);
         ui_icons::draw(frame, ir, UiIcon::Gear, fg, (1.4 * self.scale).max(1.2));
         self.settings_rect = Some(rect);
-        self.buttons.push((rect, HitZone::SettingsBtn, "界面布局与偏好设置".into(), "Ctrl+,".into()));
+        self.buttons.push((rect, HitZone::SettingsBtn, "自定义布局与设置".into(), "Ctrl+,".into()));
     }
 
     fn draw_sys_buttons(&self, frame: &mut Frame, maximized: bool, ui: &UiColors) {

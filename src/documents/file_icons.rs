@@ -22,14 +22,7 @@ pub enum FileIconKind {
 
 impl FileIconKind {
     pub fn for_entry(name: &str, is_dir: bool) -> Self {
-        if is_dir {
-            return Self::Folder;
-        }
-        let ext = Path::new(name)
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        Self::for_ext(&ext)
+        Self::for_path(Path::new(name), is_dir)
     }
 
     pub fn for_path(path: &Path, is_dir: bool) -> Self {
@@ -39,6 +32,11 @@ impl FileIconKind {
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .or_else(|| {
+                let name = path.file_name()?.to_string_lossy();
+                let rest = name.strip_prefix('.')?;
+                (!rest.is_empty() && !rest.contains('.')).then(|| rest.to_ascii_lowercase())
+            })
             .unwrap_or_default();
         Self::for_ext(&ext)
     }
@@ -265,4 +263,22 @@ pub fn draw(frame: &mut Frame, rect: Rect, kind: FileIconKind, dark: bool) {
         },
     };
     frame.shape(rect, Arc::new(glyph));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_extension_only_names_match_known_icons() {
+        assert_eq!(FileIconKind::for_entry(".zip", false), FileIconKind::Archive);
+        assert_eq!(FileIconKind::for_entry(".7z", false), FileIconKind::Archive);
+        assert_eq!(FileIconKind::for_entry(".RAR", false), FileIconKind::Archive);
+        assert_eq!(FileIconKind::for_entry(".png", false), FileIconKind::Image);
+        assert_eq!(FileIconKind::for_entry(".pdf", false), FileIconKind::Pdf);
+        assert_eq!(FileIconKind::for_entry(".bashrc", false), FileIconKind::Text);
+        assert_eq!(FileIconKind::for_entry(".", false), FileIconKind::Text);
+        assert_eq!(FileIconKind::for_entry("..", false), FileIconKind::Text);
+        assert_eq!(FileIconKind::for_path(Path::new(r"C:\tmp\.zip"), false), FileIconKind::Archive);
+    }
 }

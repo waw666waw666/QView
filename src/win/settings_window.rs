@@ -25,6 +25,7 @@ use qlite::{
     host_frame::mix,
     settings::{
         self, AdminFile, Edit, Settings, SettingsPos, TocSide, ToolbarPos, UiSettings, WinSize, SWITCHES, TOOLBAR_IDS,
+        WIN_H_MAX, WIN_H_MIN, WIN_W_MAX, WIN_W_MIN,
     },
 };
 use windows::{
@@ -73,6 +74,7 @@ const FOOTER_H: f32 = 48.0;
 const NAV_W: f32 = 168.0;
 
 const MAX_OUTER_BUTTONS: usize = 6;
+const WIN_SIZE_STEP: i32 = 20;
 const ANIM_TIMER: usize = 1;
 const ANIM_TICK_MS: u32 = 16;
 const FLIP_DURATION: Duration = Duration::from_millis(190);
@@ -288,8 +290,16 @@ enum HoverTarget {
     SchemeCard(Scheme),
     AccentChip(Accent),
     WinSizeSeg(WinSize),
+    WidthSlider,
+    WidthDec,
+    WidthInc,
+    HeightSlider,
+    HeightDec,
+    HeightInc,
+    RememberWinSize,
     PreviewRow(usize),
     OpenConfigFile,
+    ClearWordCache,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,6 +332,82 @@ enum DragState {
         current_pt: (f32, f32),
         hovered: Option<SettingsPos>,
     },
+    WidthSlider,
+    HeightSlider,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WordCacheStats {
+    count: usize,
+    bytes: u64,
+}
+
+fn scan_word_cache() -> WordCacheStats {
+    let Some(dir) = super::word_worker::cache_dir() else {
+        return WordCacheStats::default();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return WordCacheStats::default();
+    };
+    let mut stats = WordCacheStats::default();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_pdf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if !is_pdf {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                stats.count += 1;
+                stats.bytes = stats.bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    stats
+}
+
+fn clear_word_cache() -> (usize, usize) {
+    let Some(dir) = super::word_worker::cache_dir() else {
+        return (0, 0);
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return (0, 0);
+    };
+    let mut removed = 0usize;
+    let mut failed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_pdf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if !is_pdf {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    (removed, failed)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / GB)
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 struct Toast {
@@ -362,6 +448,7 @@ struct Customizer {
     flips: HashMap<&'static str, FlipAnim>,
     geom: LayoutGeom,
     toast: Option<Toast>,
+    word_cache: WordCacheStats,
     timer_on: bool,
     tracking_mouse: bool,
 }
@@ -378,6 +465,7 @@ impl Customizer {
     fn is_dirty(&self) -> bool {
         self.draft.ui != self.committed.ui
             || self.draft.theme != self.committed.theme
+            || self.draft.autoplay != self.committed.autoplay
             || self.draft.apps.on(FileManager::Everything) != self.committed.apps.on(FileManager::Everything)
     }
 
@@ -491,10 +579,39 @@ impl Customizer {
         self.invalidate();
     }
 
+    fn set_custom_width(&mut self, w: i32) {
+        let (_, cur_h) = self.draft.ui.effective_dimensions();
+        self.draft.ui.win_size = WinSize::Custom;
+        self.draft.ui.custom_width = w.clamp(WIN_W_MIN, WIN_W_MAX);
+        self.draft.ui.custom_height = cur_h;
+    }
+
+    fn set_custom_height(&mut self, h: i32) {
+        let (cur_w, _) = self.draft.ui.effective_dimensions();
+        self.draft.ui.win_size = WinSize::Custom;
+        self.draft.ui.custom_width = cur_w;
+        self.draft.ui.custom_height = h.clamp(WIN_H_MIN, WIN_H_MAX);
+    }
+
+    fn step_custom_width(&mut self, delta: i32) {
+        let (cur_w, _) = self.draft.ui.effective_dimensions();
+        let snapped = ((cur_w + delta) / WIN_SIZE_STEP) * WIN_SIZE_STEP;
+        let target = if snapped == cur_w { cur_w + delta } else { snapped };
+        self.set_custom_width(target);
+    }
+
+    fn step_custom_height(&mut self, delta: i32) {
+        let (_, cur_h) = self.draft.ui.effective_dimensions();
+        let snapped = ((cur_h + delta) / WIN_SIZE_STEP) * WIN_SIZE_STEP;
+        let target = if snapped == cur_h { cur_h + delta } else { snapped };
+        self.set_custom_height(target);
+    }
+
     fn reset_defaults(&mut self) {
         self.draft.ui = UiSettings::default();
         normalize_toolbar(&mut self.draft.ui);
         self.draft.theme = Choice::Light;
+        self.draft.autoplay = true;
         self.draft.apps.set(FileManager::Everything, false);
         theme::title_bar(self.hwnd, false);
         self.relayout(true);
@@ -504,6 +621,8 @@ impl Customizer {
 
     fn save_and_close(&mut self) -> WinAction {
         normalize_toolbar(&mut self.draft.ui);
+        self.draft.ui.custom_width = self.draft.ui.custom_width.clamp(WIN_W_MIN, WIN_W_MAX);
+        self.draft.ui.custom_height = self.draft.ui.custom_height.clamp(WIN_H_MIN, WIN_H_MAX);
         if let Some(path) = &self.path {
             let mut edits = settings::ui_edits(&self.draft.ui);
             edits.push(Edit::Set {
@@ -516,6 +635,13 @@ impl Customizer {
                 key: "everything",
                 value: self.draft.apps.on(FileManager::Everything).to_string(),
             });
+            if self.draft.autoplay != self.committed.autoplay {
+                edits.push(Edit::Set {
+                    section: "media",
+                    key: "autoplay",
+                    value: self.draft.autoplay.to_string(),
+                });
+            }
             let unlocked = settings::unlocked(edits, &self.locked);
             if let Err(e) = super::settings_save::locked(|| settings::save_edits(path, &unlocked)) {
                 self.show_toast(format!("保存配置失败：{e}"));
@@ -562,7 +688,7 @@ fn footer_save_rect() -> RectF {
 }
 
 fn tab1_labels_switch_rect() -> RectF {
-    RectF::new(958.0 - 118.0, 62.0, 118.0, 24.0)
+    RectF::new(958.0 - 118.0, 58.0, 118.0, 24.0)
 }
 
 fn tab1_dock_preset_rect(idx: usize) -> RectF {
@@ -573,30 +699,90 @@ fn tab1_dock_preset_rect(idx: usize) -> RectF {
 
 fn tab2_scheme_card_rect(idx: usize) -> RectF {
     let gap = 12.0;
-    let w = (768.0 - gap * 4.0) / 5.0;
-    RectF::new(190.0 + idx as f32 * (w + gap), 132.0, w, 138.0)
+    let w = (768.0 - gap * 4.0) / 5.0; // 144px
+    RectF::new(190.0 + idx as f32 * (w + gap), 118.0, w, 126.0)
 }
 
 fn tab2_accent_chip_rect(idx: usize) -> RectF {
     let gap = 12.0;
-    let w = (768.0 - gap * 3.0) / 4.0;
-    RectF::new(190.0 + idx as f32 * (w + gap), 316.0, w, 52.0)
+    let w = (768.0 - gap * 3.0) / 4.0; // 183px
+    RectF::new(190.0 + idx as f32 * (w + gap), 288.0, w, 48.0)
+}
+
+fn tab2_winsize_card_rect() -> RectF {
+    RectF::new(190.0, 380.0, 768.0, 232.0)
 }
 
 fn tab2_winsize_seg_rect(idx: usize) -> RectF {
-    let inner_x = 190.0 + 6.0;
-    let inner_w = 768.0 - 12.0;
+    let inner_x = 190.0 + 12.0; // 202.0
+    let inner_w = 768.0 - 24.0; // 744.0
     let gap = 8.0;
-    let w = (inner_w - gap * 2.0) / 3.0;
-    RectF::new(inner_x + idx as f32 * (w + gap), 426.0, w, 68.0)
+    let w = (inner_w - gap * 3.0) / 4.0; // 180.0
+    RectF::new(inner_x + idx as f32 * (w + gap), 392.0, w, 52.0)
+}
+
+fn tab2_width_track_rect() -> RectF {
+    RectF::new(282.0, 481.5, 260.0, 5.0)
+}
+
+fn tab2_width_slider_rect() -> RectF {
+    RectF::new(272.0, 470.0, 280.0, 28.0)
+}
+
+fn tab2_width_dec_rect() -> RectF {
+    RectF::new(560.0, 471.0, 26.0, 26.0)
+}
+
+fn tab2_width_inc_rect() -> RectF {
+    RectF::new(670.0, 471.0, 26.0, 26.0)
+}
+
+fn tab2_height_track_rect() -> RectF {
+    RectF::new(282.0, 523.5, 260.0, 5.0)
+}
+
+fn tab2_height_slider_rect() -> RectF {
+    RectF::new(272.0, 512.0, 280.0, 28.0)
+}
+
+fn tab2_height_dec_rect() -> RectF {
+    RectF::new(560.0, 513.0, 26.0, 26.0)
+}
+
+fn tab2_height_inc_rect() -> RectF {
+    RectF::new(670.0, 513.0, 26.0, 26.0)
+}
+
+fn tab2_remember_row_rect() -> RectF {
+    RectF::new(200.0, 558.0, 500.0, 42.0)
+}
+
+fn tab2_preview_card_rect() -> RectF {
+    RectF::new(720.0, 466.0, 226.0, 134.0)
+}
+
+fn slider_thumb_x(val: i32, track: RectF, min: i32, max: i32) -> f32 {
+    let t = ((val.clamp(min, max) - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0);
+    track.x + t * track.w
+}
+
+fn slider_value_from_x(x: f32, track: RectF, min: i32, max: i32, step: i32) -> i32 {
+    let t = ((x - track.x) / track.w.max(1.0)).clamp(0.0, 1.0);
+    let raw = min as f32 + t * (max - min) as f32;
+    let steps = ((raw - min as f32) / step as f32).round() as i32;
+    (min + steps * step).clamp(min, max)
 }
 
 fn tab3_row_rect(idx: usize) -> RectF {
-    RectF::new(190.0, 108.0 + idx as f32 * 74.0, 768.0, 74.0)
+    RectF::new(190.0, 94.0 + idx as f32 * 67.0, 768.0, 67.0)
 }
 
 fn tab3_open_file_btn_rect() -> RectF {
-    RectF::new(958.0 - 122.0, 504.0, 108.0, 30.0)
+    RectF::new(958.0 - 122.0, 520.5, 106.0, 30.0)
+}
+
+fn tab3_clear_cache_btn_rect() -> RectF {
+    RectF::new(958.0 - 122.0, 571.5, 106.0, 30.0)
 }
 
 fn compute_layout_geom(ui: &UiSettings) -> LayoutGeom {
@@ -621,7 +807,7 @@ fn compute_layout_geom(ui: &UiSettings) -> LayoutGeom {
     let settings_btn = match ui.settings_pos {
         SettingsPos::BottomLeft => RectF::new(wf.x + 12.0, wf.bottom() - 42.0, 32.0, 32.0),
         SettingsPos::BottomRight => RectF::new(wf.right() - 44.0, wf.bottom() - 42.0, 32.0, 32.0),
-        SettingsPos::TopRight => RectF::new(wf.right() - 124.0, wf.y + 6.0, 32.0, 32.0),
+        SettingsPos::TopRight => RectF::new(wf.right() - 134.0, wf.y + 6.0, 32.0, 32.0),
     };
 
     // Paper card centered cleanly inside the stage (nudged when LeftRail or BottomCenter overlaps).
@@ -674,9 +860,9 @@ fn compute_layout_geom(ui: &UiSettings) -> LayoutGeom {
             ),
             ToolbarPos::TopRight => {
                 let right_anchor = if ui.settings_pos == SettingsPos::TopRight {
-                    settings_btn.x - 8.0
+                    settings_btn.x - 10.0
                 } else {
-                    wf_topbar.right() - 94.0
+                    wf_topbar.right() - 104.0
                 };
                 (
                     (right_anchor - bar_w).max(wf_topbar.x + 150.0),
@@ -788,7 +974,7 @@ fn compute_layout_geom(ui: &UiSettings) -> LayoutGeom {
 fn toolbar_drop_zones(wf_topbar: RectF, stage: RectF) -> [(ToolbarPos, RectF, &'static str); 4] {
     [
         (ToolbarPos::TopLeft, RectF::new(wf_topbar.x + 6.0, wf_topbar.y + 4.0, 214.0, wf_topbar.h - 8.0), "停靠左上方"),
-        (ToolbarPos::TopRight, RectF::new(wf_topbar.right() - 310.0, wf_topbar.y + 4.0, 214.0, wf_topbar.h - 8.0), "停靠右上方"),
+        (ToolbarPos::TopRight, RectF::new(wf_topbar.right() - 352.0, wf_topbar.y + 4.0, 210.0, wf_topbar.h - 8.0), "停靠右上方"),
         (ToolbarPos::LeftRail, RectF::new(stage.x + 12.0, stage.y + 18.0, 74.0, 290.0), "左竖排"),
         (
             ToolbarPos::BottomCenter,
@@ -811,7 +997,7 @@ fn settings_drop_zones(wf: RectF) -> [(SettingsPos, RectF, &'static str); 3] {
     [
         (SettingsPos::BottomLeft, RectF::new(wf.x + 10.0, wf.bottom() - 48.0, 96.0, 38.0), "左下角"),
         (SettingsPos::BottomRight, RectF::new(wf.right() - 106.0, wf.bottom() - 48.0, 96.0, 38.0), "右下角"),
-        (SettingsPos::TopRight, RectF::new(wf.right() - 196.0, wf.y + 4.0, 102.0, 34.0), "顶栏右侧"),
+        (SettingsPos::TopRight, RectF::new(wf.right() - 202.0, wf.y + 4.0, 100.0, 36.0), "顶栏右侧"),
     ]
 }
 
@@ -820,6 +1006,32 @@ fn settings_drop_zones(wf: RectF) -> [(SettingsPos, RectF, &'static str); 3] {
 
 fn s_px(v: f32, scale: f32) -> i32 {
     (v * scale).round() as i32
+}
+
+fn draw_text_with_family(
+    frame: &mut Frame,
+    r: RectF,
+    scale: f32,
+    text: &str,
+    size_pt: f32,
+    family: Family,
+    color: Color,
+    bold: bool,
+    align: Align,
+) {
+    let style = TextStyle {
+        size: (size_pt * scale).round().max(10.0) as i32,
+        family,
+        bold,
+        color,
+        align,
+        ..TextStyle::default()
+    };
+    let pr = r.to_px(scale);
+    // Vertically center text inside `pr` using approximate cap/line height.
+    let line_h = (size_pt * 1.25 * scale).round() as i32;
+    let ty = pr.y + ((pr.h - line_h) / 2).max(0);
+    frame.text(Rect::new(pr.x, ty, pr.w, pr.h.max(line_h)), text, style);
 }
 
 fn draw_text(
@@ -832,19 +1044,110 @@ fn draw_text(
     bold: bool,
     align: Align,
 ) {
-    let style = TextStyle {
-        size: (size_pt * scale).round().max(10.0) as i32,
-        family: Family::Sans,
-        bold,
-        color,
-        align,
-        ..TextStyle::default()
+    draw_text_with_family(frame, r, scale, text, size_pt, Family::Sans, color, bold, align);
+}
+
+fn draw_mono_text(
+    frame: &mut Frame,
+    r: RectF,
+    scale: f32,
+    text: &str,
+    size_pt: f32,
+    color: Color,
+    bold: bool,
+    align: Align,
+) {
+    draw_text_with_family(frame, r, scale, text, size_pt, Family::Mono, color, bold, align);
+}
+
+fn draw_step_btn(
+    frame: &mut Frame,
+    r: RectF,
+    scale: f32,
+    plus: bool,
+    hovered: bool,
+    disabled: bool,
+    ui: &UiColors,
+) {
+    let fill = if disabled {
+        ui.surface
+    } else if hovered {
+        ui.surface_hover
+    } else {
+        ui.win_bg
     };
+    let border = if !disabled && hovered {
+        (ui.accent, 1.1, Dash::Solid)
+    } else {
+        (ui.border_strong, 1.0, Dash::Solid)
+    };
+    draw_rbox(frame, r, scale, 6.0, Some(fill), Some(border));
+
     let pr = r.to_px(scale);
-    // Vertically center text inside `pr` using approximate cap/line height.
-    let line_h = (size_pt * 1.25 * scale).round() as i32;
-    let ty = pr.y + ((pr.h - line_h) / 2).max(0);
-    frame.text(Rect::new(pr.x, ty, pr.w, pr.h.max(line_h)), text, style);
+    let cx = pr.w as f32 * 0.5;
+    let cy = pr.h as f32 * 0.5;
+    let arm = 4.0 * scale;
+    let mut segs = vec![Seg::Move(cx - arm, cy), Seg::Line(cx + arm, cy)];
+    if plus {
+        segs.push(Seg::Move(cx, cy - arm));
+        segs.push(Seg::Line(cx, cy + arm));
+    }
+    let stroke_col = if disabled {
+        ui.border_strong
+    } else if hovered {
+        ui.accent
+    } else {
+        ui.text_2
+    };
+    frame.shape(
+        pr,
+        Arc::new(Vector {
+            segs,
+            fill: None,
+            pen: Some(Pen { color: stroke_col, width: (1.5 * scale).max(1.2), dash: Dash::Solid }),
+        }),
+    );
+}
+
+fn draw_slider(
+    frame: &mut Frame,
+    track: RectF,
+    scale: f32,
+    val: i32,
+    min: i32,
+    max: i32,
+    hot: bool,
+    dragging: bool,
+    ui: &UiColors,
+) {
+    let cy = track.cy();
+    let thumb_x = slider_thumb_x(val, track, min, max);
+    draw_rbox(frame, track, scale, track.h * 0.5, Some(ui.border_strong), None);
+    let filled_w = thumb_x - track.x;
+    if filled_w >= 2.0 {
+        draw_rbox(
+            frame,
+            RectF::new(track.x, track.y, filled_w, track.h),
+            scale,
+            track.h * 0.5,
+            Some(ui.accent),
+            None,
+        );
+    }
+    if hot || dragging {
+        let halo_r = if dragging { 11.5 } else { 10.0 };
+        let halo_col = mix(ui.bar_bg, ui.accent, if dragging { 0.22 } else { 0.14 });
+        draw_circle(frame, thumb_x, cy, halo_r, scale, halo_col);
+    }
+    let r = if dragging { 7.5 } else { 7.0 };
+    draw_rbox(
+        frame,
+        RectF::new(thumb_x - r, cy - r, r * 2.0, r * 2.0),
+        scale,
+        r,
+        Some(ui.win_bg),
+        Some((ui.accent, 2.2, Dash::Solid)),
+    );
 }
 
 fn draw_rbox(
@@ -1137,11 +1440,11 @@ impl Customizer {
     }
 
     fn paint_tab_layout(&self, frame: &mut Frame, ui: &UiColors, sc: f32, now: Instant) {
-        // Header row (y: 58..90).
-        draw_text(frame, RectF::new(190.0, 58.0, 120.0, 30.0), sc, "自定义布局", 15.0, ui.text, true, Align::Left);
+        // Header row (y: 54..84, aligned with Tab 2 & Tab 3).
+        draw_text(frame, RectF::new(190.0, 54.0, 120.0, 30.0), sc, "自定义布局", 15.0, ui.text, true, Align::Left);
         draw_text(
             frame,
-            RectF::new(280.0, 60.0, 460.0, 28.0),
+            RectF::new(280.0, 56.0, 460.0, 28.0),
             sc,
             "拖拽图标实时挤压排序或进出「更多」菜单，拖拽握把切换停靠区",
             11.5,
@@ -1151,7 +1454,7 @@ impl Customizer {
         );
 
         // Outer count pill (`外显 X/6`).
-        let count_pill = RectF::new(756.0, 62.0, 72.0, 24.0);
+        let count_pill = RectF::new(756.0, 58.0, 72.0, 24.0);
         let outer_n = self.draft.ui.toolbar_outer.len();
         draw_rbox(frame, count_pill, sc, 12.0, Some(ui.accent_soft), None);
         draw_text(
@@ -1252,7 +1555,7 @@ impl Customizer {
                 if self.draft.ui.settings_pos == SettingsPos::TopRight {
                     g.settings_btn.x - 14.0
                 } else {
-                    top.right() - 96.0
+                    top.right() - 104.0
                 }
             }
         };
@@ -1269,6 +1572,9 @@ impl Customizer {
                 draw_rbox(frame, RectF::new(title_start + 18.0 + title_w + 10.0, top.cy() - 3.5, meta_w, 7.0), sc, 3.5, Some(ui.skel_mid), None);
             }
         }
+
+        // Subtle divider separating app topbar controls (settings gear / top-right toolbar) from `- □ ×`.
+        frame.fill(RectF::new(top.right() - 94.0, top.y + 13.0, 1.0, 18.0).to_px(sc), ui.border);
 
         // Wireframe topbar `- □ ×` window control skeletons.
         for (idx, icon) in [UiIcon::Minimize, UiIcon::Maximize, UiIcon::Close].into_iter().enumerate() {
@@ -1605,11 +1911,11 @@ impl Customizer {
     }
 
     fn paint_tab_appearance(&self, frame: &mut Frame, ui: &UiColors, sc: f32) {
-        // Header.
-        draw_text(frame, RectF::new(190.0, 58.0, 200.0, 30.0), sc, "外观与尺寸", 15.0, ui.text, true, Align::Left);
+        // Header (y: 54..84).
+        draw_text(frame, RectF::new(190.0, 54.0, 200.0, 30.0), sc, "外观与尺寸", 15.0, ui.text, true, Align::Left);
         draw_text(
             frame,
-            RectF::new(280.0, 60.0, 560.0, 28.0),
+            RectF::new(280.0, 56.0, 660.0, 28.0),
             sc,
             "点击配色卡片与强调色即可在本窗口实时预览，保存后同步生效到所有预览窗",
             11.5,
@@ -1618,8 +1924,8 @@ impl Customizer {
             Align::Left,
         );
 
-        // Section 1: 5 native scheme preview cards.
-        draw_text(frame, RectF::new(190.0, 104.0, 300.0, 22.0), sc, "界面配色方案", 12.5, ui.text, true, Align::Left);
+        // Section 1: 5 native scheme preview cards (y: 92..246, cards 118..244).
+        draw_text(frame, RectF::new(190.0, 92.0, 300.0, 20.0), sc, "界面配色方案", 12.5, ui.text, true, Align::Left);
         for (i, scheme) in Scheme::ALL.into_iter().enumerate() {
             let r = tab2_scheme_card_rect(i);
             let active = self.draft.ui.scheme == scheme;
@@ -1636,31 +1942,31 @@ impl Customizer {
             draw_rbox(frame, r, sc, 10.0, Some(ui.bar_bg), Some(card_border));
 
             // Mini QView window thumbnail inside card.
-            let thumb = RectF::new(r.x + 8.0, r.y + 8.0, r.w - 16.0, 86.0);
+            let thumb = RectF::new(r.x + 8.0, r.y + 8.0, r.w - 16.0, 78.0);
             draw_rbox(frame, thumb, sc, 6.0, Some(pal.stage_bg), Some((pal.border, 1.0, Dash::Solid)));
             // Mini topbar.
-            draw_rbox(frame, RectF::new(thumb.x + 1.0, thumb.y + 1.0, thumb.w - 2.0, 16.0), sc, 5.0, Some(pal.bar_bg), None);
-            frame.fill(RectF::new(thumb.x + 1.0, thumb.y + 12.0, thumb.w - 2.0, 5.0).to_px(sc), pal.bar_bg);
-            draw_circle(frame, thumb.x + 8.0, thumb.y + 9.0, 2.2, sc, pal.accent);
-            draw_rbox(frame, RectF::new(thumb.x + 15.0, thumb.y + 7.0, 36.0, 4.0), sc, 2.0, Some(pal.skel_strong), None);
+            draw_rbox(frame, RectF::new(thumb.x + 1.0, thumb.y + 1.0, thumb.w - 2.0, 15.0), sc, 5.0, Some(pal.bar_bg), None);
+            frame.fill(RectF::new(thumb.x + 1.0, thumb.y + 11.0, thumb.w - 2.0, 5.0).to_px(sc), pal.bar_bg);
+            draw_circle(frame, thumb.x + 8.0, thumb.y + 8.5, 2.1, sc, pal.accent);
+            draw_rbox(frame, RectF::new(thumb.x + 15.0, thumb.y + 6.5, 36.0, 4.0), sc, 2.0, Some(pal.skel_strong), None);
             // Mini sidebar.
-            frame.fill(RectF::new(thumb.x + 1.0, thumb.y + 17.0, 28.0, thumb.h - 18.0).to_px(sc), pal.toc_bg);
-            draw_rbox(frame, RectF::new(thumb.x + 5.0, thumb.y + 24.0, 18.0, 4.0), sc, 2.0, Some(pal.accent), None);
-            draw_rbox(frame, RectF::new(thumb.x + 5.0, thumb.y + 33.0, 15.0, 3.5), sc, 1.5, Some(pal.skel_mid), None);
-            draw_rbox(frame, RectF::new(thumb.x + 5.0, thumb.y + 41.0, 17.0, 3.5), sc, 1.5, Some(pal.skel_mid), None);
+            frame.fill(RectF::new(thumb.x + 1.0, thumb.y + 16.0, 28.0, thumb.h - 17.0).to_px(sc), pal.toc_bg);
+            draw_rbox(frame, RectF::new(thumb.x + 5.0, thumb.y + 22.0, 18.0, 4.0), sc, 2.0, Some(pal.accent), None);
+            draw_rbox(frame, RectF::new(thumb.x + 5.0, thumb.y + 31.0, 15.0, 3.5), sc, 1.5, Some(pal.skel_mid), None);
+            draw_rbox(frame, RectF::new(thumb.x + 5.0, thumb.y + 39.0, 17.0, 3.5), sc, 1.5, Some(pal.skel_mid), None);
             // Mini paper card.
-            let mp = RectF::new(thumb.x + 36.0, thumb.y + 23.0, thumb.w - 44.0, thumb.h - 30.0);
+            let mp = RectF::new(thumb.x + 36.0, thumb.y + 22.0, thumb.w - 44.0, thumb.h - 28.0);
             draw_rbox(frame, mp, sc, 4.0, Some(pal.paper_bg), Some((pal.border, 1.0, Dash::Solid)));
             let line_a = if pal.dark { Color::hex(0x666666) } else { Color::hex(0x4B5563) };
             let line_b = if pal.dark { Color::hex(0xA6A6A6) } else { Color::hex(0xD2D6DC) };
-            draw_rbox(frame, RectF::new(mp.x + 7.0, mp.y + 9.0, mp.w * 0.55, 5.0), sc, 2.5, Some(line_a), None);
-            draw_rbox(frame, RectF::new(mp.x + 7.0, mp.y + 20.0, mp.w * 0.78, 4.0), sc, 2.0, Some(line_b), None);
-            draw_rbox(frame, RectF::new(mp.x + 7.0, mp.y + 29.0, mp.w * 0.64, 4.0), sc, 2.0, Some(line_b), None);
-            draw_rbox(frame, RectF::new(mp.x + 7.0, mp.y + 38.0, mp.w * 0.45, 4.0), sc, 2.0, Some(line_b), None);
+            draw_rbox(frame, RectF::new(mp.x + 7.0, mp.y + 8.0, mp.w * 0.55, 5.0), sc, 2.5, Some(line_a), None);
+            draw_rbox(frame, RectF::new(mp.x + 7.0, mp.y + 18.0, mp.w * 0.78, 4.0), sc, 2.0, Some(line_b), None);
+            draw_rbox(frame, RectF::new(mp.x + 7.0, mp.y + 27.0, mp.w * 0.64, 4.0), sc, 2.0, Some(line_b), None);
+            draw_rbox(frame, RectF::new(mp.x + 7.0, mp.y + 36.0, mp.w * 0.45, 4.0), sc, 2.0, Some(line_b), None);
 
             // Check badge if selected.
             if active {
-                let cb = RectF::new(r.right() - 24.0, r.y + 12.0, 16.0, 16.0);
+                let cb = RectF::new(r.right() - 23.0, r.y + 12.0, 16.0, 16.0);
                 draw_rbox(frame, cb, sc, 8.0, Some(ui.accent), None);
                 draw_checkmark(frame, cb, sc, ui.accent_fg);
             }
@@ -1668,7 +1974,7 @@ impl Customizer {
             // Scheme name + polarity tag.
             draw_text(
                 frame,
-                RectF::new(r.x + 10.0, r.y + 102.0, r.w - 20.0, 26.0),
+                RectF::new(r.x + 10.0, r.y + 93.0, r.w - 50.0, 24.0),
                 sc,
                 scheme.label(),
                 12.5,
@@ -1678,7 +1984,7 @@ impl Customizer {
             );
             draw_text(
                 frame,
-                RectF::new(r.right() - 42.0, r.y + 104.0, 32.0, 22.0),
+                RectF::new(r.right() - 42.0, r.y + 94.0, 32.0, 22.0),
                 sc,
                 if scheme.is_dark() { "深色" } else { "浅色" },
                 10.5,
@@ -1688,10 +1994,10 @@ impl Customizer {
             );
         }
 
-        // Section 2: 4 restrained accent chips.
+        // Section 2: 4 restrained accent chips (y: 262..338, chips 288..336).
         draw_text(
             frame,
-            RectF::new(190.0, 290.0, 420.0, 22.0),
+            RectF::new(190.0, 262.0, 420.0, 20.0),
             sc,
             "界面强调色（用于开关、选中轮廓与导航高亮）",
             12.5,
@@ -1723,13 +2029,13 @@ impl Customizer {
             };
             draw_rbox(frame, r, sc, 9.0, Some(fill), Some(border));
             let swatch = acc.color(ui.dark);
-            draw_circle(frame, r.x + 24.0, r.cy(), 9.0, sc, swatch);
+            draw_circle(frame, r.x + 24.0, r.cy(), 8.5, sc, swatch);
             if active {
                 draw_checkmark(frame, RectF::new(r.x + 17.0, r.cy() - 7.0, 14.0, 14.0), sc, ui.accent_fg);
             }
             draw_text(
                 frame,
-                RectF::new(r.x + 44.0, r.y, r.w - 52.0, r.h),
+                RectF::new(r.x + 42.0, r.y, r.w - 50.0, r.h),
                 sc,
                 label,
                 12.5,
@@ -1739,10 +2045,10 @@ impl Customizer {
             );
         }
 
-        // Section 3: 3-way default window size segmented control.
+        // Section 3: Default preview window size presets + custom sliders + live 16:9 preview (y: 354..612).
         draw_text(
             frame,
-            RectF::new(190.0, 394.0, 420.0, 22.0),
+            RectF::new(190.0, 354.0, 140.0, 20.0),
             sc,
             "默认预览窗口尺寸",
             12.5,
@@ -1750,84 +2056,323 @@ impl Customizer {
             true,
             Align::Left,
         );
-        draw_rbox(frame, RectF::new(190.0, 420.0, 768.0, 80.0), sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
-        let sizes = [
-            (WinSize::Compact, "紧凑", "740 × 560 · 轻巧不遮挡桌面"),
-            (WinSize::Standard, "标准", "980 × 680 · 均衡阅读（默认）"),
-            (WinSize::Wide, "宽屏", "1180 × 740 · 适合宽表格与大纲"),
+        draw_text(
+            frame,
+            RectF::new(314.0, 355.0, 644.0, 18.0),
+            sc,
+            "支持预设快速切换或自由调节宽高，右侧实时呈现 1080p 屏幕占比",
+            11.0,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+
+        let card = tab2_winsize_card_rect();
+        draw_rbox(frame, card, sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
+
+        // Top half: 4-way preset segmented bar inside subtle recessed tray (y: 388..448).
+        let (cur_w, cur_h) = self.draft.ui.effective_dimensions();
+        draw_rbox(frame, RectF::new(198.0, 388.0, 752.0, 60.0), sc, 8.0, Some(ui.stage_bg), None);
+        let custom_sub = if self.draft.ui.win_size == WinSize::Custom {
+            format!("{cur_w} × {cur_h}")
+        } else {
+            "拖动下方自由调节".to_string()
+        };
+        let sizes: [(WinSize, &str, &str); 4] = [
+            (WinSize::Compact, "紧凑", "740 × 560"),
+            (WinSize::Standard, "标准", "980 × 680（默认）"),
+            (WinSize::Wide, "宽屏", "1180 × 740"),
+            (WinSize::Custom, "自定义", &custom_sub),
         ];
         for (i, (ws, title, sub)) in sizes.into_iter().enumerate() {
             let r = tab2_winsize_seg_rect(i);
             let active = self.draft.ui.win_size == ws;
             let hovered = self.hover == Some(HoverTarget::WinSizeSeg(ws));
             if active {
-                draw_rbox(frame, r, sc, 8.0, Some(ui.win_bg), Some((ui.accent, 1.6, Dash::Solid)));
+                draw_rbox(frame, r, sc, 7.0, Some(ui.win_bg), Some((ui.accent, 1.6, Dash::Solid)));
             } else if hovered {
-                draw_rbox(frame, r, sc, 8.0, Some(ui.surface_hover), None);
+                draw_rbox(frame, r, sc, 7.0, Some(ui.surface_hover), None);
             }
             draw_text(
                 frame,
-                RectF::new(r.x, r.y + 12.0, r.w, 24.0),
+                RectF::new(r.x, r.y + 6.0, r.w, 22.0),
                 sc,
                 title,
-                13.5,
+                13.0,
                 if active { ui.accent } else { ui.text },
                 true,
                 Align::Center,
             );
             draw_text(
                 frame,
-                RectF::new(r.x, r.y + 38.0, r.w, 20.0),
+                RectF::new(r.x, r.y + 28.0, r.w, 18.0),
                 sc,
                 sub,
-                11.0,
-                ui.text_muted,
+                10.5,
+                if active && ws == WinSize::Custom { ui.text_2 } else { ui.text_muted },
                 false,
                 Align::Center,
             );
         }
+
+        // Divider between top segmented bar and bottom custom panel.
+        frame.fill(RectF::new(204.0, 456.0, 740.0, 1.0).to_px(sc), ui.border);
+
+        // Bottom-left: Width slider, Height slider, and Remember-size switch.
+        // Row 1: Width (y: 468..500).
+        draw_text(frame, RectF::new(204.0, 468.0, 64.0, 32.0), sc, "默认宽度", 12.5, ui.text, false, Align::Left);
+        draw_slider(
+            frame,
+            tab2_width_track_rect(),
+            sc,
+            cur_w,
+            WIN_W_MIN,
+            WIN_W_MAX,
+            self.hover == Some(HoverTarget::WidthSlider),
+            matches!(self.drag, Some(DragState::WidthSlider)),
+            ui,
+        );
+        draw_step_btn(
+            frame,
+            tab2_width_dec_rect(),
+            sc,
+            false,
+            self.hover == Some(HoverTarget::WidthDec),
+            cur_w <= WIN_W_MIN,
+            ui,
+        );
+        let w_pill = RectF::new(590.0, 471.0, 76.0, 26.0);
+        draw_rbox(frame, w_pill, sc, 6.0, Some(ui.win_bg), Some((ui.border, 1.0, Dash::Solid)));
+        draw_mono_text(frame, w_pill, sc, &format!("{cur_w} px"), 12.0, ui.text, true, Align::Center);
+        draw_step_btn(
+            frame,
+            tab2_width_inc_rect(),
+            sc,
+            true,
+            self.hover == Some(HoverTarget::WidthInc),
+            cur_w >= WIN_W_MAX,
+            ui,
+        );
+
+        // Row 2: Height (y: 510..542).
+        draw_text(frame, RectF::new(204.0, 510.0, 64.0, 32.0), sc, "默认高度", 12.5, ui.text, false, Align::Left);
+        draw_slider(
+            frame,
+            tab2_height_track_rect(),
+            sc,
+            cur_h,
+            WIN_H_MIN,
+            WIN_H_MAX,
+            self.hover == Some(HoverTarget::HeightSlider),
+            matches!(self.drag, Some(DragState::HeightSlider)),
+            ui,
+        );
+        draw_step_btn(
+            frame,
+            tab2_height_dec_rect(),
+            sc,
+            false,
+            self.hover == Some(HoverTarget::HeightDec),
+            cur_h <= WIN_H_MIN,
+            ui,
+        );
+        let h_pill = RectF::new(590.0, 513.0, 76.0, 26.0);
+        draw_rbox(frame, h_pill, sc, 6.0, Some(ui.win_bg), Some((ui.border, 1.0, Dash::Solid)));
+        draw_mono_text(frame, h_pill, sc, &format!("{cur_h} px"), 12.0, ui.text, true, Align::Center);
+        draw_step_btn(
+            frame,
+            tab2_height_inc_rect(),
+            sc,
+            true,
+            self.hover == Some(HoverTarget::HeightInc),
+            cur_h >= WIN_H_MAX,
+            ui,
+        );
+
+        // Row 3: Remember window size & position toggle (y: 556..600).
+        frame.fill(RectF::new(204.0, 551.0, 492.0, 1.0).to_px(sc), ui.border);
+        let rem_row = tab2_remember_row_rect();
+        if self.hover == Some(HoverTarget::RememberWinSize) {
+            draw_rbox(frame, rem_row, sc, 7.0, Some(ui.surface_hover), None);
+        }
+        draw_text(
+            frame,
+            RectF::new(206.0, 559.0, 438.0, 20.0),
+            sc,
+            "记忆上次手动拖拽的窗口尺寸与位置",
+            12.2,
+            ui.text,
+            false,
+            Align::Left,
+        );
+        draw_text(
+            frame,
+            RectF::new(206.0, 580.0, 442.0, 18.0),
+            sc,
+            "关闭后每次按空格均严格按上方设定尺寸在屏幕正居中打开",
+            10.8,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+        draw_toggle(
+            frame,
+            RectF::new(654.0, 568.0, 40.0, 22.0),
+            sc,
+            self.draft.ui.remember_window_size,
+            ui,
+        );
+
+        // Bottom-right: Real-time 16:9 desktop proportion preview card (x: 720..946, y: 466..600).
+        let pv = tab2_preview_card_rect();
+        draw_rbox(frame, pv, sc, 9.0, Some(ui.win_bg), Some((ui.border, 1.0, Dash::Solid)));
+
+        // Exact 16:9 mini monitor desktop frame (176 × 99, reference 1920 × 1080).
+        let sw = 176.0;
+        let sh = 99.0;
+        let sx = pv.x + (pv.w - sw) * 0.5;
+        let sy = pv.y + 7.0;
+        let screen = RectF::new(sx, sy, sw, sh);
+        draw_rbox(frame, screen, sc, 5.0, Some(ui.stage_bg), None);
+        // Subtle taskbar strip along bottom of mini desktop.
+        frame.fill(
+            RectF::new(sx + 1.5, sy + sh - 5.5, sw - 3.0, 4.0).to_px(sc),
+            mix(ui.stage_bg, ui.border_strong, 0.55),
+        );
+        draw_rbox(frame, screen, sc, 5.0, None, Some((ui.border_strong, 1.2, Dash::Solid)));
+
+        // Centered proportional mini QView preview window inside 1920x1080 desktop.
+        let uw = sw - 6.0;
+        let uh = sh - 9.0;
+        let w_frac = (cur_w as f32 / 1920.0).clamp(0.15, 1.0);
+        let h_frac = (cur_h as f32 / 1080.0).clamp(0.15, 1.0);
+        let mw = (w_frac * uw).clamp(32.0, uw);
+        let mh = (h_frac * uh).clamp(24.0, uh);
+        let mx = sx + (sw - mw) * 0.5;
+        let my = sy + (sh - 5.0 - mh) * 0.5;
+        let mini_win = RectF::new(mx, my, mw, mh);
+
+        draw_rbox(
+            frame,
+            RectF::new(mx + 1.5, my + 2.0, mw, mh),
+            sc,
+            3.5,
+            Some(ui.paper_shadow),
+            None,
+        );
+        draw_rbox(frame, mini_win, sc, 3.5, Some(ui.popover_bg), None);
+        // Mini topbar inside preview window (accent border drawn afterwards so corners stay crisp).
+        let mini_bar_h = 8.0;
+        draw_rbox(
+            frame,
+            RectF::new(mx + 0.5, my + 0.5, (mw - 1.0).max(2.0), mini_bar_h),
+            sc,
+            3.0,
+            Some(ui.bar_bg),
+            None,
+        );
+        frame.fill(RectF::new(mx + 1.0, my + 5.0, (mw - 2.0).max(2.0), 4.0).to_px(sc), ui.bar_bg);
+        frame.fill(RectF::new(mx + 1.0, my + mini_bar_h + 1.0, (mw - 2.0).max(2.0), 1.0).to_px(sc), ui.border);
+        draw_circle(frame, mx + 5.0, my + 5.0, 1.4, sc, ui.accent);
+        if mw >= 44.0 {
+            draw_circle(frame, mx + mw - 5.0, my + 5.0, 1.1, sc, ui.text_muted);
+            draw_circle(frame, mx + mw - 9.5, my + 5.0, 1.1, sc, ui.text_muted);
+        }
+        draw_rbox(frame, mini_win, sc, 3.5, None, Some((ui.accent, 1.3, Dash::Solid)));
+
+        let pct_w = ((cur_w as f32 / 1920.0) * 100.0).round() as i32;
+        let pct_h = ((cur_h as f32 / 1080.0) * 100.0).round() as i32;
+        let fits_inside = mw >= 58.0 && mh >= 30.0;
+        if fits_inside {
+            let dim_label = if mw >= 76.0 {
+                format!("{cur_w} × {cur_h}")
+            } else {
+                format!("{cur_w}×{cur_h}")
+            };
+            draw_mono_text(
+                frame,
+                RectF::new(mx + 2.0, my + mini_bar_h + 1.5, mw - 4.0, mh - mini_bar_h - 2.5),
+                sc,
+                &dim_label,
+                10.5,
+                ui.accent,
+                true,
+                Align::Center,
+            );
+        } else {
+            // Very compact window: draw subtle skeleton lines inside and show full dimensions in caption below.
+            let bx = mx + 5.0;
+            let bw = (mw - 10.0).max(8.0);
+            draw_rbox(frame, RectF::new(bx, my + mini_bar_h + 5.0, bw * 0.72, 3.0), sc, 1.5, Some(ui.skel_strong), None);
+            if mh >= 28.0 {
+                draw_rbox(frame, RectF::new(bx, my + mini_bar_h + 11.0, bw * 0.52, 2.5), sc, 1.2, Some(ui.skel_mid), None);
+            }
+        }
+
+        let caption = if fits_inside {
+            format!("宽 {pct_w}% · 高 {pct_h}%（1080p）")
+        } else {
+            format!("{cur_w} × {cur_h}（宽 {pct_w}% · 高 {pct_h}%）")
+        };
+        draw_text(
+            frame,
+            RectF::new(pv.x + 4.0, sy + sh + 5.0, pv.w - 8.0, 18.0),
+            sc,
+            &caption,
+            10.5,
+            ui.text_muted,
+            false,
+            Align::Center,
+        );
     }
 
     fn paint_tab_preview(&self, frame: &mut Frame, ui: &UiColors, sc: f32) {
-        draw_text(frame, RectF::new(190.0, 58.0, 200.0, 30.0), sc, "预览与格式", 15.0, ui.text, true, Align::Left);
+        // Header (y: 54..84).
+        draw_text(frame, RectF::new(190.0, 54.0, 200.0, 30.0), sc, "预览与格式", 15.0, ui.text, true, Align::Left);
         draw_text(
             frame,
-            RectF::new(280.0, 60.0, 560.0, 28.0),
+            RectF::new(280.0, 56.0, 660.0, 28.0),
             sc,
-            "配置文档渲染引擎、大纲栏行为与第三方文件搜索集成",
+            "配置文档渲染引擎、大纲与媒体播放行为，以及本地缓存与配置文件",
             11.5,
             ui.text_muted,
             false,
             Align::Left,
         );
 
-        let card = RectF::new(190.0, 108.0, 768.0, 74.0 * 5.0);
+        // Card 1: Document rendering & interaction toggles (y: 94..496, 6 rows × 67px = 402px).
+        let card = RectF::new(190.0, 94.0, 768.0, 67.0 * 6.0);
         draw_rbox(frame, card, sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
 
-        let rows: [(&str, &str, bool); 5] = [
+        let rows: [(&str, &str, bool); 6] = [
             (
                 "DOCX 精确打印页热身引擎",
-                "预览 Word 文档时后台调用纯净无插件 Word 渲染原版打印页并本地缓存，兼顾秒开与零走样",
+                "后台调用纯净无插件 Word 渲染原版打印页并本地缓存，兼顾秒开与零走样",
                 self.draft.ui.docx_exact_mode,
             ),
             (
                 "文档大纲栏默认展开",
-                "打开含标题或书签的 Markdown、DOCX、PDF 文档时默认展开大纲导航栏",
+                "打开含标题或书签的 Markdown、DOCX、PDF 时自动展开目录导航栏",
                 self.draft.ui.toc_visible,
             ),
             (
                 "Markdown 默认折叠 AI 思考链（<think>）",
-                "默认收起大模型导出文本中的 <think> 思考过程与状态变量块，正文阅读更清爽",
+                "自动收起大模型导出文本中的思考过程与状态变量块，正文阅读更清爽",
                 self.draft.ui.md_filter_ai,
             ),
             (
-                "查看大图时自动隐藏顶栏",
-                "预览图片时自动收起顶部操作栏，鼠标移至顶部边缘时平滑显现",
+                "查看高清大图时自动隐藏顶栏",
+                "预览图片时自动收起顶部操作栏，鼠标移至顶部边缘平滑显现",
                 self.draft.ui.img_auto_hide_bar,
             ),
             (
+                "音视频预览自动播放",
+                "打开音频或视频文件时立即播放，关闭则停留首帧等待点击",
+                self.draft.autoplay,
+            ),
+            (
                 "兼容 Everything 搜索结果空格预览",
-                "在 Everything 搜索结果列表中选中文件按空格即可预览，方向键切换实时跟随",
+                "在 Everything 搜索结果列表中选中文件按空格直接预览，方向键实时跟随",
                 self.draft.apps.on(FileManager::Everything),
             ),
         ];
@@ -1843,7 +2388,7 @@ impl Customizer {
             }
             draw_text(
                 frame,
-                RectF::new(r.x + 20.0, r.y + 14.0, r.w - 110.0, 24.0),
+                RectF::new(r.x + 20.0, r.y + 11.0, r.w - 110.0, 23.0),
                 sc,
                 title,
                 13.0,
@@ -1853,7 +2398,7 @@ impl Customizer {
             );
             draw_text(
                 frame,
-                RectF::new(r.x + 20.0, r.y + 40.0, r.w - 110.0, 22.0),
+                RectF::new(r.x + 20.0, r.y + 36.0, r.w - 110.0, 20.0),
                 sc,
                 desc,
                 11.5,
@@ -1864,9 +2409,19 @@ impl Customizer {
             draw_toggle(frame, RectF::new(r.right() - 62.0, r.cy() - 12.0, 42.0, 24.0), sc, on, ui);
         }
 
-        // Bottom config path strip inside Tab 3.
-        let strip = RectF::new(190.0, 494.0, 768.0, 50.0);
-        draw_rbox(frame, strip, sc, 9.0, Some(ui.bar_bg), Some((ui.border, 1.0, Dash::Solid)));
+        // Card 2: Config file & local cache management (y: 510..612, height 102px = 2 × 51px).
+        let mgmt = RectF::new(190.0, 510.0, 768.0, 102.0);
+        draw_rbox(frame, mgmt, sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
+        frame.fill(RectF::new(mgmt.x + 16.0, 561.0, mgmt.w - 32.0, 1.0).to_px(sc), ui.border);
+
+        // Row 1 (y: 510..561): Config file path + Open button.
+        ui_icons::draw(
+            frame,
+            RectF::new(mgmt.x + 18.0, 535.5 - 7.5, 15.0, 15.0).to_px(sc),
+            UiIcon::DocMode,
+            ui.text_muted,
+            1.25 * sc,
+        );
         let path_str = self
             .path
             .as_ref()
@@ -1874,11 +2429,11 @@ impl Customizer {
             .unwrap_or_else(|| "配置文件：使用内置默认配置".to_string());
         draw_text(
             frame,
-            RectF::new(strip.x + 18.0, strip.y, strip.w - 154.0, strip.h),
+            RectF::new(mgmt.x + 40.0, 510.0, mgmt.w - 178.0, 51.0),
             sc,
             &path_str,
-            11.5,
-            ui.text_muted,
+            11.8,
+            ui.text_2,
             false,
             Align::Left,
         );
@@ -1890,9 +2445,72 @@ impl Customizer {
             sc,
             7.0,
             Some(if open_hot { ui.surface_hover } else { ui.win_bg }),
-            Some((ui.border_strong, 1.0, Dash::Solid)),
+            Some((if open_hot { ui.accent } else { ui.border_strong }, 1.0, Dash::Solid)),
         );
-        draw_text(frame, open_btn, sc, "打开配置文件", 11.5, ui.text_2, false, Align::Center);
+        draw_text(
+            frame,
+            open_btn,
+            sc,
+            "打开配置文件",
+            11.5,
+            if open_hot { ui.text } else { ui.text_2 },
+            false,
+            Align::Center,
+        );
+
+        // Row 2 (y: 561..612): Word exact-page cache stats + Clear button.
+        ui_icons::draw(
+            frame,
+            RectF::new(mgmt.x + 18.0, 586.5 - 7.5, 15.0, 15.0).to_px(sc),
+            UiIcon::Clean,
+            ui.text_muted,
+            1.25 * sc,
+        );
+        let cache_str = if self.word_cache.count == 0 {
+            "Word 精确页缓存：暂无缓存文件".to_string()
+        } else {
+            format!(
+                "Word 精确页缓存：{} 个文件，共 {}（上限 200 MB）",
+                self.word_cache.count,
+                format_bytes(self.word_cache.bytes),
+            )
+        };
+        draw_text(
+            frame,
+            RectF::new(mgmt.x + 40.0, 561.0, mgmt.w - 178.0, 51.0),
+            sc,
+            &cache_str,
+            11.8,
+            ui.text_2,
+            false,
+            Align::Left,
+        );
+        let clear_btn = tab3_clear_cache_btn_rect();
+        let clear_hot = self.hover == Some(HoverTarget::ClearWordCache);
+        draw_rbox(
+            frame,
+            clear_btn,
+            sc,
+            7.0,
+            Some(if clear_hot { ui.surface_hover } else { ui.win_bg }),
+            Some((if clear_hot { ui.accent } else { ui.border_strong }, 1.0, Dash::Solid)),
+        );
+        draw_text(
+            frame,
+            clear_btn,
+            sc,
+            "清理缓存",
+            11.5,
+            if clear_hot {
+                ui.text
+            } else if self.word_cache.count == 0 {
+                ui.text_muted
+            } else {
+                ui.text_2
+            },
+            false,
+            Align::Center,
+        );
     }
 }
 
@@ -1973,13 +2591,37 @@ impl Customizer {
                         return Some(HoverTarget::WinSizeSeg(w));
                     }
                 }
+                if tab2_width_slider_rect().contains(x, y) {
+                    return Some(HoverTarget::WidthSlider);
+                }
+                if tab2_width_dec_rect().contains(x, y) {
+                    return Some(HoverTarget::WidthDec);
+                }
+                if tab2_width_inc_rect().contains(x, y) {
+                    return Some(HoverTarget::WidthInc);
+                }
+                if tab2_height_slider_rect().contains(x, y) {
+                    return Some(HoverTarget::HeightSlider);
+                }
+                if tab2_height_dec_rect().contains(x, y) {
+                    return Some(HoverTarget::HeightDec);
+                }
+                if tab2_height_inc_rect().contains(x, y) {
+                    return Some(HoverTarget::HeightInc);
+                }
+                if tab2_remember_row_rect().contains(x, y) {
+                    return Some(HoverTarget::RememberWinSize);
+                }
                 None
             }
             Tab::Preview => {
                 if tab3_open_file_btn_rect().contains(x, y) {
                     return Some(HoverTarget::OpenConfigFile);
                 }
-                for i in 0..5 {
+                if tab3_clear_cache_btn_rect().contains(x, y) {
+                    return Some(HoverTarget::ClearWordCache);
+                }
+                for i in 0..6 {
                     if tab3_row_rect(i).contains(x, y) {
                         return Some(HoverTarget::PreviewRow(i));
                     }
@@ -1998,6 +2640,9 @@ impl Customizer {
             Some(HoverTarget::NavTab(t)) => {
                 if self.tab != t {
                     self.tab = t;
+                    if t == Tab::Preview {
+                        self.word_cache = scan_word_cache();
+                    }
                     self.invalidate();
                 }
                 WinAction::None
@@ -2069,7 +2714,59 @@ impl Customizer {
                 WinAction::None
             }
             Some(HoverTarget::WinSizeSeg(ws)) => {
-                self.draft.ui.win_size = ws;
+                match ws {
+                    WinSize::Custom => {
+                        let (ew, eh) = self.draft.ui.effective_dimensions();
+                        self.draft.ui.custom_width = ew;
+                        self.draft.ui.custom_height = eh;
+                        self.draft.ui.win_size = WinSize::Custom;
+                    }
+                    preset => {
+                        let (pw, ph) = preset.dimensions();
+                        self.draft.ui.win_size = preset;
+                        self.draft.ui.custom_width = pw;
+                        self.draft.ui.custom_height = ph;
+                    }
+                }
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::WidthSlider) => {
+                let next_w = slider_value_from_x(x, tab2_width_track_rect(), WIN_W_MIN, WIN_W_MAX, WIN_SIZE_STEP);
+                self.set_custom_width(next_w);
+                self.drag = Some(DragState::WidthSlider);
+                self.invalidate();
+                WinAction::Capture
+            }
+            Some(HoverTarget::HeightSlider) => {
+                let next_h = slider_value_from_x(x, tab2_height_track_rect(), WIN_H_MIN, WIN_H_MAX, WIN_SIZE_STEP);
+                self.set_custom_height(next_h);
+                self.drag = Some(DragState::HeightSlider);
+                self.invalidate();
+                WinAction::Capture
+            }
+            Some(HoverTarget::WidthDec) => {
+                self.step_custom_width(-WIN_SIZE_STEP);
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::WidthInc) => {
+                self.step_custom_width(WIN_SIZE_STEP);
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::HeightDec) => {
+                self.step_custom_height(-WIN_SIZE_STEP);
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::HeightInc) => {
+                self.step_custom_height(WIN_SIZE_STEP);
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::RememberWinSize) => {
+                self.draft.ui.remember_window_size = !self.draft.ui.remember_window_size;
                 self.invalidate();
                 WinAction::None
             }
@@ -2079,7 +2776,8 @@ impl Customizer {
                     1 => self.draft.ui.toc_visible = !self.draft.ui.toc_visible,
                     2 => self.draft.ui.md_filter_ai = !self.draft.ui.md_filter_ai,
                     3 => self.draft.ui.img_auto_hide_bar = !self.draft.ui.img_auto_hide_bar,
-                    4 => {
+                    4 => self.draft.autoplay = !self.draft.autoplay,
+                    5 => {
                         let next = !self.draft.apps.on(FileManager::Everything);
                         self.draft.apps.set(FileManager::Everything, next);
                     }
@@ -2092,6 +2790,24 @@ impl Customizer {
                 if let Some(path) = &self.path {
                     tray::open_in_notepad(path);
                 }
+                WinAction::None
+            }
+            Some(HoverTarget::ClearWordCache) => {
+                let before = self.word_cache.count;
+                let (removed, failed) = clear_word_cache();
+                self.word_cache = scan_word_cache();
+                if removed > 0 && failed == 0 {
+                    self.show_toast("已清理 Word 精确页缓存");
+                } else if removed > 0 && failed > 0 {
+                    self.show_toast(format!("已清理 {removed} 个缓存文件，另有 {failed} 个正在使用中"));
+                } else if failed > 0 {
+                    self.show_toast("缓存文件正在预览中，请关闭对应预览窗后再清理");
+                } else if before == 0 {
+                    self.show_toast("当前暂无 Word 精确页缓存");
+                } else {
+                    self.show_toast("已清理 Word 精确页缓存");
+                }
+                self.invalidate();
                 WinAction::None
             }
             None => WinAction::None,
@@ -2178,6 +2894,16 @@ impl Customizer {
                     .find(|(_, zr, _)| zr.inflate(24.0).contains(x, y))
                     .map(|(pos, _, _)| pos);
                 DragState::SettingsRegion { current_pt: (x, y), hovered }
+            }
+            DragState::WidthSlider => {
+                let next_w = slider_value_from_x(x, tab2_width_track_rect(), WIN_W_MIN, WIN_W_MAX, WIN_SIZE_STEP);
+                self.set_custom_width(next_w);
+                DragState::WidthSlider
+            }
+            DragState::HeightSlider => {
+                let next_h = slider_value_from_x(x, tab2_height_track_rect(), WIN_H_MIN, WIN_H_MAX, WIN_SIZE_STEP);
+                self.set_custom_height(next_h);
+                DragState::HeightSlider
             }
         }
     }
@@ -2316,16 +3042,18 @@ impl Customizer {
 
     fn update_cursor(&self) {
         let hcursor = unsafe {
-            if self.drag.is_some() {
-                cursor::closed_hand()
-            } else {
-                match self.hover {
+            match &self.drag {
+                Some(DragState::WidthSlider | DragState::HeightSlider) => {
+                    LoadCursorW(None, IDC_HAND).unwrap_or_default()
+                }
+                Some(_) => cursor::closed_hand(),
+                None => match self.hover {
                     Some(HoverTarget::Button(..) | HoverTarget::ToolbarGrip | HoverTarget::TocGrip | HoverTarget::SettingsGear) => {
                         cursor::open_hand()
                     }
                     Some(_) => LoadCursorW(None, IDC_HAND).unwrap_or_default(),
                     None => LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                }
+                },
             }
         };
         unsafe {
@@ -2429,6 +3157,7 @@ pub fn run(_updated_from: Option<&str>) {
             flips: HashMap::new(),
             geom: LayoutGeom::default(),
             toast: None,
+            word_cache: scan_word_cache(),
             timer_on: false,
             tracking_mouse: false,
         };

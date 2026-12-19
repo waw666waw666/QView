@@ -30,6 +30,8 @@ pub enum Grant {
     Open(PathBuf),
     /// Open this file beside the anchor, refusing a symbolic link or junction there.
     OpenBeside(PathBuf),
+    /// Open this subfolder below a folder anchor, refusing symbolic links or junctions along the way.
+    OpenDirBeside(PathBuf),
     /// Resolve `link` from the document `from` by the link rules; open it only if the target
     /// still names a picture ([`is_picture`]).
     Picture { from: PathBuf, link: PathBuf },
@@ -83,6 +85,12 @@ pub fn grant(kind: FileKind, request: &str, anchor: Option<Anchor<'_>>, given_by
         },
         FileKind::File => {
             let Some(anchor) = anchor else { return Grant::Refuse(NoAnchor) };
+            if anchor.is_dir {
+                return match child_under_dir(anchor.real, request) {
+                    Some(joined) => Grant::OpenBeside(PathBuf::from(joined)),
+                    None => Grant::Refuse(NotBeside),
+                };
+            }
             let Some((dir, own)) = split(anchor.real) else { return Grant::Refuse(NoAnchor) };
             // Only the name is taken from the request: the folder is always the anchor's.
             let Some((_, name)) = split(request) else { return Grant::Refuse(NotBeside) };
@@ -93,6 +101,11 @@ pub fn grant(kind: FileKind, request: &str, anchor: Option<Anchor<'_>>, given_by
         }
         FileKind::Folder => {
             let Some(anchor) = anchor else { return Grant::Refuse(NoAnchor) };
+            if anchor.is_dir {
+                if let Some(joined) = child_under_dir(anchor.real, request) {
+                    return Grant::OpenDirBeside(PathBuf::from(joined));
+                }
+            }
             let folder = match anchor.is_dir {
                 true => trim(anchor.real),
                 false => match split(anchor.real) {
@@ -110,6 +123,15 @@ pub fn grant(kind: FileKind, request: &str, anchor: Option<Anchor<'_>>, given_by
         }
         FileKind::Picture => {
             let Some(anchor) = anchor else { return Grant::Refuse(NoAnchor) };
+            if anchor.is_dir {
+                if !is_picture(Path::new(request)) {
+                    return Grant::Refuse(NotAPicture);
+                }
+                return match child_under_dir(anchor.real, request) {
+                    Some(joined) => Grant::OpenBeside(PathBuf::from(joined)),
+                    None => Grant::Refuse(NotBeside),
+                };
+            }
             if !links_pictures(Path::new(anchor.real)) {
                 return Grant::Refuse(LinksNoPictures);
             }
@@ -147,10 +169,52 @@ pub fn is_picture(path: &Path) -> bool {
     crate::documents::image::EXTENSIONS.contains(&ext.as_str()) || ext == "svg"
 }
 
+/// Checks (Windows case- and separator-insensitively) that `request` lies strictly below
+/// `anchor_dir` (one or more levels deep), rejecting `..`, `.`, empty segments, NUL bytes, and
+/// `:` (drive or alternate-data-stream injection), and returns the normalized path under
+/// `anchor_dir`.
+pub fn child_under_dir(anchor_dir: &str, request: &str) -> Option<String> {
+    let base = trim(anchor_dir);
+    if base.is_empty() {
+        return None;
+    }
+    let mut req_chars = request.char_indices();
+    for ac in base.chars() {
+        let (_, rc) = req_chars.next()?;
+        let matched = ac == rc || (is_sep(ac) && is_sep(rc)) || ac.to_lowercase().eq(rc.to_lowercase());
+        if !matched {
+            return None;
+        }
+    }
+    let rel_start = if base.ends_with(is_sep) {
+        req_chars.next()?.0
+    } else {
+        let (_, sep) = req_chars.next()?;
+        if !is_sep(sep) {
+            return None;
+        }
+        req_chars.next()?.0
+    };
+    let rel = &request[rel_start..];
+    let rel = rel.strip_suffix(is_sep).unwrap_or(rel);
+    if rel.is_empty() {
+        return None;
+    }
+    let mut out = base.to_string();
+    for seg in rel.split(is_sep) {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') || seg.contains('\0') {
+            return None;
+        }
+        out = join(&out, seg);
+    }
+    Some(out)
+}
+
 /// The Viewer's side: which of its given files (`given`, newest last) to name as the anchor
 /// for request `kind` of `path`, as an index into `given`. The one the Helper's rule judges
-/// from: the file itself; for a folder, a file directly inside it; for a file, one beside it
-/// (for either kind, one beside it, else one inside it); for anything else, or when none fits (the path may reach the file another way, a mapped
+/// from: the file itself; an ancestor folder holding `path`; for a folder, a file directly
+/// inside it; for a file, one beside it (for either kind, one beside it, else one inside it);
+/// for anything else, or when none fits (the path may reach the file another way, a mapped
 /// drive say, which the Helper sees through), the newest.
 pub fn anchor_for(given: &[&Path], kind: FileKind, path: &Path) -> Option<usize> {
     let path = path.to_string_lossy();
@@ -158,6 +222,11 @@ pub fn anchor_for(given: &[&Path], kind: FileKind, path: &Path) -> Option<usize>
     let newest = |f: &dyn Fn(&str) -> bool| texts.iter().rposition(|t| f(t));
     let parent = |p: &str| split(p).map(|(d, _)| d.to_string());
     let itself = newest(&|t| same(t, &path));
+    let ancestor = || {
+        matches!(kind, FileKind::File | FileKind::Folder | FileKind::Any | FileKind::Picture)
+            .then(|| newest(&|t| child_under_dir(t, &path).is_some()))
+            .flatten()
+    };
     let inside = || newest(&|t| parent(t).is_some_and(|d| same(&d, &path)));
     let beside = || newest(&|t| parent(t).zip(parent(&path)).is_some_and(|(a, b)| same(&a, &b)));
     let near = match kind {
@@ -166,7 +235,7 @@ pub fn anchor_for(given: &[&Path], kind: FileKind, path: &Path) -> Option<usize>
         FileKind::Any => beside().or_else(inside),
         _ => None,
     };
-    itself.or(near).or(given.len().checked_sub(1))
+    itself.or_else(ancestor).or(near).or(given.len().checked_sub(1))
 }
 
 /// Whether two paths name the same file, ignoring case and a trailing separator.
@@ -231,4 +300,110 @@ fn split(path: &str) -> Option<(&str, &str)> {
     // `C:\a` splits as `C:` + `a`: the folder is the root, `C:\`.
     let dir = if dir.len() == 2 && dir.ends_with(':') { &path[..at + 1] } else { dir };
     (!dir.is_empty() && !name.is_empty()).then_some((dir, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(real: &str) -> Option<Anchor<'_>> {
+        Some(Anchor { real, is_dir: true })
+    }
+
+    #[test]
+    fn child_under_dir_accepts_direct_and_nested_children() {
+        assert_eq!(
+            child_under_dir(r"C:\Users\u\17_测试子文件夹", r"C:\Users\u\17_测试子文件夹\数据清单.txt"),
+            Some(r"C:\Users\u\17_测试子文件夹\数据清单.txt".to_string())
+        );
+        assert_eq!(
+            child_under_dir(r"C:\Users\u\Docs\", r"c:/users/u/docs/sub/deep/说明.md"),
+            Some(r"C:\Users\u\Docs\sub\deep\说明.md".to_string())
+        );
+        assert_eq!(
+            child_under_dir(r"C:\Users\u\Docs", r"C:\Users\u\Docs\sub\"),
+            Some(r"C:\Users\u\Docs\sub".to_string())
+        );
+        assert_eq!(
+            child_under_dir(r"C:\Users\u\Docs", r"C:\Users\u\Docs\.zip"),
+            Some(r"C:\Users\u\Docs\.zip".to_string())
+        );
+        assert_eq!(
+            child_under_dir(r"C:\", r"C:\top.txt"),
+            Some(r"C:\top.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn child_under_dir_rejects_traversal_streams_and_sibling_prefixes() {
+        let base = r"C:\Users\u\Docs";
+        for bad in [
+            r"C:\Users\u\Docs",
+            r"C:\Users\u\Docs\",
+            r"C:\Users\u\Docs2\a.txt",
+            r"C:\Users\u\Docs\..\secret.txt",
+            r"C:\Users\u\Docs\sub\..\secret.txt",
+            r"C:\Users\u\Docs\.\a.txt",
+            r"C:\Users\u\Docs\sub\.\a.txt",
+            r"C:\Users\u\Docs\\a.txt",
+            r"C:\Users\u\Docs\sub\\a.txt",
+            r"C:\Users\u\Docs\sub\\",
+            r"C:\Users\u\Docs\a.txt:Zone.Identifier",
+            r"C:\Users\u\Docs\D:\evil.txt",
+            "C:\\Users\\u\\Docs\\a\0b.txt",
+        ] {
+            assert_eq!(child_under_dir(base, bad), None, "must reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn dir_anchor_grants_child_files_nested_folders_and_pictures() {
+        let a = dir(r"C:\Users\u\17_测试子文件夹");
+        assert_eq!(
+            grant(FileKind::File, r"C:\Users\u\17_测试子文件夹\数据清单.txt", a, false),
+            Grant::OpenBeside(PathBuf::from(r"C:\Users\u\17_测试子文件夹\数据清单.txt"))
+        );
+        assert_eq!(
+            grant(FileKind::File, r"c:/users/u/17_测试子文件夹/sub/note.md", a, false),
+            Grant::OpenBeside(PathBuf::from(r"C:\Users\u\17_测试子文件夹\sub\note.md"))
+        );
+        assert_eq!(
+            grant(FileKind::Folder, r"C:\Users\u\17_测试子文件夹", a, false),
+            Grant::Open(PathBuf::from(r"C:\Users\u\17_测试子文件夹"))
+        );
+        assert_eq!(
+            grant(FileKind::Folder, r"C:\Users\u\17_测试子文件夹\sub\deep", a, false),
+            Grant::OpenDirBeside(PathBuf::from(r"C:\Users\u\17_测试子文件夹\sub\deep"))
+        );
+        assert_eq!(
+            grant(FileKind::Picture, r"C:\Users\u\17_测试子文件夹\缩略图表.png", a, false),
+            Grant::OpenBeside(PathBuf::from(r"C:\Users\u\17_测试子文件夹\缩略图表.png"))
+        );
+        assert_eq!(
+            grant(FileKind::Picture, r"C:\Users\u\17_测试子文件夹\secret.txt", a, false),
+            Grant::Refuse(Refusal::NotAPicture)
+        );
+        assert_eq!(
+            grant(FileKind::File, r"C:\Users\u\17_测试子文件夹\..\secret.txt", a, false),
+            Grant::Refuse(Refusal::NotBeside)
+        );
+        assert_eq!(
+            grant(FileKind::Folder, r"C:\Users\u\17_测试子文件夹\..\other", a, false),
+            Grant::Refuse(Refusal::OtherFolder)
+        );
+        assert_eq!(
+            grant(FileKind::Picture, r"C:\Users\u\outside.png", a, false),
+            Grant::Refuse(Refusal::NotBeside)
+        );
+    }
+
+    #[test]
+    fn anchor_for_prefers_ancestor_folder_for_descendant_requests() {
+        let given = [Path::new(r"C:\Users\u\17_测试子文件夹"), Path::new(r"C:\Other\recent.txt")];
+        assert_eq!(anchor_for(&given, FileKind::File, Path::new(r"C:\Users\u\17_测试子文件夹\数据清单.txt")), Some(0));
+        assert_eq!(anchor_for(&given, FileKind::File, Path::new(r"C:\Users\u\17_测试子文件夹\sub\deep.md")), Some(0));
+        assert_eq!(anchor_for(&given, FileKind::Folder, Path::new(r"C:\Users\u\17_测试子文件夹\sub")), Some(0));
+        assert_eq!(anchor_for(&given, FileKind::Any, Path::new(r"C:\Users\u\17_测试子文件夹\sub")), Some(0));
+        assert_eq!(anchor_for(&given, FileKind::Picture, Path::new(r"C:\Users\u\17_测试子文件夹\说明.md")), Some(0));
+    }
 }

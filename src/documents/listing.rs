@@ -164,6 +164,27 @@ pub fn new_with(
     Box::new(doc)
 }
 
+/// A folder listing rooted at `root`: clicking a file previews it in place, and clicking a
+/// subfolder drills into it, with Back returning one level at a time.
+pub fn new_folder(
+    root: PathBuf,
+    entries: impl Entries + 'static,
+    empty: &'static str,
+    ctx: &OpenContext,
+    again: Option<Again>,
+) -> Box<dyn Document> {
+    let bg = host(ctx);
+    let mut doc = Listing::blank("folder", empty, bg, ctx, None);
+    if ctx.embedded_rows.is_none() {
+        doc.folder_root = Some(root);
+        doc.ctx = Some(ctx.clone());
+    }
+    doc.again = again.filter(|_| ctx.embedded_rows.is_none());
+    doc.counts_rest = true;
+    doc.source = Some(Box::new(entries));
+    Box::new(doc)
+}
+
 /// A listing of one file (what a compressed file that holds no tar holds). With `size`, the
 /// size column shows "…" until the job has found it.
 pub fn single(entry: Entry, size: Option<SizeJob>, kind: &'static str, ctx: &OpenContext) -> Box<dyn Document> {
@@ -476,7 +497,9 @@ struct Listing {
     late_size: bool,
     /// Copies a file out of the archive; `None` for a folder or an archive that can't.
     extract: Option<Extract>,
-    /// What a copied-out file is opened with.
+    /// Disk directory for a folder listing, so clicking rows opens files/subfolders directly.
+    folder_root: Option<PathBuf>,
+    /// What a copied-out or folder child file is opened with.
     ctx: Option<OpenContext>,
     /// The file being previewed in the listing's place.
     inside: Option<Inside>,
@@ -620,6 +643,7 @@ impl Listing {
             late_size: false,
             ctx: extract.as_ref().map(|_| ctx.clone()),
             extract,
+            folder_root: None,
             inside: None,
             temp: None,
             copies: 0,
@@ -636,14 +660,17 @@ impl Listing {
         }
     }
 
-    /// Closes the file being previewed, if any, and deletes its copy.
+    /// Closes the file being previewed, if any, and deletes its temporary copy (never touches
+    /// real disk files opened from a folder listing, where `inside.file` is empty).
     fn close_inside(&mut self) {
         if let Some(inside) = self.inside.take() {
-            // The document (and any map of the file) goes first, then the file it was opened from.
+            // The document (and any map of the file) goes first, then any temporary copy it was opened from.
             drop(inside.doc);
-            if std::fs::remove_file(&inside.file).is_ok() {
-                if let Some(folder) = inside.file.parent() {
-                    let _ = std::fs::remove_dir(folder);
+            if !inside.file.as_os_str().is_empty() {
+                if std::fs::remove_file(&inside.file).is_ok() {
+                    if let Some(folder) = inside.file.parent() {
+                        let _ = std::fs::remove_dir(folder);
+                    }
                 }
             }
         }
@@ -661,7 +688,7 @@ impl Listing {
 
     /// True if a click on a file row opens it.
     fn opens_files(&self) -> bool {
-        self.extract.is_some() && !self.late_size
+        (self.extract.is_some() || self.folder_root.is_some()) && !self.late_size
     }
 
     /// A folder of this preview's own in the temporary folder, made on first use.
@@ -1090,8 +1117,12 @@ impl Listing {
 
     /// Whether a folder starts open: every folder of a listing that fits on a screen or two;
     /// in a longer one only the top level (and the one folder at the top, if everything is in
-    /// one), so a big archive opens as a short list of folders.
+    /// one), so a big archive opens as a short list of folders. For a disk folder listing,
+    /// subfolders are entered by clicking, so their arrow points right.
     fn open_by_default(&self, row: &Row, roots: usize) -> bool {
+        if self.folder_root.is_some() {
+            return false;
+        }
         self.rows.len() <= OPEN_ALL_UP_TO || (roots == 1 && row.depth == 0)
     }
 
@@ -1186,7 +1217,10 @@ impl Document for Listing {
     fn view(&mut self, vp: &Viewport, m: &dyn Measure) -> Frame {
         if let Some(inside) = &mut self.inside {
             let mut f = inside.doc.view(vp, m);
-            if !vp.text_only {
+            if inside.doc.in_subview() {
+                // An inner listing already drew its own Back button; let clicks step back one level.
+                inside.button = Rect::new(0, 0, 0, 0);
+            } else if !vp.text_only {
                 inside.button = back_button(&mut f, vp, m);
             }
             return f;
@@ -1346,6 +1380,13 @@ impl Document for Listing {
         }
         let at = self.row_at(vp, m, y)?;
         let row = &self.rows[at];
+        if let Some(root) = &self.folder_root {
+            let child = root.join(&row.path);
+            let ctx = self.ctx.as_ref().expect("a context wherever folder entries can be opened");
+            let doc = super::open(&child, ctx);
+            self.inside = Some(Inside { doc, file: PathBuf::new(), back: *vp, button: Rect::new(0, 0, 0, 0) });
+            return Some(vp.scrolled(0, 0));
+        }
         if !row.is_dir {
             if !self.opens_files() {
                 return None;
@@ -1362,7 +1403,16 @@ impl Document for Listing {
     /// Ctrl+click picks a row (or drops it), Shift+click picks a run of rows; the bar at the
     /// bottom then offers "Copy to...".
     fn click_with(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
-        if self.inside.is_some() || !self.opens_files() {
+        if let Some(inside) = &mut self.inside {
+            let b = inside.button;
+            if x >= b.x && x < b.right() && y >= b.y && y < b.bottom() {
+                let back = inside.back;
+                self.close_inside();
+                return Some(back);
+            }
+            return inside.doc.click_with(vp, m, x, y, ctrl, shift);
+        }
+        if self.extract.is_none() || self.late_size {
             return self.click(vp, m, x, y);
         }
         if let Some((copy, clear, bar)) = self.bar {
@@ -1448,6 +1498,14 @@ impl Document for Listing {
         self.inside.as_mut().is_some_and(|i| i.doc.media_key(key))
     }
 
+    fn drag(&mut self, vp: &Viewport, x: i32, y: i32) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.doc.drag(vp, x, y))
+    }
+
+    fn take_volume(&mut self) -> Option<u8> {
+        self.inside.as_mut().and_then(|i| i.doc.take_volume())
+    }
+
     fn repaint_after(&self) -> Option<u32> {
         self.inside.as_ref().and_then(|i| i.doc.repaint_after())
     }
@@ -1508,6 +1566,10 @@ impl Document for Listing {
 
     fn image_checker(&self) -> bool {
         self.inside.as_ref().is_some_and(|i| i.doc.image_checker())
+    }
+
+    fn in_subview(&self) -> bool {
+        self.inside.is_some()
     }
 }
 
