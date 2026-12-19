@@ -594,28 +594,37 @@ impl ChromeState {
             let btn_h = px(34);
             let btn_y = (topbar_h - btn_h) / 2;
             let gap = px(3);
+            let in_subview = !ctx.subview_trail.is_empty();
+
+            // Always anchor the subview "← 返回" pill at the far left of the 44px topbar (x = 8px)
+            // so Back navigation stays in one predictable OS-native corner across all toolbar docks.
+            let mut left_cursor = px(8);
+            if in_subview {
+                if let Some(back_right) = self.draw_topbar_back_button(&mut frame, left_cursor, right_cursor - px(48), topbar_h, &ui, m) {
+                    left_cursor = back_right + px(8);
+                    if ctx.ui_cfg.toolbar_pos == ToolbarPos::TopLeft {
+                        frame.fill(Rect::new(left_cursor, (topbar_h - px(16)) / 2, 1, px(16)), ui.border_strong);
+                        left_cursor += px(8);
+                    }
+                }
+            }
 
             match ctx.ui_cfg.toolbar_pos {
                 ToolbarPos::TopLeft => {
-                    let mut x = px(8);
-                    let title_reserve = if ctx.subview_trail.is_empty() { px(140) } else { px(220) };
+                    let mut x = left_cursor;
+                    let title_reserve = if in_subview { px(190) } else { px(140) };
                     let max_tb_x = (right_cursor - title_reserve).max(x + btn_h + px(16));
-                    let mut drew_brick = false;
                     for b in &outer_bricks {
                         let bw = self.brick_width(b, show_labels, m);
-                        if x + bw + px(48) > max_tb_x {
+                        if x + bw + px(42) > max_tb_x {
                             break;
                         }
                         let r = Rect::new(x, btn_y, bw, btn_h);
                         self.draw_toolbar_button(&mut frame, r, b, show_labels, &ui, m);
                         x += bw + gap;
-                        drew_brick = true;
                     }
-                    // Thin divider + `···` overflow button.
-                    if drew_brick {
-                        frame.fill(Rect::new(x + px(2), (topbar_h - px(18)) / 2, 1, px(18)), ui.border_strong);
-                        x += px(7);
-                    }
+                    // Unified tool cluster: `···` sits directly after the outer buttons, followed by
+                    // one crisp divider before the file icon + title/breadcrumb zone.
                     let mr = Rect::new(x, btn_y, btn_h, btn_h);
                     more_anchor = mr;
                     self.draw_more_button(&mut frame, mr, &ui);
@@ -626,15 +635,13 @@ impl ChromeState {
                     self.draw_topbar_title(&mut frame, x, right_cursor - px(4), topbar_h, ctx, &ui, m);
                 }
                 ToolbarPos::TopRight => {
-                    // Place `···` + divider + outer buttons right-aligned before `right_cursor`,
-                    // maintaining clear spacing to the TopRight settings gear when both sit top-right.
+                    // Unified right-aligned tool cluster before `right_cursor` (and clear of TopRight gear).
                     let mr = Rect::new(right_cursor - btn_h, btn_y, btn_h, btn_h);
                     more_anchor = mr;
                     self.draw_more_button(&mut frame, mr, &ui);
-                    let sep_x = mr.x - px(6);
-                    let mut rx = sep_x - px(5);
-                    let min_title_room = if ctx.subview_trail.is_empty() { px(180) } else { px(240) };
-                    let mut drew_brick = false;
+                    let mut rx = mr.x - gap;
+                    let title_left = if in_subview { left_cursor + px(2) } else { px(12) };
+                    let min_title_room = title_left + if in_subview { px(180) } else { px(170) };
                     for b in outer_bricks.iter().rev() {
                         let bw = self.brick_width(b, show_labels, m);
                         if rx - bw < min_title_room {
@@ -643,18 +650,13 @@ impl ChromeState {
                         let r = Rect::new(rx - bw, btn_y, bw, btn_h);
                         self.draw_toolbar_button(&mut frame, r, b, show_labels, &ui, m);
                         rx = r.x - gap;
-                        drew_brick = true;
                     }
-                    let title_right = if drew_brick {
-                        frame.fill(Rect::new(sep_x, (topbar_h - px(18)) / 2, 1, px(18)), ui.border_strong);
-                        rx - px(10)
-                    } else {
-                        mr.x - px(10)
-                    };
-                    self.draw_topbar_title(&mut frame, px(12), title_right, topbar_h, ctx, &ui, m);
+                    let title_right = (rx - px(8)).min(mr.x - px(8));
+                    self.draw_topbar_title(&mut frame, title_left, title_right, topbar_h, ctx, &ui, m);
                 }
                 ToolbarPos::LeftRail | ToolbarPos::BottomCenter => {
-                    self.draw_topbar_title(&mut frame, px(12), right_cursor - px(4), topbar_h, ctx, &ui, m);
+                    let title_left = if in_subview { left_cursor + px(2) } else { px(12) };
+                    self.draw_topbar_title(&mut frame, title_left, right_cursor - px(4), topbar_h, ctx, &ui, m);
                 }
             }
         }
@@ -1172,6 +1174,68 @@ impl ChromeState {
         }
     }
 
+    /// Draws the native 44px topbar "← 返回" capsule button at `left_x`, returning its right edge.
+    fn draw_topbar_back_button(
+        &mut self,
+        frame: &mut Frame,
+        left_x: i32,
+        right_limit: i32,
+        topbar_h: i32,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) -> Option<i32> {
+        let px = |v: i32| scale_px(v, self.scale);
+        let avail = right_limit - left_x;
+        if avail < px(30) {
+            return None;
+        }
+        let btn_h = px(30);
+        let btn_y = (topbar_h - btn_h) / 2;
+        let icon_s = px(14);
+        let label = "返回";
+        let label_st = TextStyle::sized(px(12)).colored(ui.text);
+        let label_w = m.text_width(label, &label_st);
+        let full_w = px(8) + icon_s + px(4) + label_w + px(10);
+        let (btn_w, show_label) = if avail >= full_w {
+            (full_w, true)
+        } else {
+            (btn_h.min(avail), false)
+        };
+        let btn_r = Rect::new(left_x, btn_y, btn_w, btn_h);
+        let pressed = self.pressed_hit == Some(HitZone::BackBtn);
+        let hovered = self.hover_hit == Some(HitZone::BackBtn);
+        let fill = if pressed {
+            ui.surface_press
+        } else if hovered {
+            ui.surface_hover
+        } else {
+            ui.surface
+        };
+        ui_icons::rounded_box(
+            frame,
+            btn_r,
+            px(7) as f32,
+            Some(fill),
+            Some((ui.border_strong, 1.0, Dash::Solid)),
+        );
+
+        let stroke = (1.45 * self.scale).max(1.2);
+        if show_label {
+            let ir = Rect::new(btn_r.x + px(8), btn_r.y + (btn_r.h - icon_s) / 2, icon_s, icon_s);
+            ui_icons::draw(frame, ir, UiIcon::Back, ui.text, stroke);
+            let lh = m.line_height(&label_st);
+            let tx = ir.right() + px(4);
+            let ty = btn_r.y + (btn_r.h - lh) / 2;
+            frame.text(Rect::new(tx, ty, (btn_r.right() - tx - px(4)).max(0), lh), label, label_st);
+        } else {
+            let ir = Rect::new(btn_r.x + (btn_r.w - icon_s) / 2, btn_r.y + (btn_r.h - icon_s) / 2, icon_s, icon_s);
+            ui_icons::draw(frame, ir, UiIcon::Back, ui.text, stroke);
+        }
+
+        self.buttons.push((btn_r, HitZone::BackBtn, "返回上一级".into(), "Backspace".into()));
+        Some(btn_r.right())
+    }
+
     fn draw_topbar_title(
         &mut self,
         frame: &mut Frame,
@@ -1183,58 +1247,8 @@ impl ChromeState {
         m: &dyn Measure,
     ) {
         let px = |v: i32| scale_px(v, self.scale);
-        let mut cur_x = left_x;
+        let cur_x = left_x;
         let in_subview = !ctx.subview_trail.is_empty();
-
-        // Native 44px topbar "← 返回" capsule button when viewing a drilled-in folder/archive item.
-        if in_subview && right_x - cur_x >= px(32) {
-            let btn_h = px(28);
-            let btn_y = (topbar_h - btn_h) / 2;
-            let icon_s = px(14);
-            let label = "返回";
-            let label_st = TextStyle::sized(px(12)).colored(ui.text);
-            let label_w = m.text_width(label, &label_st);
-            let full_w = px(8) + icon_s + px(4) + label_w + px(10);
-            let avail_btn = right_x - cur_x;
-            let (btn_w, show_label) = if avail_btn >= full_w {
-                (full_w, true)
-            } else {
-                (btn_h.min(avail_btn), false)
-            };
-            let btn_r = Rect::new(cur_x, btn_y, btn_w, btn_h);
-            let pressed = self.pressed_hit == Some(HitZone::BackBtn);
-            let hovered = self.hover_hit == Some(HitZone::BackBtn);
-            let fill = if pressed {
-                ui.surface_press
-            } else if hovered {
-                ui.surface_hover
-            } else {
-                ui.surface
-            };
-            ui_icons::rounded_box(
-                frame,
-                btn_r,
-                px(7) as f32,
-                Some(fill),
-                Some((ui.border_strong, 1.0, Dash::Solid)),
-            );
-
-            let stroke = (1.45 * self.scale).max(1.2);
-            if show_label {
-                let ir = Rect::new(btn_r.x + px(8), btn_r.y + (btn_r.h - icon_s) / 2, icon_s, icon_s);
-                ui_icons::draw(frame, ir, UiIcon::Back, ui.text, stroke);
-                let lh = m.line_height(&label_st);
-                let tx = ir.right() + px(4);
-                let ty = btn_r.y + (btn_r.h - lh) / 2;
-                frame.text(Rect::new(tx, ty, (btn_r.right() - tx - px(4)).max(0), lh), label, label_st);
-            } else {
-                let ir = Rect::new(btn_r.x + (btn_r.w - icon_s) / 2, btn_r.y + (btn_r.h - icon_s) / 2, icon_s, icon_s);
-                ui_icons::draw(frame, ir, UiIcon::Back, ui.text, stroke);
-            }
-
-            self.buttons.push((btn_r, HitZone::BackBtn, "返回上一级".into(), "Backspace".into()));
-            cur_x = btn_r.right() + px(10);
-        }
 
         let avail = right_x - cur_x;
         if avail < px(32) {
