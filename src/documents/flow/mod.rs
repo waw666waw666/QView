@@ -185,6 +185,8 @@ enum Placed {
     UiText { rect: Rect, text: String, style: TextStyle },
     /// Clickable copy pill on a [`Block::CodeBox`] header.
     CopyButton { rect: Rect, id: usize, style: TextStyle },
+    /// Hoverable header strip of a [`Block::ThinkBox`] card.
+    ThinkHeader { rect: Rect, id: usize, expanded: bool },
     Picture { rect: Rect, key: String },
     Placeholder { rect: Rect, label: &'static str },
 }
@@ -197,6 +199,7 @@ impl Placed {
             ) => *rect,
             Placed::UiText { rect, .. }
             | Placed::CopyButton { rect, .. }
+            | Placed::ThinkHeader { rect, .. }
             | Placed::Picture { rect, .. }
             | Placed::Placeholder { rect, .. } => *rect,
         }
@@ -605,6 +608,7 @@ impl Flow<'_> {
                 pen: Some(Pen { color: ui.border_strong, width: stroke, dash: Dash::Solid }),
             }),
         }));
+        self.out.push(Placed::ThinkHeader { rect: header_rect, id, expanded });
         // Left rounded accent pill bar.
         let bar_col = if expanded { ui.accent } else { ui.text_muted };
         let bar_h = (total_h - 2 * bar_inset_y).max(bar_w);
@@ -899,6 +903,8 @@ pub struct FlowView {
     viewed: bool,
     /// CodeBox id whose copy pill was just clicked (shows `"已复制"`).
     copied_code: Option<usize>,
+    /// Index into `Layout::hits` currently hovered by the mouse pointer.
+    hover_hit: Option<usize>,
 }
 
 impl FlowView {
@@ -916,6 +922,7 @@ impl FlowView {
             layout: None,
             viewed: false,
             copied_code: None,
+            hover_hit: None,
         }
     }
 
@@ -931,6 +938,7 @@ impl FlowView {
             self.max_content_width = max_content_width;
             self.layout = None;
             self.viewed = false;
+            self.hover_hit = None;
         }
     }
 
@@ -940,6 +948,7 @@ impl FlowView {
             self.line_spacing_pct = pct;
             self.layout = None;
             self.viewed = false;
+            self.hover_hit = None;
         }
     }
 
@@ -958,6 +967,7 @@ impl FlowView {
         self.layout = None;
         self.viewed = false;
         self.copied_code = None;
+        self.hover_hit = None;
         self.pictures.clear();
     }
 
@@ -972,6 +982,7 @@ impl FlowView {
         self.layout = None;
         self.viewed = false;
         self.copied_code = None;
+        self.hover_hit = None;
     }
 
     /// Document outline items (laid-out heading positions, falling back to scanning any
@@ -1018,6 +1029,11 @@ impl FlowView {
         self.hit_at(vp, m, x, y).is_some()
     }
 
+    pub fn hover(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        let next = if x < 0 || y < 0 { None } else { self.hit_at(vp, m, x, y) };
+        std::mem::replace(&mut self.hover_hit, next) != next
+    }
+
     pub fn click(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
         let idx = self.hit_at(vp, m, x, y)?;
         enum Action {
@@ -1039,6 +1055,7 @@ impl FlowView {
                     self.layout = None;
                     self.viewed = false;
                     self.copied_code = None;
+                    self.hover_hit = None;
                 }
                 Some(*vp)
             }
@@ -1052,6 +1069,7 @@ impl FlowView {
         let fresh = matches!(&self.layout, Some(l) if l.width == vp.width && l.factor == factor);
         if !fresh {
             self.pictures.clear();
+            self.hover_hit = None;
             self.layout = Some(Layout {
                 width: vp.width,
                 factor,
@@ -1150,8 +1168,18 @@ impl FlowView {
         let label_style = RunStyle { size_pt: Some(9.0), ..RunStyle::default() }.text_style_in(vp.factor(), self.pal.text);
         let (top, bottom) = (vp.scroll_y, vp.scroll_y.saturating_add(vp.height));
         let shift = |r: Rect| Rect::new(r.x - vp.scroll_x, r.y - vp.scroll_y, r.w, r.h);
-        let FlowView { pictures, layout, pal, copied_code, .. } = self;
-        for p in &layout.as_ref().expect("laid out above").items {
+        let FlowView { pictures, layout, pal, copied_code, hover_hit, .. } = self;
+        let l = layout.as_ref().expect("laid out above");
+        let hovered_hit = hover_hit.and_then(|idx| l.hits.get(idx));
+        let hovered_code = match hovered_hit {
+            Some(HitTarget::CopyCode { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let hovered_think = match hovered_hit {
+            Some(HitTarget::ToggleThink { id, .. }) => Some(*id),
+            _ => None,
+        };
+        for p in &l.items {
             let r = p.rect();
             if r.bottom() <= top || r.y >= bottom {
                 continue;
@@ -1176,10 +1204,13 @@ impl FlowView {
                     let r = shift(*rect);
                     let ui = ui_for(pal);
                     let copied = *copied_code == Some(*id);
+                    let hovered = hovered_code == Some(*id);
                     let stroke = (1.0 * vp.factor()).max(1.0);
                     let radius = r.h as f32 * 0.5;
                     let (pill_bg, pill_border, text_color) = if copied {
                         (ui.accent_soft, ui.accent, ui.accent)
+                    } else if hovered {
+                        (ui.surface_hover, ui.border_strong, ui.text)
                     } else {
                         (ui.popover_bg, ui.border_strong, ui.text_2)
                     };
@@ -1189,6 +1220,30 @@ impl FlowView {
                     let lh = m.line_height(&text_style);
                     let ty = r.y + ((r.h - lh) / 2).max(0);
                     f.text(Rect::new(r.x, ty, r.w, lh.min(r.h)), label, text_style);
+                }
+                Placed::ThinkHeader { rect, id, expanded } => {
+                    if hovered_think == Some(*id) {
+                        let r = shift(*rect);
+                        let ui = ui_for(pal);
+                        let stroke = (1.0 * vp.factor()).max(1.0);
+                        let inset = stroke * 0.5;
+                        let radius = 8.0 * vp.factor();
+                        let hw = (r.w as f32 - stroke).max(1.0);
+                        let hh = (r.h as f32 - stroke).max(1.0);
+                        let segs = if *expanded {
+                            top_rounded_rect_segs(inset, inset, hw, hh, radius)
+                        } else {
+                            rounded_rect_segs(inset, inset, hw, hh, radius)
+                        };
+                        f.items.push(Item::Shape {
+                            rect: r,
+                            shape: Arc::new(Vector {
+                                segs,
+                                fill: Some(Brush::Solid(ui.surface_hover)),
+                                pen: Some(Pen { color: ui.border_strong, width: stroke, dash: Dash::Solid }),
+                            }),
+                        });
+                    }
                 }
                 Placed::Picture { rect, key } => {
                     let size = Size { width: rect.w, height: rect.h };
@@ -1363,5 +1418,73 @@ mod tests {
             !f.items.iter().any(|i| matches!(i, Item::Fill { .. })),
             "CodeBox and ThinkBox chrome should use smooth vector shapes instead of sharp Item::Fill blocks"
         );
+    }
+
+    #[test]
+    fn hover_highlights_code_copy_pill_and_think_header() {
+        let blocks = vec![
+            Block::CodeBox {
+                lang: "rust".into(),
+                raw: "let a = 1;".into(),
+                lines: vec![vec![("let a = 1;".into(), Palette::LIGHT.text)]],
+                bg: Palette::LIGHT.code_bg,
+                border: Palette::LIGHT.rule,
+                header_bg: Palette::LIGHT.header,
+                muted: Palette::LIGHT.muted,
+            },
+            Block::ThinkBox {
+                summary: "思考过程".into(),
+                body: vec![Block::Para(Para {
+                    inlines: vec![Inline::Text("推理正文".into(), RunStyle::default())],
+                    ..Para::default()
+                })],
+                expanded: false,
+            },
+        ];
+        let mut view = FlowView::new(blocks, Palette::LIGHT, 28, 20, TEST_HOST);
+        let vp = Viewport::new(800, 600);
+        let f = view.view(&vp, &FixedMeasure, &mut |_| None);
+        let ui = ui_for(&Palette::LIGHT);
+
+        let copy_rect = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "复制" => Some(*rect),
+                _ => None,
+            })
+            .expect("copy pill");
+        let (cx, cy) = (copy_rect.x + copy_rect.w / 2, copy_rect.y + copy_rect.h / 2);
+        assert!(view.hover(&vp, &FixedMeasure, cx, cy));
+        assert!(!view.hover(&vp, &FixedMeasure, cx, cy));
+        let fh = view.view(&vp, &FixedMeasure, &mut |_| None);
+        assert!(fh.items.iter().any(|i| matches!(
+            i,
+            Item::Shape { shape, .. }
+                if shape.fill == Some(Brush::Solid(ui.surface_hover))
+                    && shape.pen.is_some_and(|p| p.color == ui.border_strong)
+        )));
+
+        let think_rect = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text.contains("思考过程") => Some(*rect),
+                _ => None,
+            })
+            .expect("think title");
+        let (tx, ty) = (think_rect.x + 10, think_rect.y + think_rect.h / 2);
+        assert!(view.hover(&vp, &FixedMeasure, tx, ty));
+        let ft = view.view(&vp, &FixedMeasure, &mut |_| None);
+        assert!(ft.items.iter().any(|i| matches!(
+            i,
+            Item::Shape { rect, shape }
+                if rect.w > 200
+                    && shape.fill == Some(Brush::Solid(ui.surface_hover))
+                    && shape.pen.is_some_and(|p| p.color == ui.border_strong)
+        )));
+
+        assert!(view.hover(&vp, &FixedMeasure, -1, -1));
+        assert!(!view.hover(&vp, &FixedMeasure, -1, -1));
     }
 }

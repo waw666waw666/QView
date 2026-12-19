@@ -99,6 +99,7 @@ struct BrickSpec {
 /// Persistent interactive state and cached hit rectangles for the QView window chrome.
 pub struct ChromeState {
     hover_hit: Option<HitZone>,
+    pressed_hit: Option<HitZone>,
     more_open: bool,
     toc_width: i32,
     toc_scroll: i32,
@@ -140,6 +141,7 @@ impl ChromeState {
     pub fn new(toc_width: i32) -> Self {
         ChromeState {
             hover_hit: None,
+            pressed_hit: None,
             more_open: false,
             toc_width: toc_width.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX),
             toc_scroll: 0,
@@ -206,6 +208,10 @@ impl ChromeState {
         self.toc_resizing || self.scroll_dragging
     }
 
+    pub fn has_pressed(&self) -> bool {
+        self.pressed_hit.is_some()
+    }
+
     pub fn has_pending_tooltip(&self) -> bool {
         self.tooltip.is_some() && !self.tooltip_ready && !self.more_open
     }
@@ -247,6 +253,7 @@ impl ChromeState {
         self.toast = None;
         self.more_open = false;
         self.hover_hit = None;
+        self.pressed_hit = None;
         self.tooltip = None;
         self.tooltip_ready = false;
         self.toc_scroll = 0;
@@ -803,6 +810,10 @@ impl ChromeState {
         }
 
         let (new_hit, new_tip, cursor) = self.hit_test_hover(x, y);
+        if self.pressed_hit.is_some() && new_hit != self.pressed_hit {
+            self.pressed_hit = None;
+            repaint = true;
+        }
         if new_hit != self.hover_hit {
             self.hover_hit = new_hit;
             self.tooltip_ready = false;
@@ -818,6 +829,9 @@ impl ChromeState {
     pub fn on_mouse_leave(&mut self) -> bool {
         let mut repaint = false;
         if self.hover_hit.take().is_some() {
+            repaint = true;
+        }
+        if self.pressed_hit.take().is_some() {
             repaint = true;
         }
         if self.tooltip.take().is_some() || self.tooltip_ready {
@@ -839,6 +853,7 @@ impl ChromeState {
     pub fn on_mouse_down(&mut self, x: i32, y: i32, extent_h: i32, _cur_scroll_y: i32) -> ChromeAction {
         self.tooltip_ready = false;
         self.tooltip = None;
+        self.pressed_hit = None;
 
         // 1. Overflow popup takes absolute priority while open.
         if self.more_open {
@@ -865,8 +880,9 @@ impl ChromeState {
         }
 
         // 3. Win11 system buttons.
-        for (r, act) in &self.sys_btns {
+        for (i, (r, act)) in self.sys_btns.iter().enumerate() {
             if contains(*r, x, y) {
+                self.pressed_hit = Some(HitZone::SysBtn(i));
                 return act.clone();
             }
         }
@@ -874,6 +890,7 @@ impl ChromeState {
         // 4. Subview Back button, toolbar bricks, `···` overflow button, and Settings gear.
         for (r, zone, _, _) in &self.buttons {
             if contains(*r, x, y) {
+                self.pressed_hit = Some(zone.clone());
                 return match zone {
                     HitZone::BackBtn => ChromeAction::GoBack,
                     HitZone::Brick(id) => ChromeAction::Brick(id.clone()),
@@ -904,6 +921,7 @@ impl ChromeState {
         // 6. Outline items.
         for (r, idx) in &self.toc_items {
             if contains(*r, x, y) {
+                self.pressed_hit = Some(HitZone::TocItem(*idx));
                 return ChromeAction::JumpOutline(*idx);
             }
         }
@@ -935,6 +953,7 @@ impl ChromeState {
     /// Ends an active TOC resize or scrollbar drag. Returns final logical `toc_width` if a
     /// TOC resize just finished so the Viewer can persist `Change::TocWidth`.
     pub fn on_mouse_up(&mut self) -> Option<i32> {
+        self.pressed_hit = None;
         self.scroll_dragging = false;
         if self.toc_resizing {
             self.toc_resizing = false;
@@ -1024,10 +1043,13 @@ impl ChromeState {
     ) {
         let px = |v: i32| scale_px(v, self.scale);
         let zone = HitZone::Brick(b.id.clone());
+        let pressed = self.pressed_hit.as_ref() == Some(&zone);
         let hovered = self.hover_hit.as_ref() == Some(&zone);
 
-        let fill = if b.active {
-            Some(if hovered { ui.surface_press } else { ui.accent_soft })
+        let fill = if pressed {
+            Some(ui.surface_press)
+        } else if b.active {
+            Some(if hovered { ui.surface_hover } else { ui.accent_soft })
         } else if hovered {
             Some(ui.surface_hover)
         } else {
@@ -1040,7 +1062,7 @@ impl ChromeState {
 
         let fg = if b.active {
             ui.accent
-        } else if hovered {
+        } else if pressed || hovered {
             ui.text
         } else {
             ui.text_2
@@ -1066,8 +1088,11 @@ impl ChromeState {
 
     fn draw_more_button(&mut self, frame: &mut Frame, rect: Rect, ui: &UiColors) {
         let px = |v: i32| scale_px(v, self.scale);
+        let pressed = self.pressed_hit == Some(HitZone::MoreBtn);
         let hovered = self.hover_hit == Some(HitZone::MoreBtn);
-        let fill = if self.more_open {
+        let fill = if pressed {
+            Some(ui.surface_press)
+        } else if self.more_open {
             Some(ui.accent_soft)
         } else if hovered {
             Some(ui.surface_hover)
@@ -1079,7 +1104,7 @@ impl ChromeState {
         }
         let fg = if self.more_open {
             ui.accent
-        } else if hovered {
+        } else if pressed || hovered {
             ui.text
         } else {
             ui.text_2
@@ -1092,16 +1117,25 @@ impl ChromeState {
 
     fn draw_settings_button(&mut self, frame: &mut Frame, rect: Rect, floating: bool, ui: &UiColors) {
         let px = |v: i32| scale_px(v, self.scale);
+        let pressed = self.pressed_hit == Some(HitZone::SettingsBtn);
         let hovered = self.hover_hit == Some(HitZone::SettingsBtn);
         if floating {
             let shadow = Rect::new(rect.x, rect.y + px(1), rect.w, rect.h);
             ui_icons::rounded_box(frame, shadow, px(8) as f32, Some(ui.paper_shadow), None);
-            let fill = if hovered { ui.surface_hover } else { ui.popover_bg };
+            let fill = if pressed {
+                ui.surface_press
+            } else if hovered {
+                ui.surface_hover
+            } else {
+                ui.popover_bg
+            };
             ui_icons::rounded_box(frame, rect, px(8) as f32, Some(fill), Some((ui.border_strong, 1.0, Dash::Solid)));
+        } else if pressed {
+            ui_icons::rounded_box(frame, rect, px(7) as f32, Some(ui.surface_press), None);
         } else if hovered {
             ui_icons::rounded_box(frame, rect, px(7) as f32, Some(ui.surface_hover), None);
         }
-        let fg = if hovered { ui.text } else { ui.text_2 };
+        let fg = if pressed || hovered { ui.text } else { ui.text_2 };
         let icon_s = px(16);
         let ir = Rect::new(rect.x + (rect.w - icon_s) / 2, rect.y + (rect.h - icon_s) / 2, icon_s, icon_s);
         ui_icons::draw(frame, ir, UiIcon::Gear, fg, (1.4 * self.scale).max(1.2));
@@ -1114,15 +1148,19 @@ impl ChromeState {
         let icon_s = px(12);
         let stroke = (1.25 * self.scale).max(1.1);
         for (i, (r, _)) in self.sys_btns.iter().enumerate() {
+            let pressed = self.pressed_hit == Some(HitZone::SysBtn(i));
             let hovered = self.hover_hit == Some(HitZone::SysBtn(i));
-            let fg = if i == 2 && hovered {
-                frame.fill(*r, Color::hex(0xC42B1C));
+            let fg = if i == 2 && (pressed || hovered) {
+                let bg = if pressed { Color::hex(0xB22417) } else { Color::hex(0xC42B1C) };
+                frame.fill(*r, bg);
                 Color::WHITE
             } else {
-                if hovered {
+                if pressed {
+                    frame.fill(*r, ui.surface_press);
+                } else if hovered {
                     frame.fill(*r, ui.surface_hover);
                 }
-                if hovered { ui.text } else { ui.text_2 }
+                if pressed || hovered { ui.text } else { ui.text_2 }
             };
             let ir = Rect::new(r.x + (r.w - icon_s) / 2, r.y + (r.h - icon_s) / 2, icon_s, icon_s);
             match i {
@@ -1164,8 +1202,15 @@ impl ChromeState {
                 (btn_h.min(avail_btn), false)
             };
             let btn_r = Rect::new(cur_x, btn_y, btn_w, btn_h);
+            let pressed = self.pressed_hit == Some(HitZone::BackBtn);
             let hovered = self.hover_hit == Some(HitZone::BackBtn);
-            let fill = if hovered { ui.surface_hover } else { ui.surface };
+            let fill = if pressed {
+                ui.surface_press
+            } else if hovered {
+                ui.surface_hover
+            } else {
+                ui.surface
+            };
             ui_icons::rounded_box(
                 frame,
                 btn_r,
@@ -1444,8 +1489,16 @@ impl ChromeState {
             let hit_rect = Rect::new(pill.x, vis_top, pill.w, vis_bot - vis_top);
 
             let is_active = ctx.active_outline == Some(idx);
+            let is_pressed = self.pressed_hit == Some(HitZone::TocItem(idx));
             let is_hovered = self.hover_hit == Some(HitZone::TocItem(idx));
-            if is_active {
+            if is_pressed {
+                ui_icons::rounded_box(frame, hit_rect, px(5) as f32, Some(ui.surface_press), None);
+                if is_active {
+                    let stripe_h = (hit_rect.h - px(10)).max(px(6));
+                    let stripe = Rect::new(hit_rect.x + px(3), hit_rect.y + (hit_rect.h - stripe_h) / 2, px(3).max(2), stripe_h);
+                    ui_icons::rounded_box(frame, stripe, 1.5, Some(ui.accent), None);
+                }
+            } else if is_active {
                 ui_icons::rounded_box(frame, hit_rect, px(5) as f32, Some(ui.accent_soft), None);
                 let stripe_h = (hit_rect.h - px(10)).max(px(6));
                 let stripe = Rect::new(hit_rect.x + px(3), hit_rect.y + (hit_rect.h - stripe_h) / 2, px(3).max(2), stripe_h);

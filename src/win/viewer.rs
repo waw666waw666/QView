@@ -48,19 +48,32 @@ use windows::{
 use super::{
     chrome::{ChromeAction, ChromeContext, ChromeState, CursorKind},
     debug, instance as win_instance,
-    paint::Gdi,
+    paint::{Canvas, Gdi, RectSnapshot, TransitionBlend, TransitionKind},
     placement,
     theme as win_theme, set_trace, start_time, trace,
     watch::{Watch, WM_FILE_CHANGED},
 };
 use qlite::debug::Event;
 
+struct ActiveTransition {
+    old: RectSnapshot,
+    kind: TransitionKind,
+    started: Instant,
+    duration_ms: u32,
+}
+
 struct Viewer {
     /// The file on show, its document, and whether it is pinned.
     shown: ShownFile,
     gdi: Gdi,
+    /// Reusable 32-bit top-down off-screen DIB canvas for compositing and 60fps transitions.
+    canvas: Canvas,
     /// Modern QView custom chrome state (topbar, rail/dock, outline sidebar, scrollbar, tooltips).
     chrome: ChromeState,
+    /// Pending click-on-release mouse press inside an interactive list row.
+    list_press: Option<(i32, i32)>,
+    /// Active 60fps slide/crossfade document transition (dropped immediately on completion).
+    transition: Option<ActiveTransition>,
     /// Optional pdfium.dll path from CLI args (needed for hot-swapping Word exact PDFs).
     pdfium: Option<PathBuf>,
     /// Cached byte size of the shown file (avoids filesystem syscalls on WM_PAINT).
@@ -107,9 +120,61 @@ const UPGRADE_MS: u32 = 45;
 /// Clears the subtle outline-jump flash highlight.
 const FLASH_TIMER: usize = 8;
 const FLASH_MS: u32 = 550;
+/// Drives 60fps smooth document transitions (drill-in, back, file swap).
+const TRANSITION_TIMER: usize = 9;
+const TRANSITION_FRAME_MS: u32 = 16;
+const TRANSITION_NAV_MS: u32 = 175;
+const TRANSITION_SWAP_MS: u32 = 115;
 /// Sent once the mouse leaves the window, after a `TrackMouseEvent` (in Win32::UI::Controls,
 /// a feature this crate does not otherwise need).
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+/// Captures the current `doc_rect` pixels from the off-screen canvas before a view change.
+fn capture_doc_snapshot(v: &Viewer) -> Option<RectSnapshot> {
+    if hosted() || v.bench || v.hidden {
+        return None;
+    }
+    let dr = v.chrome.doc_rect();
+    if dr.w <= 0 || dr.h <= 0 {
+        return None;
+    }
+    v.canvas.snapshot_rect(dr)
+}
+
+/// Starts a 60fps ease-out-cubic transition from a captured snapshot.
+unsafe fn start_transition(hwnd: HWND, old: Option<RectSnapshot>, kind: TransitionKind, duration_ms: u32) {
+    let Some(old) = old else { return };
+    if hosted() {
+        return;
+    }
+    let started = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return false };
+        if v.bench || v.hidden {
+            return false;
+        }
+        v.transition = Some(ActiveTransition { old, kind, started: Instant::now(), duration_ms });
+        true
+    });
+    if started {
+        let _ = SetTimer(hwnd, TRANSITION_TIMER, TRANSITION_FRAME_MS, None);
+    }
+}
+
+/// Immediately stops any active transition timer and frees its snapshot buffer.
+unsafe fn cancel_transition(hwnd: HWND) {
+    let _ = KillTimer(hwnd, TRANSITION_TIMER);
+    STATE.with(|s| {
+        if let Some(v) = s.borrow_mut().as_mut() {
+            v.transition = None;
+        }
+    });
+}
 
 /// The preview key from the settings file ([`qlite::hotkey::Hotkey::pack`]): it closes the
 /// Preview as Space does. Read when the Preview opens, and changed by the Helper when the
@@ -311,8 +376,11 @@ unsafe fn apply_host(hwnd: HWND, spec: HostSpec, user_theme: Choice) {
         }
     }
     // The host owns the frame: no Pin button inside it, and restore legacy overlays for hosted mode.
+    cancel_transition(hwnd);
     STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
+            v.canvas.release();
+            v.list_press = None;
             v.shown.preview_mut().set_pinned(None);
             v.shown.preview_mut().set_legacy_overlays(true);
         }
@@ -470,7 +538,10 @@ pub fn run(args: ViewerArgs, settings: Settings) {
         *s.borrow_mut() = Some(Viewer {
             shown,
             gdi: Gdi::new(),
+            canvas: Canvas::new(),
             chrome: ChromeState::new(toc_width),
+            list_press: None,
+            transition: None,
             pdfium,
             file_size,
             default_app: None,
@@ -591,13 +662,19 @@ fn swap_to(hwnd: HWND, path: &Path) -> bool {
     trace(&format!("swap {}", path.display()));
     let mut was_hidden = false;
     let mut recenter_ui: Option<UiSettings> = None;
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    let mut old_snap: Option<RectSnapshot> = None;
     let swapped = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(v) = s.as_mut() else { return false };
+        let should_transition = visible && !v.hidden && !v.bench && !hosted() && !v.shown.pinned() && !same_path(v.shown.path(), path);
+        let pre_snap = if should_transition { capture_doc_snapshot(v) } else { None };
         let opening = Instant::now();
         if !v.shown.swap(path) {
             return false;
         }
+        old_snap = pre_snap;
+        v.list_press = None;
         super::copy_out::note_shown(std::process::id(), path);
         was_hidden = std::mem::take(&mut v.hidden);
         v.file_size = active_file_size(v);
@@ -621,6 +698,11 @@ fn swap_to(hwnd: HWND, path: &Path) -> bool {
         maybe_start_word_pdf(hwnd);
         query_default_app(hwnd);
         unsafe {
+            if old_snap.is_some() {
+                start_transition(hwnd, old_snap, TransitionKind::Swap, TRANSITION_SWAP_MS);
+            } else {
+                cancel_transition(hwnd);
+            }
             set_title(hwnd);
             if let Some(ui) = &recenter_ui {
                 if !IsZoomed(hwnd).as_bool() {
@@ -693,11 +775,14 @@ fn toggle_view(hwnd: HWND) {
     }
 }
 
-/// The mouse moved with no button down, or left the window (-1, -1): lights the toggle
-/// while the mouse is over it.
+/// The mouse moved with no button down, or left the window (-1, -1): updates interactive
+/// hover state across overlay buttons, sheet tabs and document rows, syncing the cursor.
 fn hover(hwnd: HWND, x: i32, y: i32) {
-    if STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|v| v.shown.preview_mut().hover(x, y))) {
+    if STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|v| v.shown.preview_mut().hover_doc(x, y, &v.gdi))) {
         unsafe {
+            if x >= 0 && y >= 0 {
+                set_pointer(hwnd);
+            }
             let _ = InvalidateRect(hwnd, None, false);
         }
     }
@@ -731,7 +816,14 @@ unsafe fn dismiss(hwnd: HWND) {
             !v.bench && v.shown.lingers() && !v.shown.preview().document().stop_before_exit()
         })
     });
+    cancel_transition(hwnd);
     if !lingers {
+        STATE.with(|s| {
+            if let Some(v) = s.borrow_mut().as_mut() {
+                v.list_press = None;
+                v.canvas.release();
+            }
+        });
         reset_transient_chrome(hwnd);
         let _ = DestroyWindow(hwnd);
         return;
@@ -742,6 +834,8 @@ unsafe fn dismiss(hwnd: HWND) {
             if v.shown.remembers_place() && v.settings.ui.remember_window_size && !hosted() {
                 placement::save(hwnd);
             }
+            v.list_press = None;
+            v.canvas.release();
             v.shown.retire();
             v.hidden = true;
         }
@@ -768,10 +862,14 @@ unsafe fn raise(hwnd: HWND) {
 /// Opens the file on show again, keeping the scroll position and zoom (F5, or a pinned
 /// window's file was saved).
 fn reload(hwnd: HWND) {
+    unsafe {
+        cancel_transition(hwnd);
+    }
     STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
             trace(&format!("reload {}", v.shown.path().display()));
             let opening = Instant::now();
+            v.list_press = None;
             // An editor may have replaced the file: a contained Viewer's handle on it points at
             // the old one, so file access reaches for the new one.
             qlite::documents::file_access::refresh(v.shown.path());
@@ -1384,20 +1482,26 @@ fn reload_with_toast(hwnd: HWND) {
 fn go_back_subview(hwnd: HWND) {
     let returned = STATE.with(|s| {
         let mut s = s.borrow_mut();
-        let Some(v) = s.as_mut() else { return false };
-        if !v.shown.preview_mut().go_back() {
-            return false;
+        let Some(v) = s.as_mut() else { return None };
+        if !v.shown.preview().document().in_subview() {
+            return None;
         }
+        let old_snap = capture_doc_snapshot(v);
+        if !v.shown.preview_mut().go_back() {
+            return None;
+        }
+        v.list_press = None;
         v.file_size = active_file_size(v);
         if let Some(key) = v.shown.preview().document().view_key() {
             v.shown.preview_mut().set_mode(v.settings.view_mode(key));
         }
-        true
+        Some(old_snap)
     });
-    if returned {
+    if let Some(old_snap) = returned {
         reset_transient_chrome(hwnd);
         query_default_app(hwnd);
         unsafe {
+            start_transition(hwnd, old_snap, TransitionKind::Back, TRANSITION_NAV_MS);
             set_title(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -1667,6 +1771,7 @@ fn set_pointer(hwnd: HWND) {
         });
         let cursor = match pointer.unwrap_or(Pointer::Arrow) {
             Pointer::Arrow => LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            Pointer::Link => LoadCursorW(None, IDC_HAND).unwrap_or_default(),
             Pointer::Text => LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
             Pointer::Hand => super::cursor::open_hand(),
             Pointer::Grab => super::cursor::closed_hand(),
@@ -1778,6 +1883,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_SIZE => {
+                cancel_transition(hwnd);
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
             }
@@ -1806,6 +1912,42 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     Some(Action::ToggleView) => toggle_view(hwnd),
                     Some(Action::Reload) => reload_with_toast(hwnd),
                     Some(Action::Play(key)) => {
+                        if key == qlite::documents::media::PlayKey::Toggle && !mods.any() {
+                            let outcome = STATE.with(|s| {
+                                let mut s = s.borrow_mut();
+                                let Some(v) = s.as_mut() else { return None };
+                                let before_trail = v.shown.preview().document().subview_trail();
+                                let old_snap = capture_doc_snapshot(v);
+                                if !v.shown.preview_mut().list_key(0, &v.gdi) {
+                                    return None;
+                                }
+                                let after_trail = v.shown.preview().document().subview_trail();
+                                let subview_changed = after_trail != before_trail;
+                                let drilled_in = after_trail.len() > before_trail.len();
+                                if subview_changed {
+                                    v.file_size = active_file_size(v);
+                                    if let Some(vkey) = v.shown.preview().document().view_key() {
+                                        v.shown.preview_mut().set_mode(v.settings.view_mode(vkey));
+                                    }
+                                }
+                                Some((old_snap, subview_changed, drilled_in, !after_trail.is_empty()))
+                            });
+                            if let Some((old_snap, subview_changed, drilled_in, in_subview)) = outcome {
+                                if subview_changed {
+                                    reset_transient_chrome(hwnd);
+                                    if drilled_in {
+                                        start_transition(hwnd, old_snap, TransitionKind::Forward, TRANSITION_NAV_MS);
+                                    }
+                                    if in_subview {
+                                        maybe_start_word_pdf(hwnd);
+                                    }
+                                    query_default_app(hwnd);
+                                    set_title(hwnd);
+                                }
+                                let _ = InvalidateRect(hwnd, None, false);
+                                return LRESULT(0);
+                            }
+                        }
                         if !media_key(hwnd, key)
                             && key == qlite::documents::media::PlayKey::Toggle
                             && !mods.any()
@@ -1814,6 +1956,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         }
                     }
                     Some(Action::Move { play, nav }) => {
+                        if !mods.any() && matches!(nav, Nav::LineUp | Nav::LineDown) {
+                            let cmd = if nav == Nav::LineUp { -1 } else { 1 };
+                            let took = STATE.with(|s| {
+                                s.borrow_mut()
+                                    .as_mut()
+                                    .is_some_and(|v| v.shown.preview_mut().list_key(cmd, &v.gdi))
+                            });
+                            if took {
+                                let _ = InvalidateRect(hwnd, None, false);
+                                return LRESULT(0);
+                            }
+                        }
                         if !play.is_some_and(|key| media_key(hwnd, key)) {
                             navigate(hwnd, nav);
                         }
@@ -1876,6 +2030,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.preview().over_pin(dx, dy))) {
                     toggle_pin(hwnd);
                     return LRESULT(0);
+                }
+                // Click-on-release list rows: show pressed feedback immediately and activate on mouse-up.
+                if wparam.0 & (MK_CONTROL | MK_SHIFT) == 0 {
+                    let arm_release = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let Some(v) = s.as_mut() else { return false };
+                        if v.shown.preview_mut().click_on_release_at(dx, dy, &v.gdi) {
+                            v.shown.preview_mut().press_visual(dx, dy, &v.gdi);
+                            v.list_press = Some((dx, dy));
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if arm_release {
+                        SetCapture(hwnd);
+                        let _ = InvalidateRect(hwnd, None, false);
+                        set_pointer(hwnd);
+                        return LRESULT(0);
+                    }
                 }
                 // Keep getting the mouse while the button is down, so a drag can leave the window.
                 SetCapture(hwnd);
@@ -1985,6 +2159,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     }
                 }
                 let (dx, dy) = to_doc_coords(x, y);
+                let list_press_handled = STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let Some(v) = s.as_mut() else { return None };
+                    if v.list_press.is_none() {
+                        return None;
+                    }
+                    let dr = v.chrome.doc_rect();
+                    let in_doc = hosted() || (x >= dr.x && x < dr.right() && y >= dr.y && y < dr.bottom());
+                    let (px, py) = if in_doc { (dx, dy) } else { (-1, -1) };
+                    Some(v.shown.preview_mut().press_visual(px, py, &v.gdi))
+                });
+                if let Some(repaint) = list_press_handled {
+                    if repaint {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
                 drag(hwnd, dx, dy);
                 LRESULT(0)
             }
@@ -2068,6 +2259,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == TRANSITION_TIMER => {
+                let (kill, repaint) = STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let Some(v) = s.as_mut() else { return (true, false) };
+                    let Some(tr) = &v.transition else { return (true, false) };
+                    if tr.started.elapsed().as_millis() >= tr.duration_ms as u128 {
+                        v.transition = None;
+                        (true, true)
+                    } else {
+                        (false, true)
+                    }
+                });
+                if kill {
+                    let _ = KillTimer(hwnd, TRANSITION_TIMER);
+                }
+                if repaint {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wparam.0 == AUTOSCROLL_TIMER => {
                 let mut pt = windows::Win32::Foundation::POINT::default();
                 if GetCapture() == hwnd && GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
@@ -2078,25 +2289,114 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
-            WM_LBUTTONUP | WM_MBUTTONUP => {
+            WM_LBUTTONUP => {
+                let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
                 let _ = KillTimer(hwnd, AUTOSCROLL_TIMER);
-                let _ = ReleaseCapture();
+                let had_list_press = STATE.with(|s| {
+                    s.borrow_mut().as_mut().and_then(|v| v.list_press.take()).is_some()
+                });
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                if had_list_press {
+                    let (dx, dy) = to_doc_coords(x, y);
+                    let action = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let v = s.as_mut()?;
+                        v.shown.preview_mut().press_visual(-1, -1, &v.gdi);
+                        let dr = v.chrome.doc_rect();
+                        let in_doc = hosted() || (x >= dr.x && x < dr.right() && y >= dr.y && y < dr.bottom());
+                        if in_doc && v.shown.preview_mut().click_on_release_at(dx, dy, &v.gdi) {
+                            let old_snap = capture_doc_snapshot(v);
+                            let before_depth = v.shown.preview().document().subview_trail().len();
+                            Some((old_snap, before_depth))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((old_snap, before_depth)) = action {
+                        click(hwnd, dx, dy, false);
+                        let after_depth = STATE.with(|s| {
+                            s.borrow()
+                                .as_ref()
+                                .map_or(0, |v| v.shown.preview().document().subview_trail().len())
+                        });
+                        if after_depth > before_depth {
+                            start_transition(hwnd, old_snap, TransitionKind::Forward, TRANSITION_NAV_MS);
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    set_pointer(hwnd);
+                    return LRESULT(0);
+                }
+                let clear_chrome = STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let Some(v) = s.as_mut() else { return false };
+                    let had = v.chrome.has_pressed();
+                    if had {
+                        let _ = v.chrome.on_mouse_up();
+                    }
+                    had
+                });
+                if clear_chrome {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 LRESULT(0)
             }
-            // The button went up, or something else took the mouse: end chrome drag or pan.
-            WM_CAPTURECHANGED => {
-                let resized_toc = STATE.with(|s| {
+            WM_MBUTTONUP => {
+                let _ = KillTimer(hwnd, AUTOSCROLL_TIMER);
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                LRESULT(0)
+            }
+            WM_CANCELMODE => {
+                let _ = KillTimer(hwnd, AUTOSCROLL_TIMER);
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                let repaint = STATE.with(|s| {
                     let mut s = s.borrow_mut();
-                    let v = s.as_mut()?;
+                    let Some(v) = s.as_mut() else { return false };
+                    let mut rep = false;
+                    if v.list_press.take().is_some() && v.shown.preview_mut().press_visual(-1, -1, &v.gdi) {
+                        rep = true;
+                    }
                     v.shown.preview_mut().release();
+                    let had_chrome_press = v.chrome.has_pressed();
+                    let _ = v.chrome.on_mouse_up();
+                    rep || had_chrome_press
+                });
+                if repaint {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            // The button went up, or something else took the mouse: end chrome drag, list press or pan.
+            WM_CAPTURECHANGED => {
+                let (resized_toc, repaint) = STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let Some(v) = s.as_mut() else { return (None, false) };
+                    let mut rep = false;
+                    if v.list_press.take().is_some() && v.shown.preview_mut().press_visual(-1, -1, &v.gdi) {
+                        rep = true;
+                    }
+                    v.shown.preview_mut().release();
+                    let had_chrome_press = v.chrome.has_pressed();
                     let final_w = v.chrome.on_mouse_up();
                     if let Some(w) = final_w {
                         v.settings.ui.toc_width = w;
+                        rep = true;
                     }
-                    final_w
+                    if had_chrome_press {
+                        rep = true;
+                    }
+                    (final_w, rep)
                 });
                 if let Some(final_w) = resized_toc {
                     super::settings_save::save(Change::TocWidth(final_w));
+                }
+                if repaint {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 save_volume_change();
@@ -2364,12 +2664,30 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             // A pinned window sits beside the user's work: when they leave it, hand its pages
             // back to Windows. They come back as it is scrolled.
             WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-                if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.trims_when_inactive())) {
+                let (trim, repaint) = STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let Some(v) = s.as_mut() else { return (false, false) };
+                    let mut rep = false;
+                    if v.list_press.take().is_some() && v.shown.preview_mut().press_visual(-1, -1, &v.gdi) {
+                        rep = true;
+                    }
+                    let had_chrome_press = v.chrome.has_pressed();
+                    if had_chrome_press {
+                        let _ = v.chrome.on_mouse_up();
+                        rep = true;
+                    }
+                    (v.shown.trims_when_inactive(), rep)
+                });
+                if repaint {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                if trim {
                     let _ = EmptyWorkingSet(GetCurrentProcess());
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_DPICHANGED => {
+                cancel_transition(hwnd);
                 let scale = placement::dpi_changed(hwnd, wparam.0, lparam);
                 STATE.with(|s| {
                     if let Some(v) = s.borrow_mut().as_mut() {
@@ -2503,7 +2821,46 @@ unsafe fn paint(hwnd: HWND) {
             };
             let chrome_frame = v.chrome.build(&ctx, &v.gdi);
             let ui_bg = documents::theme::ui_colors().win_bg;
-            let stats = super::paint::paint_composite(hdc, &v.gdi, ui_bg, &doc_frame, doc_rect, &chrome_frame, rc);
+            let mut finish_transition = false;
+            let stats = {
+                let transition = match v.transition.as_ref() {
+                    Some(tr) => {
+                        let elapsed_ms = tr.started.elapsed().as_secs_f32() * 1000.0;
+                        let size_ok = tr.old.width == doc_rect.w
+                            && tr.old.height == doc_rect.h
+                            && doc_rect.w > 0
+                            && doc_rect.h > 0;
+                        if !size_ok || elapsed_ms >= tr.duration_ms as f32 {
+                            finish_transition = true;
+                            None
+                        } else {
+                            let t = (elapsed_ms / tr.duration_ms.max(1) as f32).clamp(0.0, 1.0);
+                            Some(TransitionBlend {
+                                old: &tr.old,
+                                kind: tr.kind,
+                                eased: ease_out_cubic(t),
+                                scale: vp.scale,
+                            })
+                        }
+                    }
+                    None => None,
+                };
+                super::paint::paint_composite(
+                    hdc,
+                    &mut v.canvas,
+                    &v.gdi,
+                    ui_bg,
+                    &doc_frame,
+                    doc_rect,
+                    &chrome_frame,
+                    rc,
+                    transition,
+                )
+            };
+            if finish_transition {
+                v.transition = None;
+                let _ = KillTimer(hwnd, TRANSITION_TIMER);
+            }
             trace("draw done");
             emit_paint_debug(v, kind, painting, viewed, doc_frame.items.len() + chrome_frame.items.len(), stats);
             kind

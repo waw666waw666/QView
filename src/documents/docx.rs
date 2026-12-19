@@ -266,6 +266,22 @@ impl Document for WordHybridDoc {
         self.active_mut().clickable_at(vp, measure, x, y)
     }
 
+    fn hover(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.active_mut().hover(vp, measure, x, y)
+    }
+
+    fn press_visual(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.active_mut().press_visual(vp, measure, x, y)
+    }
+
+    fn click_on_release_at(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.active_mut().click_on_release_at(vp, measure, x, y)
+    }
+
+    fn list_key(&mut self, vp: &Viewport, measure: &dyn Measure, cmd: i32) -> Option<Viewport> {
+        self.active_mut().list_key(vp, measure, cmd)
+    }
+
     fn selectable(&mut self) -> Selectable<'_> {
         self.active_mut().selectable()
     }

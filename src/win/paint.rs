@@ -165,40 +165,311 @@ pub unsafe fn paint_buffered(hdc: HDC, gdi: &Gdi, frame: &Frame, client: RECT) -
     st
 }
 
-/// Paints `doc_frame` clipped into `doc_rect` and `chrome_frame` across full `client` into
-/// ONE off-screen compatible bitmap, blitting the final composite in a single step and
-/// releasing the bitmap immediately (zero retained backbuffer RAM when idle).
+/// Cropped 32-bit top-down BGRA pixel snapshot of a client sub-rectangle (e.g. `doc_rect`),
+/// allocated only while a 60fps transition is running and dropped immediately on completion.
+pub struct RectSnapshot {
+    pub width: i32,
+    pub height: i32,
+    pub bgrx: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionKind {
+    /// 钻入文件夹/压缩包内部：旧画面轻微向左淡出，新画面从右侧平滑滑入淡入
+    Forward,
+    /// 返回上级列表：旧画面向右滑出淡出，上级列表从左侧平滑滑回
+    Back,
+    /// 切换相邻文件：轻柔快速交叉淡入 + 轻微上浮/右滑
+    Swap,
+}
+
+pub struct TransitionBlend<'a> {
+    pub old: &'a RectSnapshot,
+    pub kind: TransitionKind,
+    /// 已缓动进度 `0.0..=1.0`
+    pub eased: f32,
+    /// 窗口 DPI 缩放系数
+    pub scale: f32,
+}
+
+/// Reusable 32-bit top-down BGRA off-screen DIB surface used for flicker-free compositing
+/// and 60fps document transitions. Call [`Canvas::release`] when hiding/lingering so idle
+/// viewers retain zero backbuffer RAM.
+pub struct Canvas {
+    mdc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    width: i32,
+    height: i32,
+}
+
+impl Canvas {
+    pub fn new() -> Self {
+        Canvas {
+            mdc: HDC::default(),
+            bmp: HBITMAP::default(),
+            old: HGDIOBJ::default(),
+            bits: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+
+    /// Releases the off-screen DIB and memory DC immediately (zero retained RAM when idle).
+    pub fn release(&mut self) {
+        unsafe {
+            if !self.mdc.is_invalid() {
+                if !self.old.is_invalid() {
+                    SelectObject(self.mdc, self.old);
+                    self.old = HGDIOBJ::default();
+                }
+                if !self.bmp.is_invalid() {
+                    let _ = DeleteObject(self.bmp);
+                    self.bmp = HBITMAP::default();
+                }
+                let _ = DeleteDC(self.mdc);
+                self.mdc = HDC::default();
+            } else if !self.bmp.is_invalid() {
+                let _ = DeleteObject(self.bmp);
+                self.bmp = HBITMAP::default();
+            }
+        }
+        self.bits = std::ptr::null_mut();
+        self.width = 0;
+        self.height = 0;
+    }
+
+    unsafe fn ensure(&mut self, hdc: HDC, w: i32, h: i32) -> bool {
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        if (w as u64).checked_mul(h as u64).and_then(|px| px.checked_mul(4)).is_none() {
+            return false;
+        }
+        if !self.mdc.is_invalid()
+            && !self.bmp.is_invalid()
+            && !self.bits.is_null()
+            && self.width == w
+            && self.height == h
+        {
+            return true;
+        }
+        self.release();
+        let mdc = CreateCompatibleDC(hdc);
+        if mdc.is_invalid() {
+            return false;
+        }
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(hdc, &bitmap_info(w, h), DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(mdc);
+            return false;
+        };
+        if bmp.is_invalid() || bits.is_null() {
+            if !bmp.is_invalid() {
+                let _ = DeleteObject(bmp);
+            }
+            let _ = DeleteDC(mdc);
+            return false;
+        }
+        let old = SelectObject(mdc, bmp);
+        self.mdc = mdc;
+        self.bmp = bmp;
+        self.old = old;
+        self.bits = bits as *mut u8;
+        self.width = w;
+        self.height = h;
+        true
+    }
+
+    /// Safely clips `r` to the current DIB bounds and copies its 32-bit top-down BGRA pixels.
+    pub fn snapshot_rect(&self, r: Rect) -> Option<RectSnapshot> {
+        if self.bits.is_null() || self.width <= 0 || self.height <= 0 {
+            return None;
+        }
+        let x0 = r.x.clamp(0, self.width);
+        let y0 = r.y.clamp(0, self.height);
+        let x1 = r.x.saturating_add(r.w).clamp(0, self.width);
+        let y1 = r.y.saturating_add(r.h).clamp(0, self.height);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let row_bytes = (w as usize).checked_mul(4)?;
+        let total = row_bytes.checked_mul(h as usize)?;
+        let stride = (self.width as usize).checked_mul(4)?;
+        let mut bgrx = vec![0u8; total];
+        unsafe {
+            let _ = GdiFlush();
+            for row in 0..h as usize {
+                let src_off = (y0 as usize + row) * stride + x0 as usize * 4;
+                let dst_off = row * row_bytes;
+                std::ptr::copy_nonoverlapping(self.bits.add(src_off), bgrx.as_mut_ptr().add(dst_off), row_bytes);
+            }
+        }
+        Some(RectSnapshot { width: w, height: h, bgrx })
+    }
+
+    /// Blends `tr.old` with the freshly painted document region inside `doc_rect` using
+    /// fixed-point 8-bit alpha interpolation and smooth horizontal slide offsets.
+    /// Runs strictly inside `doc_rect` before chrome is painted so topbar/TOC stay rock-solid.
+    pub fn blend_transition(&mut self, doc_rect: Rect, bg: Color, tr: TransitionBlend<'_>) {
+        if self.bits.is_null() || self.width <= 0 || self.height <= 0 {
+            return;
+        }
+        if doc_rect.w <= 0 || doc_rect.h <= 0 {
+            return;
+        }
+        if tr.old.width != doc_rect.w || tr.old.height != doc_rect.h {
+            return;
+        }
+        if doc_rect.x < 0
+            || doc_rect.y < 0
+            || doc_rect.x.saturating_add(doc_rect.w) > self.width
+            || doc_rect.y.saturating_add(doc_rect.h) > self.height
+        {
+            return;
+        }
+        let w = doc_rect.w as usize;
+        let h = doc_rect.h as usize;
+        let Some(row_bytes) = w.checked_mul(4) else { return };
+        let Some(total) = row_bytes.checked_mul(h) else { return };
+        if tr.old.bgrx.len() < total {
+            return;
+        }
+        let stride = self.width as usize * 4;
+        let mut new_buf = vec![0u8; total];
+        unsafe {
+            let _ = GdiFlush();
+            for row in 0..h {
+                let src_off = (doc_rect.y as usize + row) * stride + doc_rect.x as usize * 4;
+                let dst_off = row * row_bytes;
+                std::ptr::copy_nonoverlapping(self.bits.add(src_off), new_buf.as_mut_ptr().add(dst_off), row_bytes);
+            }
+        }
+
+        let eased = tr.eased.clamp(0.0, 1.0);
+        let scale = tr.scale.max(0.5);
+        let (old_dx, new_dx) = match tr.kind {
+            TransitionKind::Forward => (
+                -(20.0 * scale * eased).round() as i32,
+                (28.0 * scale * (1.0 - eased)).round() as i32,
+            ),
+            TransitionKind::Back => (
+                (24.0 * scale * eased).round() as i32,
+                -(20.0 * scale * (1.0 - eased)).round() as i32,
+            ),
+            TransitionKind::Swap => (
+                -(8.0 * scale * eased).round() as i32,
+                (10.0 * scale * (1.0 - eased)).round() as i32,
+            ),
+        };
+
+        let alpha = (eased * 256.0).round() as u32;
+        let inv = 256 - alpha;
+        let (bg_b, bg_g, bg_r) = (bg.b as u32, bg.g as u32, bg.r as u32);
+        let dw = doc_rect.w;
+        let old_all = &tr.old.bgrx[..total];
+
+        unsafe {
+            for row in 0..h {
+                let row_off = row * row_bytes;
+                let old_row = &old_all[row_off..row_off + row_bytes];
+                let new_row = &new_buf[row_off..row_off + row_bytes];
+                let dst_ptr = self.bits.add((doc_rect.y as usize + row) * stride + doc_rect.x as usize * 4);
+                let dst_row = std::slice::from_raw_parts_mut(dst_ptr, row_bytes);
+
+                for x in 0..dw {
+                    let sx_old = x - old_dx;
+                    let (ob, og, or) = if (sx_old as u32) < (dw as u32) {
+                        let i = sx_old as usize * 4;
+                        (old_row[i] as u32, old_row[i + 1] as u32, old_row[i + 2] as u32)
+                    } else {
+                        (bg_b, bg_g, bg_r)
+                    };
+                    let sx_new = x - new_dx;
+                    let (nb, ng, nr) = if (sx_new as u32) < (dw as u32) {
+                        let i = sx_new as usize * 4;
+                        (new_row[i] as u32, new_row[i + 1] as u32, new_row[i + 2] as u32)
+                    } else {
+                        (bg_b, bg_g, bg_r)
+                    };
+                    let di = x as usize * 4;
+                    dst_row[di] = ((ob * inv + nb * alpha) >> 8) as u8;
+                    dst_row[di + 1] = ((og * inv + ng * alpha) >> 8) as u8;
+                    dst_row[di + 2] = ((or * inv + nr * alpha) >> 8) as u8;
+                    dst_row[di + 3] = 0xFF;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Paints `doc_frame` clipped into `doc_rect` (with optional 60fps transition blend inside
+/// `doc_rect`) and `chrome_frame` across full `client` into a reusable 32-bit top-down DIB
+/// canvas, blitting the final composite to `hdc` in one tear-free step.
 pub unsafe fn paint_composite(
     hdc: HDC,
+    canvas: &mut Canvas,
     gdi: &Gdi,
     bg: Color,
     doc_frame: &Frame,
     doc_rect: Rect,
     chrome_frame: &Frame,
     client: RECT,
+    transition: Option<TransitionBlend<'_>>,
 ) -> PaintStats {
     let (w, h) = (client.right - client.left, client.bottom - client.top);
     if w <= 0 || h <= 0 {
         return PaintStats::default();
     }
-    let mem = CreateCompatibleDC(hdc);
-    let bmp = CreateCompatibleBitmap(hdc, w, h);
-    if mem.is_invalid() || bmp.is_invalid() {
-        if !bmp.is_invalid() {
-            let _ = DeleteObject(bmp);
-        }
-        if !mem.is_invalid() {
-            let _ = DeleteDC(mem);
-        }
+    if !canvas.ensure(hdc, w, h) {
         return paint_composite_into(hdc, gdi, bg, doc_frame, doc_rect, chrome_frame, client);
     }
-    let old = SelectObject(mem, bmp);
-    let st = paint_composite_into(mem, gdi, bg, doc_frame, doc_rect, chrome_frame, client);
-    let _ = BitBlt(hdc, client.left, client.top, w, h, mem, client.left, client.top, SRCCOPY);
-    SelectObject(mem, old);
-    let _ = DeleteObject(bmp);
-    let _ = DeleteDC(mem);
-    st
+    let local_client = RECT { left: 0, top: 0, right: w, bottom: h };
+    let local_doc = Rect::new(doc_rect.x - client.left, doc_rect.y - client.top, doc_rect.w, doc_rect.h);
+    let target = canvas.mdc;
+
+    let bg_brush = CreateSolidBrush(colorref(bg));
+    FillRect(target, &local_client, bg_brush);
+    let _ = DeleteObject(bg_brush);
+
+    let mut total = PaintStats::default();
+    if local_doc.w > 0 && local_doc.h > 0 {
+        let saved = SaveDC(target);
+        let clip = rect(local_doc);
+        IntersectClipRect(target, clip.left, clip.top, clip.right, clip.bottom);
+        // Offset coordinates explicitly instead of SetViewportOrgEx so both GDI and GDI+
+        // shapes share the exact same clip and origin on memory DCs.
+        let st_doc = paint_items(target, gdi, doc_frame, clip, (local_doc.x, local_doc.y), true);
+        let _ = RestoreDC(target, saved);
+        total.fill_ms += st_doc.fill_ms;
+        total.text_ms += st_doc.text_ms;
+        total.bitmap_ms += st_doc.bitmap_ms;
+        total.texts += st_doc.texts;
+        total.fonts_created += st_doc.fonts_created;
+
+        if let Some(tr) = transition {
+            canvas.blend_transition(local_doc, doc_frame.background, tr);
+        }
+    }
+
+    let st_chrome = paint_items(target, gdi, chrome_frame, local_client, (-client.left, -client.top), false);
+    total.fill_ms += st_chrome.fill_ms;
+    total.text_ms += st_chrome.text_ms;
+    total.bitmap_ms += st_chrome.bitmap_ms;
+    total.texts += st_chrome.texts;
+    total.fonts_created += st_chrome.fonts_created;
+
+    let _ = BitBlt(hdc, client.left, client.top, w, h, target, 0, 0, SRCCOPY);
+    total
 }
 
 unsafe fn paint_composite_into(

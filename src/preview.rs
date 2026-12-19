@@ -9,7 +9,7 @@ use crate::documents::select::{Kind, Selection, TextLayer};
 use crate::documents::pin_button::PinButton;
 use crate::documents::show_all::{self, ShowAllBar};
 use crate::documents::toggle::ViewToggle;
-use crate::documents::{view_with_tabs, Document, Frame, Measure, Nav, Rect, Size, Steps, TabStrip, ViewMode, Viewport};
+use crate::documents::{set_hover_tab, view_with_tabs, Document, Frame, Measure, Nav, Rect, Size, Steps, TabStrip, ViewMode, Viewport};
 
 /// Which of the buttons drawn over the content the mouse is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +24,8 @@ enum Over {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pointer {
     Arrow,
+    /// Pointing hand: a clickable row, tab, link, copy pill or collapsible header.
+    Link,
     /// I-beam: a press here selects text.
     Text,
     /// Open hand: a drag from here moves the content.
@@ -78,6 +80,8 @@ pub struct Preview {
     wants_all: bool,
     /// Which button the mouse is over, lit while it is.
     hover: Over,
+    /// Which bottom sheet tab the mouse is hovering over.
+    hover_tab: Option<usize>,
     /// The last press was on the toggle or the Pin button: a drag from there selects nothing.
     pressed_toggle: bool,
     /// A Fill/Fit choice the user made that the window has not saved yet.
@@ -113,6 +117,7 @@ impl Preview {
             asking_all: false,
             wants_all: false,
             hover: Over::Nothing,
+            hover_tab: None,
             pressed_toggle: false,
             view_change: None,
             pan: None,
@@ -289,6 +294,47 @@ impl Preview {
         std::mem::replace(&mut self.hover, over) != over
     }
 
+    /// The mouse moved to (`x`, `y`) with no button down (or left the window: pass -1, -1).
+    /// Updates overlay buttons, sheet tabs and interactive document rows/controls.
+    pub fn hover_doc(&mut self, x: i32, y: i32, measure: &dyn Measure) -> bool {
+        let mut changed = self.hover(x, y);
+        let tab = if x >= 0 && y >= 0 { self.tabs.hit(x, y) } else { None };
+        if std::mem::replace(&mut self.hover_tab, tab) != tab {
+            changed = true;
+        }
+        let doc_xy = if x >= 0 && y >= 0 && !self.over_button(x, y) && !self.tabs.below(y) {
+            (x, y)
+        } else {
+            (-1, -1)
+        };
+        if self.doc.hover(&self.vp, measure, doc_xy.0, doc_xy.1) {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Updates pressed visual state on interactive document rows/buttons (`(-1, -1)` clears).
+    pub fn press_visual(&mut self, x: i32, y: i32, measure: &dyn Measure) -> bool {
+        self.doc.press_visual(&self.vp, measure, x, y)
+    }
+
+    /// True if a plain left click at (`x`, `y`) should activate on mouse-up rather than mouse-down.
+    pub fn click_on_release_at(&mut self, x: i32, y: i32, measure: &dyn Measure) -> bool {
+        if self.over_button(x, y) || self.tabs.hit(x, y).is_some() || self.tabs.below(y) {
+            return false;
+        }
+        self.doc.click_on_release_at(&self.vp, measure, x, y)
+    }
+
+    /// Keyboard navigation inside interactive list documents (`-1` up, `+1` down, `0` open).
+    pub fn list_key(&mut self, cmd: i32, measure: &dyn Measure) -> bool {
+        let Some(next) = self.doc.list_key(&self.vp, measure, cmd) else { return false };
+        self.vp = next.clamped(self.extent);
+        self.selection = Selection::None;
+        self.text_lines = None;
+        true
+    }
+
     /// The monitor's DPI scale changed (or is first known). The window repaints.
     pub fn set_scale(&mut self, scale: f32) {
         self.vp = self.vp.scaled(scale);
@@ -455,8 +501,10 @@ impl Preview {
     pub fn pointer(&mut self, x: i32, y: i32, ctrl: bool, measure: &dyn Measure) -> Pointer {
         if self.pan.is_some() {
             Pointer::Grab
-        } else if self.over_button(x, y) || self.doc.clickable_at(&self.vp, measure, x, y) {
+        } else if self.over_button(x, y) {
             Pointer::Arrow
+        } else if self.tabs.hit(x, y).is_some() || self.doc.clickable_at(&self.vp, measure, x, y) {
+            Pointer::Link
         } else if ctrl && self.can_pan() {
             Pointer::Hand
         } else if self.pans_from(x, y, measure) {
@@ -555,6 +603,7 @@ impl Preview {
         self.vp.height = height;
         crate::documents::page_stack::set_show_label(self.legacy_overlays);
         crate::documents::listing::set_show_back_button(self.legacy_overlays);
+        set_hover_tab(self.hover_tab);
         let cells = self.selection.cells();
         let (mut frame, mut tabs) = view_with_tabs(self.doc.as_mut(), &Viewport { cells, ..self.vp }, measure);
         let clamped = self.vp.clamped(frame.extent);

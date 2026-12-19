@@ -542,6 +542,16 @@ struct Listing {
     settled: bool,
     /// The bar's buttons as last drawn: Copy to..., Clear, and the whole bar.
     bar: Option<(Rect, Rect, Rect)>,
+    /// Row index in `rows` currently under the mouse pointer.
+    hover_row: Option<usize>,
+    /// Row index in `rows` currently pressed while left mouse button is held down.
+    pressed_row: Option<usize>,
+    /// Row index in `rows` focused via keyboard ↑/↓ navigation.
+    focus_row: Option<usize>,
+    /// Whether the mouse pointer is over the "显示全部" pill.
+    hover_show_all: bool,
+    /// Bottom multi-select bar button under the mouse pointer (`1` = copy, `2` = clear/ok).
+    hover_bar: Option<u8>,
 }
 
 /// A "Copy to..." in progress: the files are unpacked into a staging folder on a thread,
@@ -675,12 +685,31 @@ impl Listing {
             show_all: None,
             counts_rest: true,
             settled: false,
+            hover_row: None,
+            pressed_row: None,
+            focus_row: None,
+            hover_show_all: false,
+            hover_bar: None,
         }
+    }
+
+    /// Clears transient pointer hover and press visual states.
+    fn clear_hover_and_press(&mut self) {
+        self.hover_row = None;
+        self.pressed_row = None;
+        self.hover_show_all = false;
+        self.hover_bar = None;
+    }
+
+    /// True if row `at` reacts to a plain click (directory toggle/drill-in or openable file).
+    fn row_clickable(&self, at: usize) -> bool {
+        self.rows.get(at).is_some_and(|r| r.is_dir || self.opens_files())
     }
 
     /// Closes the file being previewed, if any, and deletes its temporary copy (never touches
     /// real disk files opened from a folder listing, where `inside.file` is empty).
     fn close_inside(&mut self) {
+        self.clear_hover_and_press();
         if let Some(inside) = self.inside.take() {
             // The document (and any map of the file) goes first, then any temporary copy it was opened from.
             drop(inside.doc);
@@ -761,7 +790,36 @@ impl Listing {
             Ok(file) => (super::open(&file, ctx), file),
             Err(reason) => (file_card::not_on_disk(Path::new(&name), &reason), PathBuf::new()),
         };
+        self.clear_hover_and_press();
         self.inside = Some(Inside { doc, name, disk_path: None, file, back: *vp, button: Rect::new(0, 0, 0, 0) });
+    }
+
+    /// Activates row `at`: opens/drills into disk folder items, extracts/opens archive files,
+    /// or expands/collapses archive folders.
+    fn activate_row(&mut self, at: usize, vp: &Viewport) -> Option<Viewport> {
+        let row = self.rows.get(at)?;
+        if let Some(root) = &self.folder_root {
+            let name = row.name.clone();
+            let child = root.join(&row.path);
+            let ctx = self.ctx.as_ref().expect("a context wherever folder entries can be opened");
+            let doc = super::open(&child, ctx);
+            self.clear_hover_and_press();
+            self.inside = Some(Inside { doc, name, disk_path: Some(child), file: PathBuf::new(), back: *vp, button: Rect::new(0, 0, 0, 0) });
+            return Some(vp.scrolled(0, 0));
+        }
+        if !row.is_dir {
+            if !self.opens_files() {
+                return None;
+            }
+            self.open_inside(at, vp);
+            return Some(vp.scrolled(0, 0));
+        }
+        let open = !self.opens[at];
+        let path = row.path.clone();
+        self.pressed_row = None;
+        self.toggled.insert(path, open);
+        self.shown();
+        Some(*vp)
     }
 }
 
@@ -1123,6 +1181,7 @@ impl Listing {
         self.whole = false;
         self.show_all = None;
         self.settled = false;
+        self.clear_hover_and_press();
         let wake = self.bg.wake;
         start(self.bg, move || match again() {
             Ok(entries) => read(entries, &shared, &mut News::new(wake), ALL_CAP, true),
@@ -1166,6 +1225,15 @@ impl Listing {
         }
         self.shown = shown;
         self.opens = self.rows.iter().map(|r| r.is_dir && self.is_open(r, roots)).collect();
+        if self.hover_row.is_some_and(|at| !self.shown.contains(&at)) {
+            self.hover_row = None;
+        }
+        if self.pressed_row.is_some_and(|at| !self.shown.contains(&at)) {
+            self.pressed_row = None;
+        }
+        if self.focus_row.is_some_and(|at| !self.shown.contains(&at)) {
+            self.focus_row = None;
+        }
     }
 
     /// The line above the column names: how many files and folders, and their size.
@@ -1264,10 +1332,11 @@ impl Document for Listing {
         let dir_style = TextStyle { bold: true, ..style };
         let dim = style.colored(pal.soft);
         let Layout { pad, row_h, top } = self.layout(vp, m);
+        let chevron_w = vp.px(18);
         let date_w = m.text_width("0000-00-00 00:00", &dim) + vp.px(4);
         let size_w = m.text_width("000.0 KB", &dim) + vp.px(4);
         let gap = vp.px(16);
-        let date_x = (vp.width - pad - date_w).max(pad);
+        let date_x = (vp.width - pad - chevron_w - date_w).max(pad);
         let size_x = (date_x - gap - size_w).max(pad);
         let name_w = (size_x - gap - pad).max(0);
         let indent = vp.px(20);
@@ -1275,9 +1344,9 @@ impl Document for Listing {
         let icon_w = vp.px(18);
         let icon_gap = vp.px(8);
         let dark = theme::is_dark();
-        let stripe = mix(bg, pal.text, if dark { 0.035 } else { 0.022 });
         let rule = ui.border;
-        let picked = pal.selection;
+        let divider = mix(bg, ui.border, 0.35);
+        let stroke_w = vp.px(1).max(1) as f32;
 
         // A finished copy clears the picks; its message stays in the bar until the next click.
         let state = self.copy.as_ref().map(|j| j.state());
@@ -1302,31 +1371,79 @@ impl Document for Listing {
         let steps = Steps { line_x: line, line_y: line, page_y: (vp.height - line).max(line), wheel_y: 3 * line };
         let mut f = Frame::new(bg, extent, steps);
 
+        let text_lh = m.line_height(&style);
+        let text_off = ((row_h - text_lh) / 2).max(0);
+
         // A summary line and the column names above the rows, once there are rows.
         if !self.rows.is_empty() && vp.scroll_y < top {
             let y = pad - vp.scroll_y;
-            f.text(Rect::new(pad, y, (vp.width - 2 * pad).max(0), row_h), self.summary(), style.colored(colors.soft));
+            f.text(Rect::new(pad, y + text_off, (vp.width - 2 * pad).max(0), text_lh), self.summary(), style.colored(colors.soft));
             let y = y + row_h;
-            f.text(Rect::new(pad, y, name_w, row_h), "名称", dim);
-            f.text(Rect::new(size_x, y, size_w, row_h), "大小", TextStyle { align: Align::Right, ..dim });
-            f.text(Rect::new(date_x, y, date_w, row_h), "修改时间", dim);
+            f.text(Rect::new(pad, y + text_off, name_w, text_lh), "名称", dim);
+            f.text(Rect::new(size_x, y + text_off, size_w, text_lh), "大小", TextStyle { align: Align::Right, ..dim });
+            f.text(Rect::new(date_x, y + text_off, date_w, text_lh), "修改时间", dim);
             f.fill(Rect::new(pad, y + row_h + vp.px(2), (vp.width - 2 * pad).max(0), vp.px(1).max(1)), rule);
         }
 
-        let row_radius = vp.px(6) as f32;
-        let text_lh = m.line_height(&style);
-        let text_off = ((row_h - text_lh) / 2).max(0);
+        let row_radius = vp.px(7) as f32;
+        let row_inset = (pad / 2).max(vp.px(6));
+        let row_w = (vp.width - 2 * row_inset).max(0);
         let first = ((vp.scroll_y - top).max(0) / row_h) as usize;
         let last = ((vp.scroll_y + vp.height - top).max(0) / row_h) as usize + 1;
+        let is_highlighted = |at: usize| -> bool {
+            self.pressed_row == Some(at)
+                || self.hover_row == Some(at)
+                || self.focus_row == Some(at)
+                || self.selected.contains(&self.rows[at].key())
+        };
         for i in first..last.min(count) {
             let y = top + i as i32 * row_h - vp.scroll_y;
             match self.shown.get(i).map(|&at| (at, &self.rows[at])) {
                 Some((at, r)) => {
-                    let row_rect = Rect::new(pad / 2, y + vp.px(1), (vp.width - pad).max(0), (row_h - vp.px(2)).max(1));
-                    if self.selected.contains(&r.key()) {
-                        ui_icons::rounded_box(&mut f, row_rect, row_radius, Some(picked), None);
-                    } else if i % 2 == 1 {
-                        ui_icons::rounded_box(&mut f, row_rect, row_radius, Some(stripe), None);
+                    let pressed = self.pressed_row == Some(at);
+                    let hovered = self.hover_row == Some(at);
+                    let focused = self.focus_row == Some(at);
+                    let selected = self.selected.contains(&r.key());
+                    let row_rect = Rect::new(row_inset, y + vp.px(1), row_w, (row_h - vp.px(2)).max(1));
+                    if !vp.text_only {
+                        if pressed {
+                            ui_icons::rounded_box(
+                                &mut f,
+                                row_rect,
+                                row_radius,
+                                Some(ui.surface_press),
+                                Some((ui.border_strong, stroke_w, Dash::Solid)),
+                            );
+                        } else if selected {
+                            ui_icons::rounded_box(
+                                &mut f,
+                                row_rect,
+                                row_radius,
+                                Some(ui.accent_soft),
+                                Some((ui.accent, stroke_w, Dash::Solid)),
+                            );
+                        } else if focused {
+                            ui_icons::rounded_box(&mut f, row_rect, row_radius, Some(ui.accent_soft), None);
+                        } else if hovered {
+                            ui_icons::rounded_box(&mut f, row_rect, row_radius, Some(ui.surface_hover), None);
+                        }
+                        if focused {
+                            let bar_w = vp.px(3).max(2);
+                            let bar_pad_y = vp.px(6);
+                            let bar_h = (row_rect.h - 2 * bar_pad_y).max(vp.px(12));
+                            let bar_rect = Rect::new(
+                                row_rect.x + vp.px(3),
+                                row_rect.y + (row_rect.h - bar_h) / 2,
+                                bar_w,
+                                bar_h,
+                            );
+                            ui_icons::rounded_box(&mut f, bar_rect, bar_w as f32 * 0.5, Some(ui.accent), None);
+                        }
+                        let highlighted = pressed || selected || focused || hovered;
+                        if !highlighted && self.shown.get(i + 1).is_some_and(|&next_at| !is_highlighted(next_at)) {
+                            let div_h = vp.px(1).max(1);
+                            f.fill(Rect::new(pad, y + row_h - div_h, (vp.width - 2 * pad).max(0), div_h), divider);
+                        }
                     }
                     let x = pad + r.depth.min(32) as i32 * indent;
                     if r.is_dir {
@@ -1345,6 +1462,12 @@ impl Document for Listing {
                     if !r.date.is_empty() {
                         f.text(Rect::new(date_x, y + text_off, date_w, text_lh), r.date.clone(), dim);
                     }
+                    if !vp.text_only && (hovered || pressed) && self.row_clickable(at) {
+                        let chevron_cx = vp.width - pad - chevron_w / 2 + vp.px(2);
+                        if chevron_cx - vp.px(5) > date_x + date_w {
+                            arrow(&mut f, chevron_cx, y + row_h / 2, vp.px(4), false, ui.text_muted);
+                        }
+                    }
                 }
                 None => {
                     if let Some(text) = &footer {
@@ -1356,12 +1479,14 @@ impl Document for Listing {
                             let pill_w = m.text_width(SHOW_ALL, &pill_st) + vp.px(18);
                             let pill_x = pad + m.text_width(text, &dim) + vp.px(10);
                             let pill = Rect::new(pill_x, y + (row_h - pill_h) / 2, pill_w, pill_h);
+                            let pill_fill = if self.hover_show_all { ui.surface_hover } else { ui.surface };
+                            let pill_border = if self.hover_show_all { ui.text_muted } else { ui.border_strong };
                             ui_icons::rounded_box(
                                 &mut f,
                                 pill,
                                 (pill_h as f32) * 0.5,
-                                Some(ui.surface),
-                                Some((ui.border_strong, vp.px(1).max(1) as f32, Dash::Solid)),
+                                Some(pill_fill),
+                                Some((pill_border, stroke_w, Dash::Solid)),
                             );
                             f.text(Rect::new(pill.x, pill.y + (pill.h - pill_lh) / 2, pill.w, pill_lh), SHOW_ALL, pill_st);
                             self.show_all = Some(pill);
@@ -1369,6 +1494,9 @@ impl Document for Listing {
                     }
                 }
             }
+        }
+        if self.show_all.is_none() {
+            self.hover_show_all = false;
         }
         self.bar = None;
         if let (Some(text), true) = (bar_text, bar_h > 0) {
@@ -1380,8 +1508,7 @@ impl Document for Listing {
             let btn_lh = m.line_height(&btn_style);
             let btn_h = (btn_lh + vp.px(10)).max(vp.px(28));
             let btn_r = (btn_h as f32 * 0.5).min(vp.px(14) as f32);
-            let stroke_w = vp.px(1).max(1) as f32;
-            let button = |f: &mut Frame, right: i32, label: &str, primary: bool| -> Rect {
+            let button = |f: &mut Frame, right: i32, label: &str, primary: bool, hovered: bool| -> Rect {
                 let st = TextStyle {
                     align: Align::Center,
                     color: if primary { ui.accent_fg } else { ui.text },
@@ -1390,9 +1517,16 @@ impl Document for Listing {
                 let w = m.text_width(label, &st) + vp.px(28);
                 let r = Rect::new(right - w, y + (bar_h - btn_h) / 2, w, btn_h);
                 if primary {
-                    ui_icons::rounded_box(f, r, btn_r, Some(ui.accent), None);
+                    let fill = if hovered {
+                        mix(ui.accent, if ui.dark { Color::BLACK } else { Color::WHITE }, 0.16)
+                    } else {
+                        ui.accent
+                    };
+                    ui_icons::rounded_box(f, r, btn_r, Some(fill), None);
                 } else {
-                    ui_icons::rounded_box(f, r, btn_r, Some(ui.surface), Some((ui.border_strong, stroke_w, Dash::Solid)));
+                    let fill = if hovered { ui.surface_hover } else { ui.surface };
+                    let border = if hovered { ui.text_muted } else { ui.border_strong };
+                    ui_icons::rounded_box(f, r, btn_r, Some(fill), Some((border, stroke_w, Dash::Solid)));
                 }
                 f.text(Rect::new(r.x, r.y + (r.h - btn_lh) / 2, r.w, btn_lh), label.to_string(), st);
                 r
@@ -1401,14 +1535,16 @@ impl Document for Listing {
             let (copy, clear) = if busy {
                 (none, none)
             } else if self.selected.is_empty() {
-                (none, button(&mut f, vp.width - pad, "确定", false))
+                (none, button(&mut f, vp.width - pad, "确定", false, self.hover_bar == Some(2)))
             } else {
-                let clear = button(&mut f, vp.width - pad, "清除", false);
-                (button(&mut f, clear.x - vp.px(8), "复制到\u{2026}", true), clear)
+                let clear = button(&mut f, vp.width - pad, "清除", false, self.hover_bar == Some(2));
+                (button(&mut f, clear.x - vp.px(8), "复制到\u{2026}", true, self.hover_bar == Some(1)), clear)
             };
             let text_right = if copy.w > 0 { copy.x } else if clear.w > 0 { clear.x } else { vp.width - pad };
             f.text(Rect::new(pad, y + (bar_h - text_lh) / 2, (text_right - pad - vp.px(8)).max(0), text_lh), text, style.colored(ui.text));
             self.bar = Some((copy, clear, Rect::new(0, y, vp.width, bar_h)));
+        } else {
+            self.hover_bar = None;
         }
         f
     }
@@ -1432,26 +1568,7 @@ impl Document for Listing {
             return Some(*vp);
         }
         let at = self.row_at(vp, m, y)?;
-        let row = &self.rows[at];
-        if let Some(root) = &self.folder_root {
-            let name = row.name.clone();
-            let child = root.join(&row.path);
-            let ctx = self.ctx.as_ref().expect("a context wherever folder entries can be opened");
-            let doc = super::open(&child, ctx);
-            self.inside = Some(Inside { doc, name, disk_path: Some(child), file: PathBuf::new(), back: *vp, button: Rect::new(0, 0, 0, 0) });
-            return Some(vp.scrolled(0, 0));
-        }
-        if !row.is_dir {
-            if !self.opens_files() {
-                return None;
-            }
-            self.open_inside(at, vp);
-            return Some(vp.scrolled(0, 0));
-        }
-        let open = !self.opens[at];
-        self.toggled.insert(row.path.clone(), open);
-        self.shown();
-        Some(*vp)
+        self.activate_row(at, vp)
     }
 
     /// Ctrl+click picks a row (or drops it), Shift+click picks a run of rows; the bar at the
@@ -1473,8 +1590,10 @@ impl Document for Listing {
                 let state = self.copy.as_ref().map(|j| j.state());
                 let busy = matches!(state, Some(CopyState::Unpacking(_) | CopyState::Waiting));
                 if inside(copy, x, y) && !busy && !self.selected.is_empty() {
+                    self.hover_bar = None;
                     self.start_copy();
                 } else if inside(clear, x, y) && !busy {
+                    self.hover_bar = None;
                     self.selected.clear();
                     self.anchor = None;
                     self.copy = None;
@@ -1486,6 +1605,7 @@ impl Document for Listing {
             return self.click(vp, m, x, y);
         }
         let at = self.row_at(vp, m, y)?;
+        self.pressed_row = None;
         self.pick(at, shift);
         Some(*vp)
     }
@@ -1494,13 +1614,123 @@ impl Document for Listing {
         if let Some(inside_view) = &mut self.inside {
             return inside(inside_view.button, x, y) || inside_view.doc.clickable_at(vp, m, x, y);
         }
-        if self.bar.is_some_and(|(_, _, bar)| inside(bar, x, y)) {
-            return true;
+        if let Some((copy, clear, bar)) = self.bar {
+            if inside(bar, x, y) {
+                return inside(copy, x, y) || inside(clear, x, y);
+            }
         }
         if self.show_all.is_some_and(|r| inside(r, x, y)) {
             return true;
         }
-        self.row_at(vp, m, y).is_some_and(|at| self.rows[at].is_dir || self.opens_files())
+        self.row_at(vp, m, y).is_some_and(|at| self.row_clickable(at))
+    }
+
+    fn hover(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        if let Some(inside_view) = &mut self.inside {
+            return inside_view.doc.hover(vp, m, x, y);
+        }
+        let (new_row, new_show_all, new_bar) = if x < 0 || y < 0 {
+            (None, false, None)
+        } else if let Some((copy, clear, _)) = self.bar.filter(|&(_, _, b)| inside(b, x, y)) {
+            let state = self.copy.as_ref().map(|j| j.state());
+            let busy = matches!(state, Some(CopyState::Unpacking(_) | CopyState::Waiting));
+            let which = if busy {
+                None
+            } else if inside(copy, x, y) {
+                Some(1)
+            } else if inside(clear, x, y) {
+                Some(2)
+            } else {
+                None
+            };
+            (None, false, which)
+        } else if self.show_all.is_some_and(|r| inside(r, x, y)) {
+            (None, true, None)
+        } else {
+            let row = self.row_at(vp, m, y).filter(|&at| self.row_clickable(at));
+            (row, false, None)
+        };
+        let changed = self.hover_row != new_row || self.hover_show_all != new_show_all || self.hover_bar != new_bar;
+        self.hover_row = new_row;
+        self.hover_show_all = new_show_all;
+        self.hover_bar = new_bar;
+        changed
+    }
+
+    fn press_visual(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        if let Some(inside_view) = &mut self.inside {
+            return inside_view.doc.press_visual(vp, m, x, y);
+        }
+        let next = if x < 0
+            || y < 0
+            || self.bar.is_some_and(|(_, _, bar)| inside(bar, x, y))
+            || self.show_all.is_some_and(|r| inside(r, x, y))
+        {
+            None
+        } else {
+            self.row_at(vp, m, y).filter(|&at| self.row_clickable(at))
+        };
+        std::mem::replace(&mut self.pressed_row, next) != next
+    }
+
+    fn click_on_release_at(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        if let Some(inside_view) = &mut self.inside {
+            return inside_view.doc.click_on_release_at(vp, m, x, y);
+        }
+        if x < 0
+            || y < 0
+            || self.bar.is_some_and(|(_, _, bar)| inside(bar, x, y))
+            || self.show_all.is_some_and(|r| inside(r, x, y))
+        {
+            return false;
+        }
+        self.row_at(vp, m, y).is_some_and(|at| self.row_clickable(at))
+    }
+
+    fn list_key(&mut self, vp: &Viewport, m: &dyn Measure, cmd: i32) -> Option<Viewport> {
+        if let Some(inside_view) = &mut self.inside {
+            return inside_view.doc.list_key(vp, m, cmd);
+        }
+        self.catch_up();
+        match cmd {
+            -1 | 1 => {
+                if self.shown.is_empty() {
+                    return None;
+                }
+                let cur_pos = self.focus_row.and_then(|at| self.shown.iter().position(|&r| r == at));
+                let next_pos = match (cur_pos, cmd) {
+                    (None, 1) => 0,
+                    (None, -1) => self.shown.len() - 1,
+                    (Some(pos), 1) => (pos + 1).min(self.shown.len() - 1),
+                    (Some(pos), -1) => pos.saturating_sub(1),
+                    _ => return None,
+                };
+                self.focus_row = Some(self.shown[next_pos]);
+                let Layout { pad, row_h, top } = self.layout(vp, m);
+                let row_top = top + next_pos as i32 * row_h;
+                let row_bottom = row_top + row_h;
+                let bar_h = self.bar.map_or(0, |(_, _, bar)| bar.h);
+                let visible_h = (vp.height - bar_h).max(row_h);
+                let margin = (pad / 2).min((visible_h - row_h).max(0) / 2);
+                let mut scroll_y = vp.scroll_y;
+                if next_pos == 0 && row_top < scroll_y + top {
+                    scroll_y = 0;
+                } else if row_top < scroll_y + margin {
+                    scroll_y = (row_top - margin).max(0);
+                } else if row_bottom > scroll_y + visible_h - margin {
+                    scroll_y = (row_bottom - visible_h + margin).max(0);
+                }
+                Some(vp.scrolled(vp.scroll_x, scroll_y))
+            }
+            0 => {
+                let at = self.focus_row?;
+                if at >= self.rows.len() {
+                    return None;
+                }
+                self.activate_row(at, vp)
+            }
+            _ => None,
+        }
     }
 
     fn tabs(&self) -> Vec<String> {
@@ -1518,7 +1748,7 @@ impl Document for Listing {
     fn selectable(&mut self) -> Selectable<'_> {
         match &mut self.inside {
             Some(i) => i.doc.selectable(),
-            None => Selectable::Text,
+            None => Selectable::Nothing,
         }
     }
 
@@ -1682,8 +1912,8 @@ struct Layout {
 impl Listing {
     fn layout(&self, vp: &Viewport, m: &dyn Measure) -> Layout {
         let style = TextStyle::sized(vp.px(13));
-        let pad = vp.px(18);
-        let row_h = (m.line_height(&style) + vp.px(10)).max(vp.px(28));
+        let pad = vp.px(20);
+        let row_h = (m.line_height(&style) + vp.px(14)).max(vp.px(34));
         let head_h = if self.rows.is_empty() { 0 } else { 2 * row_h + vp.px(4) };
         Layout { pad, row_h, top: pad + head_h }
     }
@@ -1715,7 +1945,8 @@ fn arrow(f: &mut Frame, cx: i32, cy: i32, s: i32, open: bool, color: Color) {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_name;
+    use super::*;
+    use crate::documents::{Brush, FixedMeasure, Item};
 
     #[test]
     fn device_names_get_a_prefix() {
@@ -1725,5 +1956,132 @@ mod tests {
         for name in ["CONSOLE", "COM10", "COMa", "LPT", "config.txt", "COM¹x"] {
             assert_eq!(safe_name(name), name);
         }
+    }
+
+    fn sample_listing() -> Box<dyn Document> {
+        let entries = vec![
+            Entry { name: "docs/note.txt".into(), is_dir: false, size: Some(128), modified: None, local: Some(CivilTime { year: 2025, month: 5, day: 1, hour: 10, minute: 30 }) },
+            Entry { name: "alpha.txt".into(), is_dir: false, size: Some(64), modified: None, local: Some(CivilTime { year: 2025, month: 5, day: 2, hour: 11, minute: 15 }) },
+            Entry { name: "beta.txt".into(), is_dir: false, size: Some(256), modified: None, local: Some(CivilTime { year: 2025, month: 5, day: 3, hour: 12, minute: 45 }) },
+        ];
+        let extract: Extract = Arc::new(|_, _, _| Ok(()));
+        let ctx = OpenContext { host: Host::INLINE, ..OpenContext::default() };
+        new_with(Whole(entries.into_iter()), Cost::Cheap, "zip", "", &ctx, Some(extract), None)
+    }
+
+    fn row_y(f: &Frame, label: &str) -> (i32, i32) {
+        f.items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == label => Some((rect.x + 2, rect.y + rect.h / 2)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label:?} in {:?}", f.texts()))
+    }
+
+    #[test]
+    fn no_zebra_stripes_and_selectable_nothing_at_root() {
+        let mut doc = sample_listing();
+        assert!(matches!(doc.selectable(), Selectable::Nothing));
+        let vp = Viewport::new(700, 500);
+        let f = doc.view(&vp, &FixedMeasure);
+        // No untouched row should have a wide rounded background capsule (no fake zebra stripe).
+        let wide_capsules = f
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Shape { rect, shape } if rect.w > 200 && shape.fill.is_some()))
+            .count();
+        assert_eq!(wide_capsules, 0, "untouched listing must have no zebra stripe capsules");
+        // Subtle 1px dividers appear between the 4 visible rows (docs, note.txt, alpha.txt, beta.txt -> 3 dividers).
+        let pal = theme::palette();
+        let ui = theme::ui_colors();
+        let divider = mix(pal.paper, ui.border, 0.35);
+        let dividers = f
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Fill { rect, color } if rect.h == 1 && *color == divider))
+            .count();
+        assert_eq!(dividers, 3);
+    }
+
+    #[test]
+    fn hover_press_focus_and_keyboard_navigation() {
+        let mut doc = sample_listing();
+        let vp = Viewport::new(700, 500);
+        let f = doc.view(&vp, &FixedMeasure);
+        let ui = theme::ui_colors();
+        let (ax, ay) = row_y(&f, "alpha.txt");
+
+        // Header is not click-on-release; clickable rows are.
+        assert!(!doc.click_on_release_at(&vp, &FixedMeasure, 100, 12));
+        assert!(doc.click_on_release_at(&vp, &FixedMeasure, ax, ay));
+
+        // Hover highlights the row with ui.surface_hover and draws right chevron past date column.
+        assert!(doc.hover(&vp, &FixedMeasure, ax, ay));
+        assert!(!doc.hover(&vp, &FixedMeasure, ax + 20, ay));
+        let fh = doc.view(&vp, &FixedMeasure);
+        assert!(fh.items.iter().any(|i| matches!(
+            i,
+            Item::Shape { rect, shape } if rect.w > 200 && shape.fill == Some(Brush::Solid(ui.surface_hover))
+        )));
+        let date_right = fh
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "2025-05-02 11:15" => Some(rect.right()),
+                _ => None,
+            })
+            .expect("date text");
+        assert!(
+            fh.items.iter().any(|i| matches!(
+                i,
+                Item::Shape { rect, shape } if rect.x >= date_right && shape.pen.is_some()
+            )),
+            "hover chevron must sit cleanly to the right of the date column"
+        );
+
+        // Press visual highlights with ui.surface_press + ui.border_strong.
+        assert!(doc.press_visual(&vp, &FixedMeasure, ax, ay));
+        let fp = doc.view(&vp, &FixedMeasure);
+        assert!(fp.items.iter().any(|i| matches!(
+            i,
+            Item::Shape { rect, shape }
+                if rect.w > 200
+                    && shape.fill == Some(Brush::Solid(ui.surface_press))
+                    && shape.pen.is_some_and(|p| p.color == ui.border_strong)
+        )));
+        assert!(doc.press_visual(&vp, &FixedMeasure, -1, -1));
+        assert!(doc.hover(&vp, &FixedMeasure, -1, -1));
+
+        // Keyboard Down focuses row 0 ("docs") with accent_soft capsule + left accent bar; Enter folds it.
+        let vp1 = doc.list_key(&vp, &FixedMeasure, 1).expect("down selects first row");
+        let fk = doc.view(&vp1, &FixedMeasure);
+        assert!(fk.items.iter().any(|i| matches!(
+            i,
+            Item::Shape { rect, shape } if rect.w > 200 && shape.fill == Some(Brush::Solid(ui.accent_soft))
+        )));
+        assert!(fk.items.iter().any(|i| matches!(
+            i,
+            Item::Shape { rect, shape } if rect.w <= 4 && shape.fill == Some(Brush::Solid(ui.accent))
+        )));
+        assert!(fk.texts().contains(&"note.txt"));
+        let vp2 = doc.list_key(&vp1, &FixedMeasure, 0).expect("enter toggles docs folder");
+        let f_closed = doc.view(&vp2, &FixedMeasure);
+        assert!(!f_closed.texts().contains(&"note.txt"), "docs folder collapsed via Enter");
+    }
+
+    #[test]
+    fn list_key_up_from_none_scrolls_last_row_into_view() {
+        let entries: Vec<Entry> = (0..40)
+            .map(|i| Entry { name: format!("item-{i:02}.txt"), is_dir: false, size: Some(10), modified: None, local: None })
+            .collect();
+        let ctx = OpenContext { host: Host::INLINE, ..OpenContext::default() };
+        let mut doc = new(Whole(entries.into_iter()), Cost::Cheap, "zip", "", &ctx);
+        let vp = Viewport::new(600, 300);
+        let _ = doc.view(&vp, &FixedMeasure);
+        let next = doc.list_key(&vp, &FixedMeasure, -1).expect("up focuses last row");
+        assert!(next.scroll_y > 0, "viewport must scroll down to reveal last row");
+        let f = doc.view(&next, &FixedMeasure);
+        assert!(f.texts().contains(&"item-39.txt"), "last row must be visible: {:?}", f.texts());
     }
 }

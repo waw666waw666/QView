@@ -77,6 +77,8 @@ pub struct LinkStrip {
     failed: Option<String>,
     /// Where the buttons were drawn, for clicks.
     buttons: Vec<(Rect, Button)>,
+    /// Index into `buttons` currently hovered by the mouse pointer.
+    hover_btn: Option<usize>,
 }
 
 /// Opens a document whose file links to others by path, through `open` with a [`Check`] for
@@ -111,7 +113,7 @@ pub fn wrap(inner: Box<dyn Document>, servers: Vec<String>, from_internet: bool,
     if servers.is_empty() {
         return inner;
     }
-    Box::new(LinkStrip { inner, servers, allowed: Vec::new(), from_internet, reopen, state: State::Note, buttons: Vec::new(), failed: None })
+    Box::new(LinkStrip { inner, servers, allowed: Vec::new(), from_internet, reopen, state: State::Note, buttons: Vec::new(), hover_btn: None, failed: None })
 }
 
 /// The most characters of a computer's name the strip shows.
@@ -228,14 +230,23 @@ impl LinkStrip {
         let radius = (bh as f32 * 0.5).min(u.px(14) as f32);
         let mut right = vp.width - pad;
         for &(button, label) in self.button_set().iter().rev() {
+            let idx = self.buttons.len();
+            let hovered = self.hover_btn == Some(idx);
             let bw = m.text_width(label, &style) + 2 * u.px(BUTTON_PAD);
             let r = Rect::new(right - bw, by, bw, bh);
             let primary = matches!(button, Button::Load | Button::LoadAnyway);
             if primary {
-                ui_icons::rounded_box(f, r, radius, Some(ui.accent), None);
+                let fill = if hovered {
+                    mix(ui.accent, if ui.dark { Color::BLACK } else { Color::WHITE }, 0.16)
+                } else {
+                    ui.accent
+                };
+                ui_icons::rounded_box(f, r, radius, Some(fill), None);
                 f.text(Rect::new(r.x, r.y + (r.h - lh_btn) / 2, r.w, lh_btn), label, style.colored(ui.accent_fg));
             } else {
-                ui_icons::rounded_box(f, r, radius, Some(ui.surface), Some((ui.border_strong, stroke_w, Dash::Solid)));
+                let fill = if hovered { ui.surface_hover } else { ui.surface };
+                let border = if hovered { ui.text_muted } else { ui.border_strong };
+                ui_icons::rounded_box(f, r, radius, Some(fill), Some((border, stroke_w, Dash::Solid)));
                 f.text(Rect::new(r.x, r.y + (r.h - lh_btn) / 2, r.w, lh_btn), label, style.colored(ui.text));
             }
             self.buttons.push((r, button));
@@ -255,6 +266,7 @@ impl LinkStrip {
     }
 
     fn press(&mut self, button: Button) {
+        self.hover_btn = None;
         match button {
             // Where the file access asks the user itself (a contained Viewer's Helper, in a
             // window of its own: a Viewer there could draw any answer it liked in this strip).
@@ -282,8 +294,12 @@ impl LinkStrip {
         }
     }
 
+    fn button_index_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.buttons.iter().position(|(r, _)| x >= r.x && x < r.right() && y >= r.y && y < r.bottom())
+    }
+
     fn button_at(&self, x: i32, y: i32) -> Option<Button> {
-        self.buttons.iter().find(|(r, _)| x >= r.x && x < r.right() && y >= r.y && y < r.bottom()).map(|(_, b)| *b)
+        self.button_index_at(x, y).map(|i| self.buttons[i].1)
     }
 }
 
@@ -305,6 +321,7 @@ impl Document for LinkStrip {
             self.draw(&mut f, vp, m);
         } else {
             self.buttons.clear();
+            self.hover_btn = None;
         }
         f
     }
@@ -341,6 +358,46 @@ impl Document for LinkStrip {
             return self.button_at(x, y).is_some();
         }
         self.inner.clickable_at(&self.above(vp), m, x, y)
+    }
+
+    fn hover(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        let h = self.height(vp);
+        let above = self.above(vp);
+        if x < 0 || y < 0 {
+            let strip_changed = self.hover_btn.take().is_some();
+            let inner_changed = self.inner.hover(&above, m, -1, -1);
+            return strip_changed || inner_changed;
+        }
+        if h > 0 && y >= vp.height - h {
+            let next = self.button_index_at(x, y);
+            let strip_changed = std::mem::replace(&mut self.hover_btn, next) != next;
+            let inner_changed = self.inner.hover(&above, m, -1, -1);
+            return strip_changed || inner_changed;
+        }
+        let strip_changed = self.hover_btn.take().is_some();
+        let inner_changed = self.inner.hover(&above, m, x, y);
+        strip_changed || inner_changed
+    }
+
+    fn press_visual(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        let h = self.height(vp);
+        let above = self.above(vp);
+        if x < 0 || y < 0 || (h > 0 && y >= vp.height - h) {
+            return self.inner.press_visual(&above, m, -1, -1);
+        }
+        self.inner.press_visual(&above, m, x, y)
+    }
+
+    fn click_on_release_at(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        let h = self.height(vp);
+        if h > 0 && y >= vp.height - h {
+            return false;
+        }
+        self.inner.click_on_release_at(&self.above(vp), m, x, y)
+    }
+
+    fn list_key(&mut self, vp: &Viewport, m: &dyn Measure, cmd: i32) -> Option<Viewport> {
+        self.inner.list_key(&self.above(vp), m, cmd).map(|v| Viewport { height: vp.height, ..v })
     }
 
     fn selectable(&mut self) -> Selectable<'_> {
@@ -546,6 +603,7 @@ mod tests {
             state: State::Note,
             failed: None,
             buttons: Vec::new(),
+            hover_btn: None,
         }
     }
 
@@ -662,5 +720,32 @@ mod tests {
         assert_eq!(*calls.borrow(), 1, "a no doesn't ask again");
         let texts = doc.view(&vp, &FixedMeasure).texts().join(" | ");
         assert!(texts.contains("未加载来自") && texts.contains("加载图片"), "{texts}");
+    }
+
+    #[test]
+    fn hover_highlights_strip_button_and_clears_on_leave() {
+        let (mut doc, _, _) = strip(false);
+        let vp = Viewport::new(900, 600);
+        let f = doc.view(&vp, &FixedMeasure);
+        let hide_rect = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "隐藏" => Some(*rect),
+                _ => None,
+            })
+            .expect("hide button");
+        let (hx, hy) = (hide_rect.x + hide_rect.w / 2, hide_rect.y + hide_rect.h / 2);
+        assert!(doc.hover(&vp, &FixedMeasure, hx, hy));
+        assert!(!doc.hover(&vp, &FixedMeasure, hx, hy));
+        let fh = doc.view(&vp, &FixedMeasure);
+        let ui = theme::ui_colors();
+        assert!(fh.items.iter().any(|i| matches!(
+            i,
+            Item::Shape { shape, .. } if shape.fill == Some(super::super::Brush::Solid(ui.surface_hover))
+        )));
+        // Leaving to content above clears button hover.
+        assert!(doc.hover(&vp, &FixedMeasure, 10, 10));
+        assert!(!doc.hover(&vp, &FixedMeasure, -1, -1));
     }
 }

@@ -22,7 +22,7 @@ mod tabs;
 mod view;
 
 pub use frame::{Align, Bitmap, Brush, Color, Dash, Family, FixedMeasure, Frame, Item, Measure, Pen, Rect, Seg, TextStyle, Vector, Wrapped};
-pub use tabs::{view_with_tabs, TabStrip};
+pub use tabs::{set_hover_tab, view_with_tabs, TabStrip};
 pub use select::Selectable;
 pub use view::{Nav, Size, Steps, ViewMode, Viewport, MAX_ZOOM, MIN_ZOOM, ZOOM_STEP};
 pub use platform::Host;
@@ -366,6 +366,30 @@ pub trait Document {
 
     /// Pops one level of drilled-in subview and returns the saved viewport to restore.
     fn go_back(&mut self) -> Option<Viewport> {
+        None
+    }
+
+    /// Mouse moved to (`x`, `y`) inside `vp` (`(-1, -1)` when leaving). Returns true if
+    /// visual hover state changed and the window should repaint.
+    fn hover(&mut self, _vp: &Viewport, _measure: &dyn Measure, _x: i32, _y: i32) -> bool {
+        false
+    }
+
+    /// Updates visual pressed highlight while left mouse button is held down (`(-1, -1)` clears).
+    /// Returns true if visual state changed and the window should repaint.
+    fn press_visual(&mut self, _vp: &Viewport, _measure: &dyn Measure, _x: i32, _y: i32) -> bool {
+        false
+    }
+
+    /// True if a plain left-click at (`x`, `y`) should activate on mouse-up (with press feedback)
+    /// rather than firing immediately on mouse-down (e.g. folder/archive rows).
+    fn click_on_release_at(&mut self, _vp: &Viewport, _measure: &dyn Measure, _x: i32, _y: i32) -> bool {
+        false
+    }
+
+    /// Keyboard navigation inside interactive list documents: `-1` = up, `+1` = down, `0` = open/Enter.
+    /// Returns `Some(next_vp)` when handled.
+    fn list_key(&mut self, _vp: &Viewport, _measure: &dyn Measure, _cmd: i32) -> Option<Viewport> {
         None
     }
 }

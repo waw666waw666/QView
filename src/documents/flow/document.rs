@@ -134,6 +134,11 @@ impl<P: PictureSource> Document for FlowDocument<P> {
         self.flow.clickable_at(vp, m, x, y)
     }
 
+    fn hover(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        self.follow_theme();
+        self.flow.hover(vp, m, x, y)
+    }
+
     fn busy(&self) -> bool {
         self.flow.busy()
     }
