@@ -1,0 +1,61 @@
+//! What a Viewer may ask the Helper to save in the settings file, and what the Helper refuses.
+
+use qlite::documents::{theme::Choice, ViewMode};
+use qlite::handover::{parse_save, save_message};
+use qlite::settings::{Change, WindowRect, VIEWS};
+
+#[test]
+fn a_placement_survives_the_trip() {
+    for r in [WindowRect { x: 10, y: 20, width: 800, height: 600 }, WindowRect { x: -1920, y: -40, width: 1, height: 1 }] {
+        let change = Change::Window(r);
+        assert_eq!(parse_save(&save_message(&change).unwrap()), Some(change));
+    }
+}
+
+#[test]
+fn a_placement_that_is_not_four_sensible_numbers_is_refused() {
+    for bad in ["", "1,2,3", "1,2,3,4,5", "1,2,0,4", "1,2,3,-4", "9999999,0,10,10", "0,0,10,2000000", "a,b,c,d", "1,2,3,4\n[types]", "1, 2, 3, 4"] {
+        assert_eq!(parse_save(&format!("window:{bad}")), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn every_view_choice_survives_the_trip() {
+    for &(key, _) in VIEWS {
+        for mode in [ViewMode::Fill, ViewMode::Fit] {
+            let change = Change::View(key, mode);
+            assert_eq!(parse_save(&save_message(&change).unwrap()), Some(change));
+        }
+    }
+}
+
+#[test]
+fn a_view_choice_for_anything_else_is_refused() {
+    for bad in ["", "pdf", "pdf=", "pdf=wide", "theme=fill", "sandbox=fill", "pdf=fill\nsandbox = false", "=fit"] {
+        assert_eq!(parse_save(&format!("view:{bad}")), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn a_viewer_never_changes_the_theme() {
+    // Only the tray changes the theme, so it never travels from a Viewer.
+    assert_eq!(save_message(&Change::Theme(Choice::Dark)), None);
+    for bad in ["theme:dark", "theme:\"dark\"", "", "window", "view", "pdf=fit", "1,2,3,4", "Window:1,2,3,4"] {
+        assert_eq!(parse_save(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn a_volume_survives_the_trip() {
+    for v in [0, 1, 37, 100] {
+        let change = Change::Volume(v);
+        assert_eq!(parse_save(&save_message(&change).unwrap()), Some(change));
+    }
+}
+
+#[test]
+fn a_volume_that_is_not_0_to_100_is_refused() {
+    for bad in ["", "101", "255", "-1", "+5", " 5", "5 ", "50%", "0.5", "5\n[security]\nsandbox = false", "loud"] {
+        assert_eq!(parse_save(&format!("volume:{bad}")), None, "{bad:?}");
+    }
+}

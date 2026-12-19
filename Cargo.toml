@@ -1,0 +1,106 @@
+[package]
+name = "qlite"
+version = "0.3.0"
+edition = "2021"
+description = "Minimal-RAM Windows file previewer"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "qlite"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qview"
+path = "src/main.rs"
+
+# Platform-free: the document layer and everything `cargo test` covers on Linux.
+[dependencies]
+calamine = "0.39"
+memmap2 = "0.9"
+memchr = "2"
+# Outlook .msg files are OLE compound files.
+cfb = "0.16"
+# Read straight from xlsx packages for cell number formats, which calamine does not expose.
+quick-xml = "0.42"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+# Already in the tree via zip; inflates the WMF/EMF pictures inside .doc files.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+pulldown-cmark = { version = "0.13.6", default-features = false }
+# WebP pictures, decoded here instead of by the WebP Image Extension from the Store.
+image-webp = "0.2"
+# Archive listings: 7z headers are LZMA-packed, and .tar.xz / .tar.bz2 are read as a stream.
+# Pure Rust, decoders only.
+sevenz-rust2 = { version = "0.27", default-features = false }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
+bzip2 = "0.6"
+# SVG drawings, drawn in software. Text needs fonts: Windows' own, loaded only for a drawing
+# that has text. raster-images draws the pictures embedded in a drawing.
+resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+
+# Windows-only: the window, the Helper and the pdfium-backed PDF document.
+[target.'cfg(windows)'.dependencies]
+pdfium-render = { version = "0.9", default-features = false, features = ["thread_safe", "pdfium_latest"] }
+# Already in the tree via windows; its `implement` macro builds the video frame callback.
+windows-core = "0.58"
+
+[dev-dependencies]
+# Writes the 7z archives the tests list.
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress"] }
+# Already in the tree via calamine; used to generate xlsx/docx/pptx packages inside tests.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.58"
+features = [
+  "implement",
+  "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Imaging",
+  "Win32_Media_MediaFoundation",
+  "Win32_Networking_WinHttp",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Pipes",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Isolation",
+  "Win32_Security_Cryptography",
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_WinTrust",
+  "Win32_System_DataExchange",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_ProcessStatus",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_System_JobObjects",
+  "Win32_System_IO",
+  "Win32_Storage_FileSystem",
+  "Win32_Storage_Packaging_Appx",
+  "Win32_System_Time",
+  "Win32_UI_HiDpi",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Input_Ime",
+  "Win32_System_Com",
+  "Win32_System_Console",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Controls",
+  "Win32_System_ApplicationInstallationAndServicing",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
