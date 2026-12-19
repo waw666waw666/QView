@@ -13,7 +13,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::documents::{theme::Choice, OpenContext, ViewMode};
+use crate::documents::{
+    theme::{Accent, Choice, Scheme},
+    OpenContext, ViewMode,
+};
 use crate::file_managers::{self, spec, FileManager, Switches};
 use crate::hotkey::Hotkey;
 
@@ -212,10 +215,10 @@ max_rows = 5000
 max_cols = 60
 
 [view]
-# Colours: "system" (light or dark as Windows' apps are, switching when Windows does),
-# "light" or "dark". Theme in the tray menu changes this. PDFs, Word and PowerPoint pages
-# and pictures keep their own colours in dark mode.
-theme = "system"
+# Colours: "light" (default pure white), "dark", or "system" (follows Windows app mode).
+# Theme in the tray menu changes this. PDFs, Word and PowerPoint pages and pictures keep
+# their own colours in dark mode.
+theme = "light"
 # How each kind of preview is sized: "fill" (as wide as the window) or "fit" (a whole page
 # or picture in view). The Fill / Fit button at the top right of a Preview (or F) changes
 # these.
@@ -304,10 +307,256 @@ check = true
 # you have until a release is newer.
 channel = "stable"
 
+[ui]
+# Visual scheme: "light-classic", "light-paper", "light-cool", "dark-graphite", "dark-warm".
+scheme = "light-classic"
+# Accent colour: "ink", "slate", "pine", "clay".
+accent = "ink"
+# Floating/docked toolbar placement: "top-left", "left-rail", "top-right", "bottom-center".
+toolbar_pos = "top-left"
+# Outline/TOC sidebar side: "left" or "right".
+toc_side = "left"
+# Settings trigger placement: "bottom-left", "bottom-right", "top-right".
+settings_pos = "bottom-left"
+# Default preview window size preset: "compact" (740x560), "standard" (980x680), "wide" (1180x740).
+win_size = "standard"
+# Show text labels beside toolbar icons.
+show_labels = false
+# Auto-hide the toolbar while viewing images until the pointer moves near it.
+img_auto_hide_bar = false
+# Show the outline/TOC sidebar when a document has headings or bookmarks.
+toc_visible = true
+# Width of the outline/TOC sidebar in logical pixels (156..=300).
+toc_width = 208
+# Markdown: fold AI <think> / <UpdateVariable> blocks by default.
+md_filter_ai = true
+# DOCX: automatically request background clean Word exact print-page conversion.
+docx_exact_mode = true
+# Toolbar buttons shown directly on the main bar (valid: toc, pin, open, context, clean, folder, copy, reload, theme).
+toolbar_outer = ["toc", "pin", "open", "context"]
+# Toolbar buttons placed inside the overflow menu.
+toolbar_overflow = ["clean", "folder", "copy", "reload", "theme"]
+
 [window]
 # Where the Preview was last left, in screen pixels. qlite writes these when a Preview
 # closes; delete them to have the next Preview open beside Explorer again.
 "#;
+
+/// Where the toolbar sits inside the Preview window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolbarPos {
+    /// 左上横排（默认）
+    #[default]
+    TopLeft,
+    /// 左侧竖条
+    LeftRail,
+    /// 右上横排
+    TopRight,
+    /// 底部居中
+    BottomCenter,
+}
+
+impl ToolbarPos {
+    pub const ALL: [ToolbarPos; 4] = [
+        ToolbarPos::TopLeft,
+        ToolbarPos::LeftRail,
+        ToolbarPos::TopRight,
+        ToolbarPos::BottomCenter,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ToolbarPos::TopLeft => "top-left",
+            ToolbarPos::LeftRail => "left-rail",
+            ToolbarPos::TopRight => "top-right",
+            ToolbarPos::BottomCenter => "bottom-center",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ToolbarPos::TopLeft => "左上横排",
+            ToolbarPos::LeftRail => "左侧竖条",
+            ToolbarPos::TopRight => "右上横排",
+            ToolbarPos::BottomCenter => "底部居中",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<ToolbarPos> {
+        ToolbarPos::ALL.into_iter().find(|v| v.name() == s)
+    }
+}
+
+/// Which edge the outline/TOC sidebar docks on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TocSide {
+    /// 左侧（默认）
+    #[default]
+    Left,
+    /// 右侧
+    Right,
+}
+
+impl TocSide {
+    pub const ALL: [TocSide; 2] = [TocSide::Left, TocSide::Right];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TocSide::Left => "left",
+            TocSide::Right => "right",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TocSide::Left => "左侧",
+            TocSide::Right => "右侧",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<TocSide> {
+        TocSide::ALL.into_iter().find(|v| v.name() == s)
+    }
+}
+
+/// Where the settings trigger button sits in the Preview window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsPos {
+    /// 左下角（默认）
+    #[default]
+    BottomLeft,
+    /// 右下角
+    BottomRight,
+    /// 右上角
+    TopRight,
+}
+
+impl SettingsPos {
+    pub const ALL: [SettingsPos; 3] = [
+        SettingsPos::BottomLeft,
+        SettingsPos::BottomRight,
+        SettingsPos::TopRight,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SettingsPos::BottomLeft => "bottom-left",
+            SettingsPos::BottomRight => "bottom-right",
+            SettingsPos::TopRight => "top-right",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsPos::BottomLeft => "左下角",
+            SettingsPos::BottomRight => "右下角",
+            SettingsPos::TopRight => "右上角",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<SettingsPos> {
+        SettingsPos::ALL.into_iter().find(|v| v.name() == s)
+    }
+}
+
+/// Default Preview window size preset (at 100% DPI scaling).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WinSize {
+    /// 紧凑（740x560）
+    Compact,
+    /// 标准（980x680，默认）
+    #[default]
+    Standard,
+    /// 宽屏（1180x740）
+    Wide,
+}
+
+impl WinSize {
+    pub const ALL: [WinSize; 3] = [WinSize::Compact, WinSize::Standard, WinSize::Wide];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            WinSize::Compact => "compact",
+            WinSize::Standard => "standard",
+            WinSize::Wide => "wide",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WinSize::Compact => "紧凑 (740×560)",
+            WinSize::Standard => "标准 (980×680)",
+            WinSize::Wide => "宽屏 (1180×740)",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<WinSize> {
+        WinSize::ALL.into_iter().find(|v| v.name() == s)
+    }
+
+    /// Logical pixel `(width, height)` at 100% scaling.
+    pub fn dimensions(self) -> (i32, i32) {
+        match self {
+            WinSize::Compact => (740, 560),
+            WinSize::Standard => (980, 680),
+            WinSize::Wide => (1180, 740),
+        }
+    }
+}
+
+/// Bounds and default for `[ui] toc_width`, in logical pixels.
+pub const TOC_WIDTH_MIN: i32 = 156;
+pub const TOC_WIDTH_MAX: i32 = 300;
+pub const TOC_WIDTH_DEFAULT: i32 = 208;
+
+/// All valid button IDs for `[ui] toolbar_outer` and `[ui] toolbar_overflow`.
+pub const TOOLBAR_IDS: &[&str] = &["toc", "pin", "open", "context", "clean", "folder", "copy", "reload", "theme"];
+
+/// Default buttons placed on the outer toolbar.
+pub const DEFAULT_TOOLBAR_OUTER: &[&str] = &["toc", "pin", "open", "context"];
+
+/// Default buttons placed inside the overflow popover.
+pub const DEFAULT_TOOLBAR_OVERFLOW: &[&str] = &["clean", "folder", "copy", "reload", "theme"];
+
+/// Modern QView UI chrome, layout and document-interaction settings (`[ui]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiSettings {
+    pub scheme: Scheme,
+    pub accent: Accent,
+    pub toolbar_pos: ToolbarPos,
+    pub toc_side: TocSide,
+    pub settings_pos: SettingsPos,
+    pub win_size: WinSize,
+    pub show_labels: bool,
+    pub img_auto_hide_bar: bool,
+    pub toc_visible: bool,
+    pub toc_width: i32,
+    pub md_filter_ai: bool,
+    pub docx_exact_mode: bool,
+    pub toolbar_outer: Vec<String>,
+    pub toolbar_overflow: Vec<String>,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        UiSettings {
+            scheme: Scheme::LightClassic,
+            accent: Accent::Ink,
+            toolbar_pos: ToolbarPos::TopLeft,
+            toc_side: TocSide::Left,
+            settings_pos: SettingsPos::BottomLeft,
+            win_size: WinSize::Standard,
+            show_labels: false,
+            img_auto_hide_bar: false,
+            toc_visible: true,
+            toc_width: TOC_WIDTH_DEFAULT,
+            md_filter_ai: true,
+            docx_exact_mode: true,
+            toolbar_outer: DEFAULT_TOOLBAR_OUTER.iter().map(|s| (*s).to_string()).collect(),
+            toolbar_overflow: DEFAULT_TOOLBAR_OVERFLOW.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+}
 
 /// The Preview's outer window rectangle, in physical screen pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,6 +608,8 @@ pub struct Settings {
     pub update_check: bool,
     /// Which builds the update check offers.
     pub update_channel: crate::update::Channel,
+    /// Modern QView chrome, layout and document-interaction settings (`[ui]`).
+    pub ui: UiSettings,
 }
 
 impl Default for Settings {
@@ -370,7 +621,7 @@ impl Default for Settings {
             window: None,
             debug: false,
             views: Vec::new(),
-            theme: Choice::System,
+            theme: Choice::Light,
             sandbox: true,
             trusted_servers: Vec::new(),
             container: true,
@@ -383,6 +634,7 @@ impl Default for Settings {
             space_to_app: false,
             update_check: true,
             update_channel: crate::update::Channel::Stable,
+            ui: UiSettings::default(),
         }
     }
 }
@@ -464,6 +716,8 @@ impl Settings {
             program_hash: self.program_hash,
             virustotal: self.virustotal,
             trusted_servers: self.trusted_servers.clone(),
+            md_filter_ai: self.ui.md_filter_ai,
+            docx_exact_mode: self.ui.docx_exact_mode,
             ..OpenContext::default()
         }
     }
@@ -592,6 +846,28 @@ pub const MAX_VOLUME: u8 = 100;
 /// A volume as the settings file (or a Viewer's save) writes it: 0 to [`MAX_VOLUME`].
 pub fn parse_volume(v: &str) -> Option<u8> {
     v.bytes().all(|b| b.is_ascii_digit()).then(|| v.parse::<u8>().ok()).flatten().filter(|&n| n <= MAX_VOLUME)
+}
+
+/// Parses `[ui] toc_width` from a settings file, clamping positive values to
+/// [`TOC_WIDTH_MIN`]..=[`TOC_WIDTH_MAX`].
+pub fn parse_toc_width(v: &str) -> Option<i32> {
+    let clean = v.trim().replace('_', "");
+    if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    clean.parse::<i32>().ok().filter(|&n| n > 0).map(|n| n.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX))
+}
+
+/// Parses a toolbar button ID list, ensuring every ID belongs to [`TOOLBAR_IDS`].
+pub fn parse_toolbar_ids(v: &str) -> Option<Vec<String>> {
+    let raw = parse_list(v)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let lower = item.to_ascii_lowercase();
+        let valid = TOOLBAR_IDS.iter().copied().find(|&id| id == lower)?;
+        out.push(valid.to_string());
+    }
+    Some(out)
 }
 
 /// A list of names on one line: `["fs01", "files.corp.local"]` (`[]` for none). Names are
@@ -737,6 +1013,141 @@ const FIELDS: &[Field] = &[
         write: |s, _| quoted(s.update_channel.name()),
         read: |s, _, v| {
             s.update_channel = crate::update::Channel::from_name(v.trim_matches('"')).ok_or_else(|| "should be \"stable\", \"beta\" or \"test\"".to_string())?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("scheme"),
+        write: |s, _| quoted(s.ui.scheme.name()),
+        read: |s, _, v| {
+            s.ui.scheme = Scheme::from_name(v.trim_matches('"'))
+                .ok_or_else(|| "should be \"light-classic\", \"light-paper\", \"light-cool\", \"dark-graphite\" or \"dark-warm\"".to_string())?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("accent"),
+        write: |s, _| quoted(s.ui.accent.name()),
+        read: |s, _, v| {
+            s.ui.accent = Accent::from_name(v.trim_matches('"'))
+                .ok_or_else(|| "should be \"ink\", \"slate\", \"pine\" or \"clay\"".to_string())?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("toolbar_pos"),
+        write: |s, _| quoted(s.ui.toolbar_pos.name()),
+        read: |s, _, v| {
+            s.ui.toolbar_pos = ToolbarPos::from_name(v.trim_matches('"'))
+                .ok_or_else(|| "should be \"top-left\", \"left-rail\", \"top-right\" or \"bottom-center\"".to_string())?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("toc_side"),
+        write: |s, _| quoted(s.ui.toc_side.name()),
+        read: |s, _, v| {
+            s.ui.toc_side = TocSide::from_name(v.trim_matches('"'))
+                .ok_or_else(|| "should be \"left\" or \"right\"".to_string())?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("settings_pos"),
+        write: |s, _| quoted(s.ui.settings_pos.name()),
+        read: |s, _, v| {
+            s.ui.settings_pos = SettingsPos::from_name(v.trim_matches('"'))
+                .ok_or_else(|| "should be \"bottom-left\", \"bottom-right\" or \"top-right\"".to_string())?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("win_size"),
+        write: |s, _| quoted(s.ui.win_size.name()),
+        read: |s, _, v| {
+            s.ui.win_size = WinSize::from_name(v.trim_matches('"'))
+                .ok_or_else(|| "should be \"compact\", \"standard\" or \"wide\"".to_string())?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("show_labels"),
+        write: |s, _| s.ui.show_labels.to_string(),
+        read: |s, _, v| {
+            s.ui.show_labels = want_bool(v)?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("img_auto_hide_bar"),
+        write: |s, _| s.ui.img_auto_hide_bar.to_string(),
+        read: |s, _, v| {
+            s.ui.img_auto_hide_bar = want_bool(v)?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("toc_visible"),
+        write: |s, _| s.ui.toc_visible.to_string(),
+        read: |s, _, v| {
+            s.ui.toc_visible = want_bool(v)?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("toc_width"),
+        write: |s, _| s.ui.toc_width.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX).to_string(),
+        read: |s, _, v| {
+            s.ui.toc_width = parse_toc_width(v)
+                .ok_or_else(|| format!("should be a whole number from {TOC_WIDTH_MIN} to {TOC_WIDTH_MAX}"))?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("md_filter_ai"),
+        write: |s, _| s.ui.md_filter_ai.to_string(),
+        read: |s, _, v| {
+            s.ui.md_filter_ai = want_bool(v)?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("docx_exact_mode"),
+        write: |s, _| s.ui.docx_exact_mode.to_string(),
+        read: |s, _, v| {
+            s.ui.docx_exact_mode = want_bool(v)?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("toolbar_outer"),
+        write: |s, _| write_list(&s.ui.toolbar_outer),
+        read: |s, _, v| {
+            s.ui.toolbar_outer = parse_toolbar_ids(v)
+                .ok_or_else(|| "should be a list of valid toolbar button ids".to_string())?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("toolbar_overflow"),
+        write: |s, _| write_list(&s.ui.toolbar_overflow),
+        read: |s, _, v| {
+            s.ui.toolbar_overflow = parse_toolbar_ids(v)
+                .ok_or_else(|| "should be a list of valid toolbar button ids".to_string())?;
             Ok(())
         },
     },
@@ -1261,6 +1672,28 @@ pub fn edits(before: &Settings, after: &Settings) -> Vec<Edit> {
     out
 }
 
+/// Returns all `[ui]` edits for `ui`, allowing the settings window to atomically persist an
+/// entire UI draft with [`save_edits`].
+pub fn ui_edits(ui: &UiSettings) -> Vec<Edit> {
+    let clamped_width = ui.toc_width.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX);
+    vec![
+        Edit::Set { section: "ui", key: "scheme", value: quoted(ui.scheme.name()) },
+        Edit::Set { section: "ui", key: "accent", value: quoted(ui.accent.name()) },
+        Edit::Set { section: "ui", key: "toolbar_pos", value: quoted(ui.toolbar_pos.name()) },
+        Edit::Set { section: "ui", key: "toc_side", value: quoted(ui.toc_side.name()) },
+        Edit::Set { section: "ui", key: "settings_pos", value: quoted(ui.settings_pos.name()) },
+        Edit::Set { section: "ui", key: "win_size", value: quoted(ui.win_size.name()) },
+        Edit::Set { section: "ui", key: "show_labels", value: ui.show_labels.to_string() },
+        Edit::Set { section: "ui", key: "img_auto_hide_bar", value: ui.img_auto_hide_bar.to_string() },
+        Edit::Set { section: "ui", key: "toc_visible", value: ui.toc_visible.to_string() },
+        Edit::Set { section: "ui", key: "toc_width", value: clamped_width.to_string() },
+        Edit::Set { section: "ui", key: "md_filter_ai", value: ui.md_filter_ai.to_string() },
+        Edit::Set { section: "ui", key: "docx_exact_mode", value: ui.docx_exact_mode.to_string() },
+        Edit::Set { section: "ui", key: "toolbar_outer", value: write_list(&ui.toolbar_outer) },
+        Edit::Set { section: "ui", key: "toolbar_overflow", value: write_list(&ui.toolbar_overflow) },
+    ]
+}
+
 fn window_edits(rect: WindowRect) -> Vec<Edit> {
     [("x", rect.x), ("y", rect.y), ("width", rect.width), ("height", rect.height)]
         .into_iter()
@@ -1331,6 +1764,10 @@ pub enum Change {
     Theme(Choice),
     /// The volume last set on an audio or video Preview's slider (0 to [`MAX_VOLUME`]).
     Volume(u8),
+    /// The outline/TOC sidebar width dragged by the user (`TOC_WIDTH_MIN..=TOC_WIDTH_MAX`).
+    TocWidth(i32),
+    /// Whether the outline/TOC sidebar is visible.
+    TocVisible(bool),
 }
 
 impl Change {
@@ -1341,6 +1778,12 @@ impl Change {
             Change::View(key, mode) => vec![Edit::Set { section: "view", key, value: quoted(mode.name()) }],
             Change::Theme(choice) => vec![Edit::Set { section: "view", key: "theme", value: quoted(choice.name()) }],
             Change::Volume(v) => vec![Edit::Set { section: "media", key: "volume", value: v.min(MAX_VOLUME).to_string() }],
+            Change::TocWidth(w) => vec![Edit::Set {
+                section: "ui",
+                key: "toc_width",
+                value: w.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX).to_string(),
+            }],
+            Change::TocVisible(v) => vec![Edit::Set { section: "ui", key: "toc_visible", value: v.to_string() }],
         }
     }
 
@@ -1521,4 +1964,97 @@ fn parse_bool(v: &str) -> Option<bool> {
 /// A positive whole number; TOML allows `_` between digits (`5_000`).
 fn parse_count(v: &str) -> Option<usize> {
     v.replace('_', "").parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    #[test]
+    fn ui_enums_round_trip_and_dimensions() {
+        for p in ToolbarPos::ALL {
+            assert_eq!(ToolbarPos::from_name(p.name()), Some(p));
+            assert!(!p.label().is_empty());
+        }
+        for s in TocSide::ALL {
+            assert_eq!(TocSide::from_name(s.name()), Some(s));
+            assert!(!s.label().is_empty());
+        }
+        for p in SettingsPos::ALL {
+            assert_eq!(SettingsPos::from_name(p.name()), Some(p));
+            assert!(!p.label().is_empty());
+        }
+        for w in WinSize::ALL {
+            assert_eq!(WinSize::from_name(w.name()), Some(w));
+            assert!(!w.label().is_empty());
+        }
+        assert_eq!(WinSize::Compact.dimensions(), (740, 560));
+        assert_eq!(WinSize::Standard.dimensions(), (980, 680));
+        assert_eq!(WinSize::Wide.dimensions(), (1180, 740));
+        assert_eq!(Settings::default().theme, Choice::Light);
+    }
+
+    #[test]
+    fn ui_settings_parse_clamp_and_edits_round_trip() {
+        let loaded = Settings::parse(DEFAULT_FILE);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert_eq!(loaded.settings, Settings::default());
+
+        let draft = UiSettings {
+            scheme: Scheme::DarkWarm,
+            accent: Accent::Clay,
+            toolbar_pos: ToolbarPos::LeftRail,
+            toc_side: TocSide::Right,
+            settings_pos: SettingsPos::TopRight,
+            win_size: WinSize::Wide,
+            show_labels: true,
+            img_auto_hide_bar: true,
+            toc_visible: false,
+            toc_width: 420,
+            md_filter_ai: false,
+            docx_exact_mode: false,
+            toolbar_outer: vec!["toc".into(), "open".into()],
+            toolbar_overflow: vec!["pin".into(), "theme".into()],
+        };
+        let out = apply_edits(DEFAULT_FILE, &ui_edits(&draft));
+        let back = Settings::parse(&out);
+        assert!(back.problems.is_empty(), "{:?}", back.problems);
+        assert_eq!(back.settings.ui.toc_width, TOC_WIDTH_MAX);
+        assert_eq!(back.settings.ui.scheme, Scheme::DarkWarm);
+        assert_eq!(back.settings.ui.accent, Accent::Clay);
+        assert_eq!(back.settings.ui.toolbar_pos, ToolbarPos::LeftRail);
+        assert_eq!(back.settings.ui.toc_side, TocSide::Right);
+        assert_eq!(back.settings.ui.settings_pos, SettingsPos::TopRight);
+        assert_eq!(back.settings.ui.win_size, WinSize::Wide);
+        assert!(back.settings.ui.show_labels);
+        assert!(back.settings.ui.img_auto_hide_bar);
+        assert!(!back.settings.ui.toc_visible);
+        assert!(!back.settings.ui.md_filter_ai);
+        assert!(!back.settings.ui.docx_exact_mode);
+        assert_eq!(back.settings.ui.toolbar_outer, vec!["toc", "open"]);
+        assert_eq!(back.settings.ui.toolbar_overflow, vec!["pin", "theme"]);
+
+        let ctx = back.settings.open_context(None);
+        assert!(!ctx.md_filter_ai);
+        assert!(!ctx.docx_exact_mode);
+
+        // Clamping & bad values
+        let clamped = Settings::parse("[ui]\ntoc_width = 80\n");
+        assert!(clamped.problems.is_empty());
+        assert_eq!(clamped.settings.ui.toc_width, TOC_WIDTH_MIN);
+        let bad = Settings::parse("[ui]\ntoc_width = 0\ntoolbar_outer = [\"toc\", \"bogus\"]\n");
+        assert_eq!(bad.problems.len(), 2, "{:?}", bad.problems);
+        assert_eq!(bad.settings.ui.toc_width, TOC_WIDTH_DEFAULT);
+        assert_eq!(bad.settings.ui.toolbar_outer, UiSettings::default().toolbar_outer);
+    }
+
+    #[test]
+    fn toc_changes_apply_in_place() {
+        let out = Change::TocWidth(260).apply(&Change::TocVisible(false).apply(DEFAULT_FILE));
+        let loaded = Settings::parse(&out);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert_eq!(loaded.settings.ui.toc_width, 260);
+        assert!(!loaded.settings.ui.toc_visible);
+        assert_eq!(out.lines().count(), DEFAULT_FILE.lines().count());
+    }
 }

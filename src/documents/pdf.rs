@@ -4,18 +4,26 @@
 //! pdfium to render the tiles that are missing.
 
 use std::{
+    cell::OnceCell,
+    collections::HashSet,
+    ffi::c_ulong,
+    fs::File,
     io::Cursor,
     path::{Path, PathBuf},
-    cell::OnceCell,
 };
 
 use pdfium_render::prelude::{
-    PdfDocument, PdfPageIndex, Pdfium, PdfiumLibraryBindings, PdfiumLibraryBindingsAccessor, FPDF_PAGE, FS_MATRIX, FS_RECTF,
+    PdfDocument, PdfPageIndex, Pdfium, PdfiumLibraryBindings, PdfiumLibraryBindingsAccessor,
+    FPDF_BOOKMARK, FPDF_DOCUMENT, FPDF_PAGE, FS_MATRIX, FS_RECTF,
 };
 
 use super::{
+    file_access::Opened,
+    media,
+    outline::OutlineItem,
     page_stack::{self, PageSource, PageStack, PagedDocument, PlacedPage, TextLine, TileCache},
-    Bitmap, Color, Document, Format, Frame, Measure, OpenContext, Rect, Size, TextStyle, Wrapped,
+    show_all, theme, Bitmap, Color, Document, Format, Frame, Measure, OpenContext, Rect, Selectable,
+    Size, TextStyle, Viewport, Wrapped,
 };
 
 pub const EXTENSIONS: &[&str] = &["pdf"];
@@ -29,6 +37,15 @@ const CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// pdfium render flag: draw annotations (not form widgets).
 const FPDF_ANNOT: i32 = 0x01;
 
+/// Outline walk caps.
+const MAX_OUTLINE_DEPTH: u8 = 3;
+const MAX_OUTLINE_ITEMS: usize = 200;
+const MAX_FALLBACK_PAGES: usize = 100;
+const MAX_TITLE_BYTES: usize = 4096;
+
+/// Soft paper colour used behind PDF pages in dark mode (matches v6 prototype).
+const DARK_PAPER: Color = Color::hex(0xEDEDED);
+
 pub struct PdfPages {
     pdfium: &'static Pdfium,
     doc: PdfDocument<'static>,
@@ -36,6 +53,125 @@ pub struct PdfPages {
     /// The words of the last few pages whose text was asked for (selecting or copying), by
     /// page. Empty until the user selects.
     words: Vec<(usize, Vec<Word>)>,
+    /// Last theme mode used for cached tiles; a change clears the tile cache.
+    last_dark: bool,
+}
+
+/// Thin wrapper around `PagedDocument<PdfPages>` that exposes extracted PDF bookmarks/outline
+/// without touching `page_stack.rs`.
+pub struct PdfDocumentView {
+    inner: PagedDocument<PdfPages>,
+    outline: Vec<OutlineItem>,
+}
+
+impl PdfDocumentView {
+    pub fn inner(&self) -> &PagedDocument<PdfPages> {
+        &self.inner
+    }
+}
+
+impl Document for PdfDocumentView {
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+
+    fn view(&mut self, vp: &Viewport, measure: &dyn Measure) -> Frame {
+        self.inner.view(vp, measure)
+    }
+
+    fn tabs(&self) -> Vec<String> {
+        self.inner.tabs()
+    }
+
+    fn active_tab(&self) -> usize {
+        self.inner.active_tab()
+    }
+
+    fn select_tab(&mut self, index: usize) -> bool {
+        self.inner.select_tab(index)
+    }
+
+    fn click(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
+        self.inner.click(vp, measure, x, y)
+    }
+
+    fn click_with(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
+        self.inner.click_with(vp, measure, x, y, ctrl, shift)
+    }
+
+    fn clickable_at(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.inner.clickable_at(vp, measure, x, y)
+    }
+
+    fn selectable(&mut self) -> Selectable<'_> {
+        self.inner.selectable()
+    }
+
+    fn busy(&self) -> bool {
+        self.inner.busy()
+    }
+
+    fn capped(&self) -> bool {
+        self.inner.capped()
+    }
+
+    fn show_all(&self) -> Option<show_all::AllCost> {
+        self.inner.show_all()
+    }
+
+    fn view_key(&self) -> Option<&'static str> {
+        self.inner.view_key()
+    }
+
+    fn stop_before_exit(&self) -> bool {
+        self.inner.stop_before_exit()
+    }
+
+    fn page_at(&self, vp: &Viewport) -> Option<usize> {
+        self.inner.page_at(vp)
+    }
+
+    fn page_scroll(&self, vp: &Viewport, page: usize) -> Option<i32> {
+        self.inner.page_scroll(vp, page)
+    }
+
+    fn media_key(&mut self, key: media::PlayKey) -> bool {
+        self.inner.media_key(key)
+    }
+
+    fn drag(&mut self, vp: &Viewport, x: i32, y: i32) -> bool {
+        self.inner.drag(vp, x, y)
+    }
+
+    fn take_volume(&mut self) -> Option<u8> {
+        self.inner.take_volume()
+    }
+
+    fn repaint_after(&self) -> Option<u32> {
+        self.inner.repaint_after()
+    }
+
+    fn servers_answered(&mut self, ask: u32, yes: bool) -> bool {
+        self.inner.servers_answered(ask, yes)
+    }
+
+    fn outline(&self) -> Vec<OutlineItem> {
+        self.outline.clone()
+    }
+
+    fn active_outline(&self, vp: &Viewport) -> Option<usize> {
+        if self.outline.is_empty() {
+            return None;
+        }
+        let cur_page = self.inner.page_at(vp)?;
+        let mut active = 0;
+        for (i, it) in self.outline.iter().enumerate() {
+            if it.page.is_some_and(|p| p <= cur_page) {
+                active = i;
+            }
+        }
+        Some(active)
+    }
 }
 
 /// Pages whose words are kept: a screen or two of them while a selection is painted.
@@ -154,21 +290,139 @@ fn pdfium(ctx: &OpenContext) -> Result<&'static Pdfium, String> {
     Ok(p)
 }
 
-fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
+impl PdfPages {
+    /// Extracts PDF bookmarks (up to depth 3, max 200 items), falling back to clean per-page
+    /// entries ("第 1 页" ..) on multi-page PDFs with fewer than 2 bookmarks.
+    pub fn extract_outline(&self, page_count: usize) -> Vec<OutlineItem> {
+        let b = self.pdfium.bindings();
+        let doc_handle = b.get_handle_from_document(&self.doc);
+        let mut out = Vec::new();
+        let mut visited = HashSet::new();
+        // SAFETY: `doc_handle` is owned by `self.doc` for the lifetime of this call.
+        let root = unsafe { b.FPDFBookmark_GetFirstChild(doc_handle, std::ptr::null_mut()) };
+        walk_bookmarks(b, doc_handle, root, 1, page_count, &mut visited, &mut out);
+        if out.len() < 2 && page_count >= 2 {
+            out.clear();
+            for i in 0..page_count.min(MAX_FALLBACK_PAGES) {
+                out.push(OutlineItem {
+                    level: 1,
+                    title: format!("第 {} 页", i + 1),
+                    target_y: 0,
+                    page: Some(i),
+                });
+            }
+        }
+        out
+    }
+}
+
+fn walk_bookmarks(
+    b: &dyn PdfiumLibraryBindings,
+    doc: FPDF_DOCUMENT,
+    first: FPDF_BOOKMARK,
+    depth: u8,
+    page_count: usize,
+    visited: &mut HashSet<usize>,
+    out: &mut Vec<OutlineItem>,
+) {
+    let mut cur = first;
+    while !cur.is_null() && out.len() < MAX_OUTLINE_ITEMS {
+        if !visited.insert(cur as usize) {
+            break;
+        }
+        let title = bookmark_title(b, cur);
+        let page = bookmark_page(b, doc, cur, page_count);
+        if !title.is_empty() {
+            out.push(OutlineItem { level: depth, title, target_y: 0, page });
+        }
+        if depth < MAX_OUTLINE_DEPTH && out.len() < MAX_OUTLINE_ITEMS {
+            // SAFETY: `doc` and `cur` are valid pdfium handles.
+            let child = unsafe { b.FPDFBookmark_GetFirstChild(doc, cur) };
+            if !child.is_null() {
+                walk_bookmarks(b, doc, child, depth + 1, page_count, visited, out);
+            }
+        }
+        // SAFETY: `doc` and `cur` are valid pdfium handles.
+        cur = unsafe { b.FPDFBookmark_GetNextSibling(doc, cur) };
+    }
+}
+
+fn bookmark_title(b: &dyn PdfiumLibraryBindings, bm: FPDF_BOOKMARK) -> String {
+    // SAFETY: `bm` is a valid bookmark handle; first call queries required byte length.
+    let len = unsafe { b.FPDFBookmark_GetTitle(bm, std::ptr::null_mut(), 0) } as usize;
+    let cap = len.min(MAX_TITLE_BYTES) & !1;
+    if cap < 2 {
+        return String::new();
+    }
+    let mut buf = vec![0u8; cap];
+    let got = unsafe { b.FPDFBookmark_GetTitle(bm, buf.as_mut_ptr().cast(), cap as c_ulong) } as usize;
+    let valid = got.min(buf.len()) & !1;
+    let mut units: Vec<u16> = buf[..valid]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    if let Some(nul) = units.iter().position(|&u| u == 0) {
+        units.truncate(nul);
+    }
+    String::from_utf16_lossy(&units)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn bookmark_page(
+    b: &dyn PdfiumLibraryBindings,
+    doc: FPDF_DOCUMENT,
+    bm: FPDF_BOOKMARK,
+    page_count: usize,
+) -> Option<usize> {
+    // SAFETY: `doc` and `bm` are valid pdfium handles.
+    let mut dest = unsafe { b.FPDFBookmark_GetDest(doc, bm) };
+    if dest.is_null() {
+        let action = unsafe { b.FPDFBookmark_GetAction(bm) };
+        if !action.is_null() {
+            dest = unsafe { b.FPDFAction_GetDest(doc, action) };
+        }
+    }
+    if dest.is_null() {
+        return None;
+    }
+    let idx = unsafe { b.FPDFDest_GetDestPageIndex(doc, dest) };
+    (idx >= 0 && (idx as usize) < page_count).then_some(idx as usize)
+}
+
+/// Opens a PDF directly from an already-opened read-only `File` handle so an AppContainer
+/// Viewer can load converted exact-print-page PDFs without touching disk paths.
+pub fn open_from_file(file: File, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     let pdfium = pdfium(ctx)?;
     // Memory-map instead of copying the whole file into a Vec/MemoryStream. The document owns
     // the map (through the reader), so swapping to another file unmaps and unlocks this one.
-    let file = crate::documents::file_access::open(path).map_err(|e| e.to_string())?;
-    let map = crate::documents::map_file(file.file(), ctx).map_err(|e| e.to_string())?;
+    let map = crate::documents::map_file(&file, ctx).map_err(|e| e.to_string())?;
     let doc = pdfium.load_pdf_from_reader(Cursor::new(map), None).map_err(|e| format!("PDF error: {e}"))?;
     // Page sizes come from the page tree without loading or parsing any page.
     let sizes = doc.pages().page_sizes().map_err(|e| format!("PDF error: {e}"))?;
     let stack = PageStack::new(sizes.iter().map(|r| (r.width().value, r.height().value)));
-    Ok(Box::new(PagedDocument::new(stack, PdfPages { pdfium, doc, cache: TileCache::new(CACHE_BYTES), words: Vec::new() })))
+    let pages = PdfPages {
+        pdfium,
+        doc,
+        cache: TileCache::new(CACHE_BYTES),
+        words: Vec::new(),
+        last_dark: theme::is_dark(),
+    };
+    let outline = pages.extract_outline(sizes.len());
+    let inner = PagedDocument::new(stack, pages);
+    Ok(Box::new(PdfDocumentView { inner, outline }))
+}
+
+fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
+    let file = match crate::documents::file_access::open(path).map_err(|e| e.to_string())? {
+        Opened::Own(f) | Opened::Shared { file: f, .. } => f,
+    };
+    open_from_file(file, ctx)
 }
 
 /// Renders `src` (in page pixels at `scale` pixels per point) of a loaded page.
-fn render_tile(b: &dyn PdfiumLibraryBindings, page: FPDF_PAGE, scale: f64, src: Rect) -> Option<Bitmap> {
+fn render_tile(b: &dyn PdfiumLibraryBindings, page: FPDF_PAGE, scale: f64, src: Rect, dark: bool) -> Option<Bitmap> {
     // SAFETY: `page` is a page handle pdfium-render holds loaded for this call; the bitmap is
     // created here, read within its stride and height, and destroyed before returning.
     let bmp = unsafe { b.FPDFBitmap_Create(src.w, src.h, 0) };
@@ -194,7 +448,19 @@ fn render_tile(b: &dyn PdfiumLibraryBindings, page: FPDF_PAGE, scale: f64, src: 
         }
     }
     unsafe { b.FPDFBitmap_Destroy(bmp) };
-    (bgrx.len() == row * src.h as usize).then_some(Bitmap { alpha: false, width: src.w, height: src.h, bgrx })
+    if bgrx.len() != row * src.h as usize {
+        return None;
+    }
+    if dark {
+        // Soften pure white (#FFFFFF -> #EDEDED) across the whole tile so both transparent
+        // page paper and explicit white rectangles match DARK_PAPER without seams.
+        for px in bgrx.chunks_exact_mut(4) {
+            px[0] = ((px[0] as u16 * 238) >> 8) as u8;
+            px[1] = ((px[1] as u16 * 238) >> 8) as u8;
+            px[2] = ((px[2] as u16 * 238) >> 8) as u8;
+        }
+    }
+    Some(Bitmap { alpha: false, width: src.w, height: src.h, bgrx })
 }
 
 impl PageSource for PdfPages {
@@ -202,8 +468,13 @@ impl PageSource for PdfPages {
     const VIEW_KEY: &'static str = "pdf";
 
     fn draw_page(&mut self, f: &mut Frame, placed: &PlacedPage, scale: f64, window: Size, _m: &dyn Measure) {
-        // White under the page, so a tile that fails or is still missing shows as paper.
-        f.fill(placed.rect, Color::WHITE);
+        let dark = theme::is_dark();
+        if dark != self.last_dark {
+            self.cache.clear();
+            self.last_dark = dark;
+        }
+        // Paper colour under the page, so a tile that fails or is still missing shows cleanly.
+        f.fill(placed.rect, if dark { DARK_PAPER } else { Color::WHITE });
         let PdfPages { pdfium, doc, cache, .. } = self;
         let b = pdfium.bindings();
         let mut page = None;
@@ -212,7 +483,7 @@ impl PageSource for PdfPages {
             if page.is_none() {
                 page = doc.pages().get(placed.index as PdfPageIndex).ok();
             }
-            page.as_ref().and_then(|p| render_tile(b, b.get_handle_from_page(p), scale, src))
+            page.as_ref().and_then(|p| render_tile(b, b.get_handle_from_page(p), scale, src, dark))
         });
     }
 

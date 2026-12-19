@@ -77,6 +77,9 @@ pub struct Platform {
     /// True if the file is on a network drive or share (a program's hash then waits to be
     /// asked for, rather than reading the whole file across the network).
     pub on_network: fn(&std::path::Path) -> bool,
+    /// Asks the Helper's non-sandboxed WordWorker to convert `path` (.docx) into an exact
+    /// print-page PDF and deliver a read-only handle back via `WORD_PDF_READY`.
+    pub request_word_pdf: fn(&Path) -> bool,
 }
 
 const NO_DECODER: &str = "Images are decoded by Windows Imaging Component, which needs Windows";
@@ -102,6 +105,7 @@ pub const PORTABLE: Platform = Platform {
     look_up_hash: |_| {},
     copy_out: |_, _, done| done(CopyOutcome::Failed("Copying files out needs Windows".to_string())),
     on_network: |_| false,
+    request_word_pdf: |_| false,
 };
 
 const NO_FONTS: &str = "Fonts are loaded by Windows, which this isn't";

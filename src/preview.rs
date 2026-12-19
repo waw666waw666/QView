@@ -89,6 +89,8 @@ pub struct Preview {
     /// Where the lines of text are in the window, for the viewport they were found in: a press
     /// on one selects, elsewhere on a page it pans. Found when first needed after a scroll.
     text_lines: Option<(Viewport, Vec<Rect>)>,
+    /// Legacy black corner overlays (Pin / Fill-Fit). Modern QView chrome disables them.
+    legacy_overlays: bool,
 }
 
 impl Preview {
@@ -116,6 +118,31 @@ impl Preview {
             pan: None,
             drag_slop: DRAG_SLOP,
             text_lines: None,
+            legacy_overlays: true,
+        }
+    }
+
+    /// Enable or disable legacy corner Fill/Fit and Pin overlays (QView custom chrome draws them in the topbar).
+    pub fn set_legacy_overlays(&mut self, show: bool) {
+        self.legacy_overlays = show;
+    }
+
+    pub fn extent(&self) -> Size {
+        self.extent
+    }
+
+    /// Jump vertical scroll directly to `y` (used by outline clicks and the 6px scrollbar).
+    pub fn scroll_to_y(&mut self, y: i32) {
+        self.vp = self.vp.scrolled(self.vp.scroll_x, y).clamped(self.extent);
+    }
+
+    /// Current vertical scroll ratio `[0.0, 1.0]` for preserving position across DOCX mode hot-swaps.
+    pub fn scroll_ratio(&self) -> f64 {
+        let max_y = (self.extent.height - self.vp.height).max(0);
+        if max_y <= 0 {
+            0.0
+        } else {
+            (self.vp.scroll_y as f64 / max_y as f64).clamp(0.0, 1.0)
         }
     }
 
@@ -517,6 +544,7 @@ impl Preview {
     pub fn paint(&mut self, width: i32, height: i32, measure: &dyn Measure) -> (Frame, PaintKind) {
         self.vp.width = width;
         self.vp.height = height;
+        crate::documents::page_stack::set_show_label(self.legacy_overlays);
         let cells = self.selection.cells();
         let (mut frame, mut tabs) = view_with_tabs(self.doc.as_mut(), &Viewport { cells, ..self.vp }, measure);
         let clamped = self.vp.clamped(frame.extent);
@@ -528,15 +556,20 @@ impl Preview {
         frame.marks = self.selection.marks(self.doc.as_mut(), &self.vp, measure);
         self.steps = frame.steps;
         self.extent = frame.extent;
-        self.toggle = match self.doc.view_key() {
-            Some(_) => ViewToggle::place(&self.vp),
-            None => ViewToggle::default(),
-        };
-        self.toggle.draw(&mut frame, &self.vp, self.vp.mode, self.hover == Over::Toggle);
-        self.pin_button = match self.pin {
-            Some(_) => PinButton::place(&self.vp, self.toggle.left()),
-            None => PinButton::default(),
-        };
+        if self.legacy_overlays {
+            self.toggle = match self.doc.view_key() {
+                Some(_) => ViewToggle::place(&self.vp),
+                None => ViewToggle::default(),
+            };
+            self.toggle.draw(&mut frame, &self.vp, self.vp.mode, self.hover == Over::Toggle);
+            self.pin_button = match self.pin {
+                Some(_) => PinButton::place(&self.vp, self.toggle.left()),
+                None => PinButton::default(),
+            };
+        } else {
+            self.toggle = ViewToggle::default();
+            self.pin_button = PinButton::default();
+        }
         self.show_all = match self.doc.show_all() {
             Some(cost) => {
                 // Above a workbook's sheet tabs.
@@ -549,8 +582,10 @@ impl Preview {
             }
             None => ShowAllBar::default(),
         };
-        // Drawn last, so its hint lies over the toggle too.
-        self.pin_button.draw(&mut frame, &self.vp, self.pin == Some(true), self.hover == Over::Pin, measure);
+        if self.legacy_overlays {
+            // Drawn last, so its hint lies over the toggle too.
+            self.pin_button.draw(&mut frame, &self.vp, self.pin == Some(true), self.hover == Over::Pin, measure);
+        }
         let kind = if !self.painted {
             PaintKind::First
         } else if self.swapped {

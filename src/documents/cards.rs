@@ -218,7 +218,7 @@ impl Cards {
     fn flush(&mut self) {
         if !self.rows.is_empty() {
             let rows = std::mem::take(&mut self.rows);
-            self.blocks.push(Block::Table(Table { grid: GRID.to_vec(), rows, borders: false }));
+            self.blocks.push(Block::Table(Table { grid: GRID.to_vec(), rows, borders: false, ..Table::default() }));
         }
     }
 

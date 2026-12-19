@@ -423,6 +423,7 @@ impl Parser<'_> {
             after: props.after.unwrap_or(0),
             label,
             mark: run,
+            ..Para::default()
         }
     }
 
@@ -543,7 +544,7 @@ impl Parser<'_> {
         let mut grid = Vec::new();
         let mut rows = Vec::new();
         self.table_parts(t, &mut grid, &mut rows);
-        Table { grid, rows, borders: true }
+        Table { grid, rows, borders: true, ..Table::default() }
     }
 
     fn table_parts(&mut self, n: &Node, grid: &mut Vec<i32>, rows: &mut Vec<Vec<Cell>>) {

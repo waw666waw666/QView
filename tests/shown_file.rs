@@ -32,7 +32,7 @@ fn opens_the_file_with_its_name_as_title() {
     let shown = ShownFile::open(&p, OpenContext::default(), false);
     assert_eq!(shown.preview().document().kind(), "text");
     assert_eq!(shown.title(), "notes.txt");
-    assert_eq!(shown.window_title(), "notes.txt - qlite");
+    assert_eq!(shown.window_title(), "notes.txt - QView");
     assert_eq!(shown.previews(), 1);
     assert!(!shown.pinned());
 }
@@ -95,7 +95,7 @@ fn pinning_a_mapped_file_reopens_it_as_a_copy_so_editors_can_save() {
     let at = shown.preview().viewport().scroll_y;
     assert_eq!(shown.pin(0), Pin::Pinned { reloaded: true });
     assert!(shown.pinned());
-    assert_eq!(shown.window_title(), "Pinned: notes.txt - qlite");
+    assert_eq!(shown.window_title(), "已钉住: notes.txt - QView");
     assert_eq!(shown.preview().viewport().scroll_y, at, "pinning keeps the position");
     // Reloads while pinned stay copies: pinning again would have nothing to reopen.
     shown.reload();
@@ -135,7 +135,7 @@ fn the_pin_cap_refuses_a_fourth_window() {
     let mut shown = ShownFile::open(&p, OpenContext::default(), false);
     assert_eq!(shown.pin(MAX_PINNED), Pin::Refused);
     assert!(!shown.pinned());
-    assert_eq!(shown.window_title(), "a.txt - qlite");
+    assert_eq!(shown.window_title(), "a.txt - QView");
     assert!(matches!(shown.pin(MAX_PINNED - 1), Pin::Pinned { .. }));
 }
 

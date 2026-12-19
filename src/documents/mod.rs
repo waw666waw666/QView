@@ -46,6 +46,7 @@ pub mod eps;
 pub mod epub;
 pub mod docx;
 pub mod file_card;
+pub mod file_icons;
 pub mod flow;
 pub mod folder;
 pub mod font;
@@ -65,6 +66,7 @@ pub mod markdown;
 pub mod media;
 pub mod odt;
 pub mod ooxml;
+pub mod outline;
 pub mod page_stack;
 #[cfg(windows)]
 pub mod pdf;
@@ -90,6 +92,7 @@ pub mod text;
 pub mod theme;
 pub mod toggle;
 pub mod torrent;
+pub mod ui_icons;
 pub mod vtext;
 pub mod webp;
 pub mod wrap;
@@ -256,6 +259,94 @@ pub trait Document {
     fn servers_answered(&mut self, _ask: u32, _yes: bool) -> bool {
         false
     }
+
+    /// Outline / TOC entries for the resizable sidebar (Markdown headings, DOCX headings, PDF bookmarks).
+    fn outline(&self) -> Vec<outline::OutlineItem> {
+        Vec::new()
+    }
+
+    /// Target scroll Y in the current viewport for an outline item.
+    fn outline_scroll(&self, vp: &Viewport, item: &outline::OutlineItem) -> i32 {
+        if let Some(page) = item.page {
+            if let Some(y) = self.page_scroll(vp, page) {
+                return y;
+            }
+        }
+        item.target_y
+    }
+
+    /// Index of the currently active outline entry for scroll-spy highlight.
+    fn active_outline(&self, vp: &Viewport) -> Option<usize> {
+        let items = self.outline();
+        if items.is_empty() {
+            return None;
+        }
+        if let Some(cur_page) = self.page_at(vp) {
+            let mut active = 0;
+            for (i, it) in items.iter().enumerate() {
+                if it.page.is_some_and(|p| p <= cur_page) {
+                    active = i;
+                }
+            }
+            return Some(active);
+        }
+        let y = vp.scroll_y + 48;
+        let mut active = 0;
+        for (i, it) in items.iter().enumerate() {
+            if it.target_y <= y {
+                active = i;
+            }
+        }
+        Some(active)
+    }
+
+    /// Hybrid DOCX mode state: `Some(true)` = Word exact print page, `Some(false)` = fast native flow, `None` = not a hybrid DOCX.
+    fn docx_exact_mode(&self) -> Option<bool> {
+        None
+    }
+
+    /// True while background clean Word PDF conversion is in flight (shows thin top progress bar).
+    fn docx_upgrading(&self) -> bool {
+        false
+    }
+
+    /// Toggle hybrid DOCX between Word exact print page and fast flow. Returns true if handled.
+    fn toggle_docx_mode(&mut self) -> bool {
+        false
+    }
+
+    /// Hot-swap a converted PDFium document into a hybrid DOCX viewer. Returns true if accepted.
+    fn apply_word_pdf(&mut self, _pdf: Box<dyn Document>) -> bool {
+        false
+    }
+
+    /// Mark background Word PDF conversion finished/failed so the top progress bar clears.
+    fn word_pdf_failed(&mut self) {}
+
+    /// Markdown AI `<think>` filter state: `Some(on)` for Markdown documents, `None` otherwise.
+    fn md_filter_ai(&self) -> Option<bool> {
+        None
+    }
+
+    /// Toggle Markdown AI `<think>` default folding state. Returns true if changed.
+    fn set_md_filter_ai(&mut self, _on: bool) -> bool {
+        false
+    }
+
+    /// Rotate an image 90 degrees clockwise (returns true if supported).
+    fn rotate_image_cw(&mut self) -> bool {
+        false
+    }
+
+    /// Toggle transparent checkerboard backdrop behind images (returns true if supported).
+    fn toggle_image_checker(&mut self) -> bool {
+        false
+    }
+
+    /// Whether transparent checkerboard backdrop is currently enabled on an image document.
+    fn image_checker(&self) -> bool {
+        false
+    }
 }
 
 /// Settings a document needs when it opens. Filled from the settings file by the Viewer.
@@ -300,11 +391,32 @@ pub struct OpenContext {
     /// "Show all" was clicked on this file: the caps that keep a preview fast (a sheet's row
     /// cap, a calendar's first events) give way to much higher ceilings. For that preview only.
     pub show_all: bool,
+    /// Markdown: fold `<think>` / `<UpdateVariable>` AI blocks by default.
+    pub md_filter_ai: bool,
+    /// DOCX: automatically request background clean Word exact print-page conversion.
+    pub docx_exact_mode: bool,
 }
 
 impl Default for OpenContext {
     fn default() -> Self {
-        OpenContext { max_rows: 5_000, max_cols: 60, pdfium: None, types: crate::settings::TypeSet::default(), copy_files: false, mapped: Cell::new(false), embedded_rows: None, autoplay: true, volume: 100, program_hash: false, virustotal: false, trusted_servers: Vec::new(), host: Host::THREADS, show_all: false }
+        OpenContext {
+            max_rows: 5_000,
+            max_cols: 60,
+            pdfium: None,
+            types: crate::settings::TypeSet::default(),
+            copy_files: false,
+            mapped: Cell::new(false),
+            embedded_rows: None,
+            autoplay: true,
+            volume: 100,
+            program_hash: false,
+            virustotal: false,
+            trusted_servers: Vec::new(),
+            host: Host::THREADS,
+            show_all: false,
+            md_filter_ai: true,
+            docx_exact_mode: true,
+        }
     }
 }
 

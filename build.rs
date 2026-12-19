@@ -19,7 +19,8 @@ fn resource_script() -> String {
     nums.resize(4, 0);
     let commas = nums.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
     format!(
-        r#"{base}
+        r#"#pragma code_page(65001)
+{base}
 1 VERSIONINFO
 FILEVERSION {commas}
 PRODUCTVERSION {commas}
@@ -49,6 +50,25 @@ END
     )
 }
 
+/// Finds `rc.exe` on PATH or under the standard Windows 10/11 SDK directory.
+fn find_rc() -> PathBuf {
+    let sdk_root = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Ok(entries) = fs::read_dir(&sdk_root) {
+        let mut versions: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("10.")))
+            .collect();
+        versions.sort();
+        for dir in versions.into_iter().rev() {
+            let candidate = dir.join("x64").join("rc.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("rc")
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/qlite.rc");
     println!("cargo:rerun-if-changed=assets/qlite.ico");
@@ -63,8 +83,9 @@ fn main() {
     let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let (res, status) = if msvc {
         let res = out.join("qlite.res");
-        let status = Command::new("rc")
-            .args(["/nologo", "/i", "assets", "/fo"])
+        let rc_bin = Command::new("rc").arg("/?").output().map(|_| PathBuf::from("rc")).unwrap_or_else(|_| find_rc());
+        let status = Command::new(rc_bin)
+            .args(["/nologo", "/c65001", "/i", "assets", "/fo"])
             .arg(&res)
             .arg(&rc)
             .status();
@@ -80,6 +101,8 @@ fn main() {
         let windres = env::var("WINDRES").unwrap_or(windres);
         let status = Command::new(windres)
             .args([
+                "-c",
+                "65001",
                 "--include-dir",
                 "assets",
                 "-O",

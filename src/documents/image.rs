@@ -152,6 +152,10 @@ struct ImageDoc {
     bg: Color,
     /// What to decode on now: the surround, or a page's paper.
     backdrop: fn() -> Color,
+    /// User-applied clockwise 90-degree rotation count (0..4).
+    rotate_steps: u8,
+    /// Draw transparent checkerboard backdrop behind the image.
+    checker: bool,
 }
 
 impl ImageDoc {
@@ -166,7 +170,62 @@ impl ImageDoc {
             card: None,
             bg: backdrop(),
             backdrop,
+            rotate_steps: 0,
+            checker: false,
         }
+    }
+
+    fn effective_native_size(&self) -> Size {
+        let s = self.src.size();
+        if self.rotate_steps % 2 == 1 {
+            Size { width: s.height, height: s.width }
+        } else {
+            s
+        }
+    }
+}
+
+fn rotate_bitmap_cw(b: &Bitmap, steps: u8) -> Bitmap {
+    let steps = steps % 4;
+    if steps == 0 || b.width <= 0 || b.height <= 0 {
+        return Bitmap { alpha: b.alpha, width: b.width, height: b.height, bgrx: b.bgrx.clone() };
+    }
+    let (w, h) = (b.width as usize, b.height as usize);
+    let (nw, nh) = if steps % 2 == 1 { (h, w) } else { (w, h) };
+    let mut out = vec![0u8; nw * nh * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let (nx, ny) = match steps {
+                1 => (h - 1 - y, x),
+                2 => (w - 1 - x, h - 1 - y),
+                _ => (y, w - 1 - x),
+            };
+            let src_i = (y * w + x) * 4;
+            let dst_i = (ny * nw + nx) * 4;
+            out[dst_i..dst_i + 4].copy_from_slice(&b.bgrx[src_i..src_i + 4]);
+        }
+    }
+    Bitmap { alpha: b.alpha, width: nw as i32, height: nh as i32, bgrx: out }
+}
+
+fn draw_checkerboard(f: &mut Frame, area: Rect, dark: bool) {
+    let cell = 16;
+    let c1 = if dark { Color::hex(0x282828) } else { Color::hex(0xECEEF1) };
+    let c2 = if dark { Color::hex(0x1E1E1E) } else { Color::hex(0xFFFFFF) };
+    let mut y = area.y;
+    let mut row = 0;
+    while y < area.bottom() {
+        let ch = cell.min(area.bottom() - y);
+        let mut x = area.x;
+        let mut col = row;
+        while x < area.right() {
+            let cw = cell.min(area.right() - x);
+            f.fill(Rect::new(x, y, cw, ch), if col % 2 == 0 { c1 } else { c2 });
+            x += cell;
+            col += 1;
+        }
+        y += cell;
+        row += 1;
     }
 }
 
@@ -196,7 +255,10 @@ impl Document for ImageDoc {
         if vp.width <= 0 || vp.height <= 0 {
             return f;
         }
-        if self.error.is_none() && !self.no_tiles {
+        if self.checker {
+            draw_checkerboard(&mut f, Rect::new(0, 0, vp.width, vp.height), theme::is_dark());
+        }
+        if self.error.is_none() && !self.no_tiles && self.rotate_steps == 0 {
             let shown = shown_size(self.src.size(), vp, true);
             if shown.width > vp.width || shown.height > vp.height {
                 if self.view_tiled(&mut f, vp, shown) {
@@ -204,10 +266,14 @@ impl Document for ImageDoc {
                 }
                 self.no_tiles = true;
                 f = Frame::new(self.bg, window, Steps::for_viewport(vp));
+                if self.checker {
+                    draw_checkerboard(&mut f, Rect::new(0, 0, vp.width, vp.height), theme::is_dark());
+                }
             }
         }
         self.tiles.clear();
-        let target = fit_within(self.src.size(), window);
+        let eff_native = self.effective_native_size();
+        let target = fit_within(eff_native, window);
         // Same size or smaller: paint scales the cached pixels. Bigger: decode again, sharp.
         let stale = match &self.cache {
             Some(b) => target.width > b.width || target.height > b.height,
@@ -215,8 +281,16 @@ impl Document for ImageDoc {
         };
         if stale && self.error.is_none() {
             self.cache = None; // free the old pixels before decoding the new ones
-            match self.src.decode(window, self.bg) {
-                Ok(b) => self.cache = Some(Arc::new(b)),
+            let decode_max = if self.rotate_steps % 2 == 1 {
+                Size { width: window.height, height: window.width }
+            } else {
+                window
+            };
+            match self.src.decode(decode_max, self.bg) {
+                Ok(b) => {
+                    let b = if self.rotate_steps != 0 { rotate_bitmap_cw(&b, self.rotate_steps) } else { b };
+                    self.cache = Some(Arc::new(b));
+                }
                 Err(e) => self.error = Some(e),
             }
         }
@@ -227,7 +301,7 @@ impl Document for ImageDoc {
             return card.view(vp, m);
         }
         if let Some(b) = &self.cache {
-            let shown = shown_size(self.src.size(), vp, false);
+            let shown = shown_size(eff_native, vp, false);
             let (extent, rect) = place(shown, vp);
             f.extent = extent;
             if extent == window {
@@ -243,6 +317,22 @@ impl Document for ImageDoc {
             f.text(Rect::new(pad, pad, (vp.width - 2 * pad).max(0), m.line_height(&style)), e.clone(), style);
         }
         f
+    }
+
+    fn rotate_image_cw(&mut self) -> bool {
+        self.rotate_steps = (self.rotate_steps + 1) % 4;
+        self.cache = None;
+        self.tiles.clear();
+        true
+    }
+
+    fn toggle_image_checker(&mut self) -> bool {
+        self.checker = !self.checker;
+        true
+    }
+
+    fn image_checker(&self) -> bool {
+        self.checker
     }
 }
 

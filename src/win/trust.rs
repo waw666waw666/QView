@@ -391,6 +391,7 @@ pub fn elevated() -> bool {
 /// Whether this user is an administrator whose rights are held back until they say yes to a
 /// UAC prompt (a split token, not elevated now). Such a user is offered the administrator's
 /// update; anyone else isn't, and sees nothing new.
+#[allow(dead_code)]
 pub fn can_elevate() -> bool {
     unsafe {
         let mut token = HANDLE::default();

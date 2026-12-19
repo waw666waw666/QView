@@ -10,9 +10,12 @@ pub struct RunStyle {
     pub bold: Option<bool>,
     pub italic: Option<bool>,
     pub underline: Option<bool>,
+    pub strike: Option<bool>,
     /// Font size in points.
     pub size_pt: Option<f32>,
     pub color: Option<Color>,
+    /// Optional subtle background fill behind the run (e.g. inline code pill).
+    pub bg: Option<Color>,
     pub family: Option<Family>,
 }
 
@@ -27,8 +30,10 @@ impl RunStyle {
             bold: self.bold.or(base.bold),
             italic: self.italic.or(base.italic),
             underline: self.underline.or(base.underline),
+            strike: self.strike.or(base.strike),
             size_pt: self.size_pt.or(base.size_pt),
             color: self.color.or(base.color),
+            bg: self.bg.or(base.bg),
             family: self.family.or(base.family),
         }
     }
@@ -47,6 +52,7 @@ impl RunStyle {
             bold: self.bold.unwrap_or(false),
             italic: self.italic.unwrap_or(false),
             underline: self.underline.unwrap_or(false),
+            strike: self.strike.unwrap_or(false),
             color: self.color.unwrap_or(text),
             ..TextStyle::default()
         }
@@ -91,10 +97,12 @@ mod tests {
 
     #[test]
     fn run_styles_layer() {
-        let base = RunStyle { bold: Some(true), size_pt: Some(14.0), ..Default::default() };
-        let run = RunStyle { bold: Some(false), italic: Some(true), ..Default::default() };
+        let bg = Color::hex(0xF6F8FA);
+        let base = RunStyle { bold: Some(true), size_pt: Some(14.0), bg: Some(bg), ..Default::default() };
+        let run = RunStyle { bold: Some(false), italic: Some(true), strike: Some(true), ..Default::default() };
         let s = run.over(base);
-        assert_eq!((s.bold, s.italic, s.size_pt), (Some(false), Some(true), Some(14.0)));
+        assert_eq!((s.bold, s.italic, s.strike, s.size_pt, s.bg), (Some(false), Some(true), Some(true), Some(14.0), Some(bg)));
+        assert!(s.text_style(1.0).strike);
         // 12pt at 96 dpi is 16 px; doubled by zoom.
         assert_eq!(RunStyle { size_pt: Some(12.0), ..Default::default() }.text_style(2.0).size, 32);
     }

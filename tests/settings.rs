@@ -29,7 +29,7 @@ fn a_saved_window_reads_back_and_the_rest_of_the_file_is_kept() {
     let moved = WindowRect { x: 5, ..LEFT };
     let again = with_window(&saved, moved);
     assert_eq!(Settings::parse(&again).settings.window, Some(moved));
-    assert_eq!(again.matches("width =").count(), 1);
+    assert_eq!(again.lines().filter(|l| l.starts_with("width =")).count(), 1);
 }
 
 #[test]
@@ -489,6 +489,22 @@ fn every_setting_round_trips_through_its_edit() {
     s.container = false;
     s.update_check = false;
     s.update_channel = qlite::update::Channel::Test;
+    s.ui = qlite::settings::UiSettings {
+        scheme: qlite::documents::theme::Scheme::DarkGraphite,
+        accent: qlite::documents::theme::Accent::Slate,
+        toolbar_pos: qlite::settings::ToolbarPos::BottomCenter,
+        toc_side: qlite::settings::TocSide::Right,
+        settings_pos: qlite::settings::SettingsPos::BottomRight,
+        win_size: qlite::settings::WinSize::Compact,
+        show_labels: true,
+        img_auto_hide_bar: true,
+        toc_visible: false,
+        toc_width: 240,
+        md_filter_ai: false,
+        docx_exact_mode: false,
+        toolbar_outer: vec!["toc".into(), "pin".into(), "theme".into()],
+        toolbar_overflow: vec!["open".into(), "folder".into()],
+    };
     s.window = Some(LEFT);
     let all = edits(&Settings::default(), &s);
     assert_eq!(all.len(), known_keys().len() + 4, "one edit per setting, four for the placement");
@@ -822,4 +838,57 @@ fn admin_file_says_why_it_is_ignored() {
     assert_eq!(Ignored::Unreadable("it couldn't be read (x)".into()).reason(), "it couldn't be read (x)");
     assert!(AdminFileState::Missing.status().contains("none set"));
     assert!(AdminFileState::Honoured(String::new()).status().contains("in use"));
+}
+
+#[test]
+fn ui_settings_default_to_light_classic_and_persist_atomically() {
+    use qlite::documents::theme::{Accent, Scheme};
+    use qlite::settings::{ui_edits, SettingsPos, TocSide, ToolbarPos, UiSettings, WinSize, TOC_WIDTH_MAX, TOC_WIDTH_MIN};
+
+    let def = Settings::default();
+    assert_eq!(def.theme, Choice::Light);
+    assert_eq!(def.ui.scheme, Scheme::LightClassic);
+    assert_eq!(def.ui.accent, Accent::Ink);
+    assert_eq!(def.ui.toolbar_pos, ToolbarPos::TopLeft);
+    assert_eq!(def.ui.toc_side, TocSide::Left);
+    assert_eq!(def.ui.settings_pos, SettingsPos::BottomLeft);
+    assert_eq!(def.ui.win_size, WinSize::Standard);
+    assert_eq!(def.ui.win_size.dimensions(), (980, 680));
+    assert!(!def.ui.show_labels);
+    assert!(!def.ui.img_auto_hide_bar);
+    assert!(def.ui.toc_visible);
+    assert_eq!(def.ui.toc_width, 208);
+    assert!(def.ui.md_filter_ai);
+    assert!(def.ui.docx_exact_mode);
+
+    let dir = TempDir::new("ui_settings_atomic");
+    let path = dir.path().join("settings.toml");
+    let draft = UiSettings {
+        scheme: Scheme::LightPaper,
+        accent: Accent::Pine,
+        toolbar_pos: ToolbarPos::TopRight,
+        toc_side: TocSide::Right,
+        settings_pos: SettingsPos::TopRight,
+        win_size: WinSize::Wide,
+        show_labels: true,
+        img_auto_hide_bar: true,
+        toc_visible: false,
+        toc_width: 500,
+        md_filter_ai: false,
+        docx_exact_mode: false,
+        toolbar_outer: vec!["toc".into(), "context".into()],
+        toolbar_overflow: vec!["pin".into(), "open".into(), "copy".into()],
+    };
+    save_edits(&path, &ui_edits(&draft)).unwrap();
+    let loaded = load_or_create(&path);
+    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+    assert_eq!(loaded.settings.ui.scheme, Scheme::LightPaper);
+    assert_eq!(loaded.settings.ui.accent, Accent::Pine);
+    assert_eq!(loaded.settings.ui.toc_width, TOC_WIDTH_MAX);
+    assert_eq!(loaded.settings.open_context(None).md_filter_ai, false);
+    assert_eq!(loaded.settings.open_context(None).docx_exact_mode, false);
+
+    // Lower clamp check
+    save(&path, &Change::TocWidth(10)).unwrap();
+    assert_eq!(load_or_create(&path).settings.ui.toc_width, TOC_WIDTH_MIN);
 }

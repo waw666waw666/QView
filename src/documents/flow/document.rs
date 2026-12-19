@@ -48,6 +48,8 @@ pub struct FlowDocument<P> {
     pictures: P,
     /// Plain content only: how to parse the file again when the theme changes.
     reparse: Option<Reparse<P>>,
+    /// Markdown AI `<think>` filter state (`Some(on)` for Markdown documents, `None` otherwise).
+    md_filter_ai: Option<bool>,
 }
 
 impl<P: PictureSource> FlowDocument<P> {
@@ -55,7 +57,7 @@ impl<P: PictureSource> FlowDocument<P> {
     /// wakes the window as pictures finish decoding.
     pub fn new(kind: &'static str, flowed: Flowed, pictures: P, bg: Host) -> Self {
         let flow = FlowView::new(flowed.blocks, Palette::LIGHT, MARGIN_X, MARGIN_Y, bg);
-        FlowDocument { kind, flow, capped: flowed.capped, offer: flowed.offer, pictures, reparse: None }
+        FlowDocument { kind, flow, capped: flowed.capped, offer: flowed.offer, pictures, reparse: None, md_filter_ai: None }
     }
 
     /// Plain content (Markdown, cards): `flowed` was parsed in `pal`, this thread's palette.
@@ -64,7 +66,19 @@ impl<P: PictureSource> FlowDocument<P> {
     /// changes only the paper, text and rules).
     pub fn plain(kind: &'static str, flowed: Flowed, pal: Palette, pictures: P, reparse: Reparse<P>, bg: Host) -> Self {
         let flow = FlowView::new(flowed.blocks, pal, MARGIN_X, MARGIN_Y, bg);
-        FlowDocument { kind, flow, capped: flowed.capped, offer: flowed.offer, pictures, reparse: Some(reparse) }
+        FlowDocument { kind, flow, capped: flowed.capped, offer: flowed.offer, pictures, reparse: Some(reparse), md_filter_ai: None }
+    }
+
+    /// Sets centered max reading width (logical px) and line spacing percentage (e.g. 175 for Markdown).
+    pub fn with_reading_layout(mut self, max_content_width: Option<i32>, line_spacing_pct: u16) -> Self {
+        self.flow = self.flow.with_reading_layout(max_content_width, line_spacing_pct);
+        self
+    }
+
+    /// Enables the Markdown AI `<think>` filter toggle and records its initial state.
+    pub fn with_md_filter_ai(mut self, on: bool) -> Self {
+        self.md_filter_ai = Some(on);
+        self
     }
 
     /// Parses again if this thread's palette is not the one the blocks were made in.
@@ -74,9 +88,13 @@ impl<P: PictureSource> FlowDocument<P> {
         if self.flow.palette() == pal {
             return;
         }
-        let flowed = reparse(&self.pictures, &pal);
-        if let Some(f) = &flowed {
+        let saved_think = self.md_filter_ai.map(|_| self.flow.think_states());
+        let mut flowed = reparse(&self.pictures, &pal);
+        if let Some(f) = flowed.as_mut() {
             self.capped = f.capped;
+            if let (Some(filter_on), Some(states)) = (self.md_filter_ai, saved_think) {
+                super::restore_think_states(&mut f.blocks, &states, !filter_on);
+            }
         }
         self.flow.restyle(pal, flowed.map(|f| f.blocks));
     }
@@ -105,6 +123,16 @@ impl<P: PictureSource> Document for FlowDocument<P> {
         flow.view(vp, m, &mut |key| pictures.load(key))
     }
 
+    fn click(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
+        self.follow_theme();
+        self.flow.click(vp, m, x, y)
+    }
+
+    fn clickable_at(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        self.follow_theme();
+        self.flow.clickable_at(vp, m, x, y)
+    }
+
     fn busy(&self) -> bool {
         self.flow.busy()
     }
@@ -115,5 +143,25 @@ impl<P: PictureSource> Document for FlowDocument<P> {
 
     fn show_all(&self) -> Option<crate::documents::show_all::AllCost> {
         self.offer.filter(|_| self.capped)
+    }
+
+    fn outline(&self) -> Vec<crate::documents::outline::OutlineItem> {
+        self.flow.outline()
+    }
+
+    fn md_filter_ai(&self) -> Option<bool> {
+        self.md_filter_ai
+    }
+
+    fn set_md_filter_ai(&mut self, on: bool) -> bool {
+        let Some(cur) = self.md_filter_ai.as_mut() else {
+            return false;
+        };
+        if *cur == on {
+            return false;
+        }
+        *cur = on;
+        self.flow.set_all_think_expanded(!on);
+        true
     }
 }

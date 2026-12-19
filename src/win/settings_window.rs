@@ -1,386 +1,85 @@
-//! The settings window (`qlite.exe --settings`, the tray's "Settings"): plain Win32 controls
-//! over the settings file, which stays the one source of truth.
+//! QView Zero-Scroll Visual Layout Customizer (`--settings`) and Administrator Settings
+//! (`--admin-settings`).
 //!
-//! It runs as a short-lived process of its own, so the resident Helper's memory is the same
-//! whether or not anyone ever opens it. It reads the file, shows it in five tabs, and on OK
-//! or Apply writes only the values the user changed, in place (`qlite::settings::save_edits`),
-//! keeping every comment and line the user wrote. Then it asks the Helper to read the file
-//! again (`qlite::handover::RELOAD_SETTINGS`), so nothing needs a restart.
-//!
-//! `qlite.exe --admin-settings` ([`run_admin`]) is the same window over the administrator's
-//! file, `%ProgramData%\qlite\settings.toml`, opened elevated from the administrator's window.
-//! There a key the file doesn't set is each user's choice: its checkbox shows the third
-//! (filled) state, its list "Users choose", its number box nothing. Each tab has a "Lock this
-//! tab" box for `[admin] lock`. Saving writes only what changed (`AdminFile::edits_from`), and
-//! every user's running qlite reads the file again by itself (`admin_watch.rs`).
-//!
-//! The themed look comes from Common Controls 6, which this window alone turns on through
-//! an activation context (the manifest is resource 2, see assets/qlite.rc) and loads
-//! comctl32 at run time: the Helper and the Viewers never load it.
+//! The user settings window is a custom-drawn, zero-scrollbar Win32 window rendered via
+//! `qlite::documents::{Frame, ui_icons, theme}` and `super::paint::{Gdi, paint_buffered}`.
+//! It runs in a short-lived child process so the resident Helper stays ultra-low-RAM, edits
+//! a live preview draft, and persists atomically on Save before signalling `RELOAD_SETTINGS`.
 
-use std::{cell::RefCell, path::PathBuf};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use qlite::documents::{theme::Choice, ViewMode};
-use qlite::file_managers::{self, spec, FileManager};
-use qlite::handover::RELOAD_SETTINGS;
-use qlite::helper::{startup_command, Modifiers, ISSUES_URL};
-use qlite::hotkey::Hotkey;
-use qlite::settings::{AdminFile, Settings, SWITCHES};
-use qlite::update::{self as upd, Channel, Version};
+use qlite::{
+    documents::{
+        theme::{Accent, Choice, Scheme, UiColors},
+        ui_icons::{self, rounded_box, UiIcon},
+        Align, Color, Dash, Family, Frame, Measure, Pen, Rect, Seg, Size, Steps, TextStyle, Vector,
+    },
+    file_managers::FileManager,
+    handover::RELOAD_SETTINGS,
+    host_frame::mix,
+    settings::{
+        self, AdminFile, Edit, Settings, SettingsPos, TocSide, ToolbarPos, UiSettings, WinSize, SWITCHES, TOOLBAR_IDS,
+    },
+};
 use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{
-            CreateFontIndirectW, DeleteObject, GetMonitorInfoW, GetSysColorBrush, MonitorFromPoint, SetBkMode, SetTextColor,
-            InvalidateRect, MapWindowPoints, RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, COLOR_WINDOW, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
+        Graphics::{
+            Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE},
+            Gdi::{
+                BeginPaint, CreateFontIndirectW, DeleteObject, EndPaint, GetMonitorInfoW, GetSysColorBrush,
+                InvalidateRect, MonitorFromPoint, ScreenToClient, SetBkMode, SetTextColor, COLOR_WINDOW, HDC, HFONT,
+                MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
+            },
         },
         System::{
             ApplicationInstallationAndServicing::{ActivateActCtx, CreateActCtxW, ACTCTXW},
             LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
         },
         UI::{
-            Controls::{INITCOMMONCONTROLSEX, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, NMHDR, TCIF_TEXT, TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE},
-            HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi},
-            Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, GetKeyState, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_TAB},
+            Controls::{INITCOMMONCONTROLSEX, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES},
+            HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SystemParametersInfoForDpi},
+            Input::KeyboardAndMouse::{
+                ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+            },
             WindowsAndMessaging::*,
         },
     },
 };
 
-use super::{instance, theme, tray, update};
+use super::{
+    cursor, instance,
+    paint::{paint_buffered, Gdi},
+    theme, tray,
+};
 
 /// `ACTCTX_FLAG_RESOURCE_NAME_VALID | ACTCTX_FLAG_HMODULE_VALID` (winbase.h).
 const ACTCTX_FROM_RESOURCE: u32 = 0x008 | 0x080;
 
 const CLASS: PCWSTR = w!("qlite_settings");
-/// The administrator's window has a class of its own, so neither brings the other forward.
 const ADMIN_CLASS: PCWSTR = w!("qlite_admin_settings");
-const PAGE_CLASS: PCWSTR = w!("qlite_settings_page");
 
-/// The window's client size, in 96-DPI pixels.
-const CLIENT_W: i32 = 500;
-const CLIENT_H: i32 = 560;
+const LOGICAL_W: f32 = 980.0;
+const LOGICAL_H: f32 = 680.0;
+const TOPBAR_H: f32 = 44.0;
+const FOOTER_H: f32 = 48.0;
+const NAV_W: f32 = 168.0;
 
-// Control ids.
-const ID_TAB: i32 = 100;
-const ID_KEYBOX: i32 = 110;
-const ID_KEYRESET: i32 = 111;
-/// Administrator's window: the preview key back to each user's choice.
-const ID_KEYFREE: i32 = 112;
-const ID_THEME: i32 = 120; // .. +3
-const ID_VIEW: i32 = 130; // .. +4
-const ID_STARTUP: i32 = 140;
-// The type checkboxes have a range of their own, roomy enough for types still to come.
-const ID_TYPE: i32 = 300; // .. ID_TYPE_END
-const ID_TYPE_END: i32 = 360;
-const ID_ALL: i32 = 230;
-const ID_NONE: i32 = 231;
-const ID_AUTOPLAY: i32 = 232;
-/// Administrator's window: every type back to each user's choice.
-const ID_FREEALL: i32 = 233;
-const ID_APP: i32 = 240; // .. +3
-const ID_SPACE: i32 = 245;
-const ID_ROWS: i32 = 250;
-const ID_COLS: i32 = 251;
-const ID_SANDBOX: i32 = 252;
-const ID_HASH: i32 = 256;
-const ID_VIRUSTOTAL: i32 = 257;
-const ID_DEBUG: i32 = 254;
-const ID_OPENLOG: i32 = 255;
-const ID_FORGET: i32 = 258;
-const ID_OPENFILE: i32 = 260;
-const ID_UPDCHECK: i32 = 270;
-const ID_CHECKNOW: i32 = 271;
-const ID_UPDATENOW: i32 = 272;
-const ID_NOTES: i32 = 273;
-const ID_LICENCES: i32 = 274;
-const ID_FOREVERYONE: i32 = 275;
-const ID_CHANNEL: i32 = 276;
-const ID_FEEDBACK: i32 = 277;
-// Notes the window rewrites. Ids of their own, apart from every range above (the key box's
-// note once shared 210 with the Pictures box, so Pictures read as unticked).
-const ID_KEYNOTE: i32 = 900;
-const ID_SANDBOXNOTE: i32 = 901;
-const ID_DEBUGNOTE: i32 = 902;
-const ID_UPDSTATUS: i32 = 903;
-const ID_UPDNOTE: i32 = 904;
-const ID_NETNOTE: i32 = 905;
-const ID_EVERYONENOTE: i32 = 907;
-const ID_WINDOWPOS: i32 = 906;
-/// One note per tab (General to Advanced): `+ page`.
-const ID_ADMINNOTE: i32 = 910;
-/// Administrator's window: the "Lock this tab" box, for the tab showing.
-const ID_LOCK: i32 = 930;
-const ID_OK: i32 = 1; // IDOK: Enter
-const ID_CANCEL: i32 = 2; // IDCANCEL: Esc
-const ID_APPLY: i32 = 262;
+const MAX_OUTER_BUTTONS: usize = 6;
+const ANIM_TIMER: usize = 1;
+const ANIM_TICK_MS: u32 = 16;
+const FLIP_DURATION: Duration = Duration::from_millis(190);
+const TOAST_DURATION: Duration = Duration::from_millis(2200);
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
-const TABS: [&str; 5] = ["General", "File types", "File managers", "Advanced", "About"];
-const ADMIN_TABS: [&str; 5] = ["General", "File types", "File managers", "Advanced", "Updates"];
-
-/// A checkbox's third state (`BST_INDETERMINATE`): in the administrator's window, users choose.
-const FREE: usize = 2;
-const USERS_CHOOSE: &str = "Users choose";
-
-// Messages from the update threads (`super::update`), each carrying a boxed value.
-/// A `Result<Version, String>`: the newest published version.
-const WM_CHECKED: u32 = WM_APP + 1;
-/// A `String`: what Update now is doing.
-const WM_UPDATE_STATUS: u32 = WM_APP + 2;
-/// An `update::Outcome`.
-const WM_UPDATED: u32 = WM_APP + 3;
-
-/// What each `[types]` name is called here, in the order shown (two columns, across).
-/// The update channels, in the order the About tab's list shows them.
-const CHANNEL_LABELS: [(Channel, &str); 3] =
-    [(Channel::Stable, "Stable releases"), (Channel::Beta, "Beta builds too"), (Channel::Test, "Test builds too (newest, least tried)")];
-
-const VIEW_LABELS: [(&str, &str); 4] = [("pdf", "PDFs"), ("pptx", "PowerPoint"), ("tiff", "TIFF scans, faxes"), ("image", "Pictures")];
-
-/// The opt-in file managers, in the order their checkboxes (from [`ID_APP`]) are listed.
-fn opt_in_apps() -> impl Iterator<Item = FileManager> {
-    file_managers::ALL.iter().copied().filter(|m| spec(*m).setting.is_some())
-}
-
-const ADMIN_NOTE: &str = "Some settings are set by your administrator.";
-const ALL_ADMIN_NOTE: &str = "These settings are set by your administrator.";
-const MANAGED: &str = "Updates are managed by your administrator.";
-
-const KEY_HINT: &str = "Click the box, then press a key such as Ctrl+Space or F3.";
-const KEY_LISTENING: &str = "Press the key or combination you want (Tab leaves the box).";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Ink {
-    Normal,
-    Note,
-    Error,
-}
-
-/// One control and where it goes, in 96-DPI pixels inside its parent.
-struct Placed {
-    hwnd: HWND,
-    rect: (i32, i32, i32, i32),
-}
-
-struct State {
-    path: Option<PathBuf>,
-    /// What the controls started from (as read at open, then as last applied). OK and Apply
-    /// save only what differs from it, so a value the file gained meanwhile (a placement a
-    /// Preview saved, a theme picked from the tray) is never written back over.
-    saved: Settings,
-    startup_saved: bool,
-    /// The administrator starts qlite for everyone (HKLM `Run`) and this user has no entry of
-    /// their own: the box shows ticked and greyed, and Apply never writes a user entry.
-    everyone_starts: bool,
-    /// The key in the key box.
-    key: Hotkey,
-    /// Debug mode as the user set it; shown ticked regardless while a file manager is on.
-    debug: bool,
-    /// The window placement to keep (None once "Forget" is pressed).
-    window: Option<qlite::settings::WindowRect>,
-    main: HWND,
-    tab: HWND,
-    pages: [HWND; 5],
-    placed: Vec<Placed>,
-    inks: Vec<(HWND, Ink)>,
-    font: HFONT,
-    dpi: u32,
-    /// Filling the controls: their change notices aren't edits.
-    loading: bool,
-    about: About,
-    /// The keys the administrator's file sets: their controls are greyed, and never saved.
-    locked: Vec<(&'static str, &'static str)>,
-    /// Their controls: (control id, page).
-    locked_ids: Vec<(i32, usize)>,
-    /// The administrator's window: what it edits instead of the user's file.
-    admin: Option<Admin>,
-}
-
-/// The administrator's window's state.
-struct Admin {
-    /// The file as read at open (then as last saved): saving writes only what differs.
-    before: AdminFile,
-    /// The key box shows "Users choose".
-    key_free: bool,
-    /// Each tab's "Lock this tab" as it was filled: one left as it was keeps whatever that
-    /// tab's sections were (a hand-written file may lock only some of them).
-    lock_shown: [bool; 5],
-    /// Each tab's "Lock this tab" now.
-    lock_now: [bool; 5],
-    /// The tab showing.
-    page: usize,
-}
-
-fn is_admin() -> bool {
-    with(|s| s.admin.is_some()).unwrap_or(false)
-}
-
-/// The About tab's state: what the update jobs have found and are doing.
-struct About {
-    /// The newest published version, once a check has found it.
-    latest: Option<Version>,
-    busy: Busy,
-    /// A Microsoft Store copy: the Store updates it.
-    packaged: bool,
-    /// Update now found qlite's folder or name not one it can replace.
-    cant_update: bool,
-    /// The version this window's qlite was just updated from, until the open-time check
-    /// has reported.
-    updated_from: Option<Version>,
-    /// The administrator turned update checks off: nothing here goes online.
-    managed: bool,
-    /// A shared copy (its folder isn't the user's to change) and a user who is an
-    /// administrator: "Update for everyone" opens the elevated update window.
-    for_everyone: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Busy {
-    Idle,
-    Checking,
-    Updating,
-    /// Updated: this window still runs the old version, so it offers nothing more.
-    Done,
-}
-
-thread_local! {
-    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-    static KEYBOX_PROC: RefCell<Option<WNDPROC>> = const { RefCell::new(None) };
-}
-
-fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
-    STATE.with(|s| s.borrow_mut().as_mut().map(f))
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
-}
-
-/// `updated_from`: `--updated-from`, set when an update just started this window.
-pub fn run(updated_from: Option<&str>) {
-    // It arrives on a command line: anything but a version is ignored.
-    let updated_from = updated_from.and_then(Version::parse);
-    unsafe {
-        // After an update the old version's window is still closing (it hears the outcome
-        // after this process starts): give it a moment rather than bring it forward.
-        if updated_from.is_some() {
-            for _ in 0..50 {
-                if FindWindowW(CLASS, PCWSTR::null()).map_or(true, |w| w.0.is_null()) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-        // One settings window: a second "Settings" brings the open one forward.
-        if let Ok(open) = FindWindowW(CLASS, PCWSTR::null()) {
-            if !open.0.is_null() {
-                let _ = ShowWindow(open, SW_RESTORE);
-                let _ = SetForegroundWindow(open);
-                return;
-            }
-        }
-        let hinst: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
-        common_controls(hinst);
-        register(hinst, CLASS);
-
-        let path = qlite::settings::default_path();
-        let loaded = super::load_settings();
-        let (saved, locked) = (loaded.settings, loaded.locked);
-        let managed = locked.contains(&("updates", "check")) && !saved.update_check;
-        let startup_saved = tray::startup_on();
-        let everyone_starts = !startup_saved && tray::machine_startup().is_some();
-        let check_on_open = saved.update_check;
-        let for_everyone = everyone_offer();
-
-        let Some((main, dpi)) = open_main(hinst, CLASS, w!("qlite settings"), saved.theme) else { return };
-
-        let state = State {
-            admin: None,
-            path,
-            key: saved.preview_key,
-            debug: saved.debug,
-            window: saved.window,
-            saved,
-            startup_saved,
-            everyone_starts,
-            main,
-            tab: HWND::default(),
-            pages: [HWND::default(); 5],
-            placed: Vec::new(),
-            inks: Vec::new(),
-            font: HFONT::default(),
-            dpi,
-            loading: true,
-            about: About { latest: None, busy: Busy::Idle, packaged: update::packaged(), cant_update: false, updated_from: None, managed, for_everyone },
-            locked_ids: lock_ids(&locked),
-            locked,
-        };
-        STATE.with(|s| *s.borrow_mut() = Some(state));
-        build(hinst);
-        fill();
-        layout();
-        show_page(0);
-        if updated_from.is_some() {
-            select_tab(4);
-        }
-        about_start(check_on_open, updated_from);
-        let _ = ShowWindow(main, SW_SHOW);
-        let _ = SetForegroundWindow(main);
-
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            // Tab and Shift+Tab between controls, Enter for OK and Esc for Cancel.
-            if IsDialogMessageW(main, &msg).as_bool() {
-                continue;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        with(|s| {
-            let _ = DeleteObject(s.font);
-        });
-    }
-}
-
-/// Creates the main window, centred on the monitor under the pointer (where the tray menu
-/// was), sized for its DPI. Returns it and that DPI.
-unsafe fn open_main(hinst: HINSTANCE, class: PCWSTR, title: PCWSTR, choice: Choice) -> Option<(HWND, u32)> {
-        // Centred on the monitor under the pointer (where the tray menu was).
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let Ok(main) = CreateWindowExW(
-            WS_EX_CONTROLPARENT,
-            class,
-            title,
-            style,
-            mi.rcWork.left,
-            mi.rcWork.top,
-            100,
-            100,
-            None,
-            None,
-            hinst,
-            None,
-        ) else {
-            return None;
-        };
-        let dpi = GetDpiForWindow(main).max(96);
-        let mut r = RECT { left: 0, top: 0, right: scale(CLIENT_W, dpi), bottom: scale(CLIENT_H, dpi) };
-        let _ = AdjustWindowRectExForDpi(&mut r, style, false, WS_EX_CONTROLPARENT, dpi);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let x = (mi.rcWork.left + mi.rcWork.right - w) / 2;
-        let y = (mi.rcWork.top + mi.rcWork.bottom - h) / 2;
-        let _ = SetWindowPos(main, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        theme::title_bar(main, theme::resolve(choice));
-    Some((main, dpi))
-}
-
-/// Turns on Common Controls 6 for this process and registers the tab control. Failing that
-/// (it never should), the window still works with the plain controls.
+/// Turns on Common Controls 6 for this process (shared with `admin_window`).
 pub(super) unsafe fn common_controls(hinst: HINSTANCE) {
     let ctx = ACTCTXW {
         cbSize: std::mem::size_of::<ACTCTXW>() as u32,
@@ -403,752 +102,2773 @@ pub(super) unsafe fn common_controls(hinst: HINSTANCE) {
     let _ = init(&icc);
 }
 
-unsafe fn register(hinst: HINSTANCE, class: PCWSTR) {
-    let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem();
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(main_proc),
-        hInstance: hinst,
-        hIcon: super::icon::load(super::icon::big_px(dpi)).unwrap_or_default(),
-        hIconSm: super::icon::load(super::icon::small_px(dpi)).unwrap_or_default(),
-        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-        hbrBackground: GetSysColorBrush(COLOR_WINDOW),
-        lpszClassName: class,
-        ..Default::default()
-    };
-    RegisterClassExW(&wc);
-    let page = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(page_proc),
-        hInstance: hinst,
-        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-        hbrBackground: GetSysColorBrush(COLOR_WINDOW),
-        lpszClassName: PAGE_CLASS,
-        ..Default::default()
-    };
-    RegisterClassExW(&page);
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn scale(v: i32, dpi: u32) -> i32 {
-    (v as i64 * dpi as i64 / 96) as i32
+// ---------------------------------------------------------------------------------------------
+// Geometry & Animation Helpers
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct RectF {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
 }
 
-/// Creates a control and records where it goes; [`layout`] puts it there.
-unsafe fn add(parent: HWND, class: PCWSTR, text: &str, style: u32, ex: WINDOW_EX_STYLE, id: i32, rect: (i32, i32, i32, i32), ink: Ink) -> HWND {
-    let text = wide(text);
-    let hinst: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
-    let hwnd = CreateWindowExW(
-        ex,
-        class,
-        PCWSTR(text.as_ptr()),
-        WINDOW_STYLE(style) | WS_CHILD | WS_VISIBLE,
-        0,
-        0,
-        0,
-        0,
-        parent,
-        HMENU(id as isize as *mut _),
-        hinst,
-        None,
-    )
-    .unwrap_or_default();
-    with(|s| {
-        s.placed.push(Placed { hwnd, rect });
-        if ink != Ink::Normal {
-            s.inks.push((hwnd, ink));
-        }
-    });
-    hwnd
-}
-
-const BTN: PCWSTR = w!("BUTTON");
-const STATIC: PCWSTR = w!("STATIC");
-const EDIT: PCWSTR = w!("EDIT");
-const COMBO: PCWSTR = w!("COMBOBOX");
-
-unsafe fn label(p: HWND, text: &str, rect: (i32, i32, i32, i32)) -> HWND {
-    add(p, STATIC, text, 0, WINDOW_EX_STYLE(0), -1, rect, Ink::Normal)
-}
-unsafe fn note(p: HWND, id: i32, text: &str, rect: (i32, i32, i32, i32)) -> HWND {
-    add(p, STATIC, text, 0, WINDOW_EX_STYLE(0), id, rect, Ink::Note)
-}
-unsafe fn group(p: HWND, text: &str, rect: (i32, i32, i32, i32)) -> HWND {
-    add(p, BTN, text, BS_GROUPBOX as u32, WINDOW_EX_STYLE(0), -1, rect, Ink::Normal)
-}
-/// A setting's checkbox; in the administrator's window it has a third state, users choose.
-unsafe fn check(p: HWND, id: i32, text: &str, rect: (i32, i32, i32, i32)) -> HWND {
-    let style = if is_admin() { BS_AUTO3STATE } else { BS_AUTOCHECKBOX };
-    add(p, BTN, text, style as u32 | WS_TABSTOP.0, WINDOW_EX_STYLE(0), id, rect, Ink::Normal)
-}
-unsafe fn button(p: HWND, id: i32, text: &str, rect: (i32, i32, i32, i32)) -> HWND {
-    add(p, BTN, text, BS_PUSHBUTTON as u32 | WS_TABSTOP.0, WINDOW_EX_STYLE(0), id, rect, Ink::Normal)
-}
-
-/// Every control, on its page. Sizes are 96-DPI pixels; pages are about 470 x 470.
-unsafe fn build(hinst: HINSTANCE) {
-    let main = with(|s| s.main).unwrap_or_default();
-    let tab = add(main, w!("SysTabControl32"), "", WS_TABSTOP.0 | WS_CLIPSIBLINGS.0, WINDOW_EX_STYLE(0), ID_TAB, (10, 10, CLIENT_W - 20, CLIENT_H - 64), Ink::Normal);
-    let admin = is_admin();
-    for (i, name) in (if admin { ADMIN_TABS } else { TABS }).iter().enumerate() {
-        let mut text = wide(name);
-        let item = TCITEMW { mask: TCIF_TEXT, pszText: windows::core::PWSTR(text.as_mut_ptr()), ..Default::default() };
-        SendMessageW(tab, TCM_INSERTITEMW, WPARAM(i), LPARAM(&item as *const _ as isize));
+impl RectF {
+    const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        RectF { x, y, w, h }
     }
-    let mut pages = [HWND::default(); 5];
-    for page in pages.iter_mut() {
-        // No WS_CLIPCHILDREN: a group box is see-through, and a page that skipped painting
-        // under it would leave the last tab's controls showing inside it.
-        *page = CreateWindowExW(WS_EX_CONTROLPARENT, PAGE_CLASS, PCWSTR::null(), WS_CHILD, 0, 0, 0, 0, main, None, hinst, None)
-            .unwrap_or_default();
+    fn right(self) -> f32 {
+        self.x + self.w
     }
-    with(|s| {
-        s.tab = tab;
-        s.pages = pages;
-    });
-    let [general, types, apps, advanced, about] = pages;
-
-    // General.
-    group(general, "Preview key", (8, 6, 452, 92));
-    label(general, "Opens and closes:", (22, 34, 110, 20));
-    let keybox = add(general, EDIT, "", (ES_CENTER | ES_AUTOHSCROLL) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE, ID_KEYBOX, (136, 30, 180, 24), Ink::Normal);
-    let old = SetWindowLongPtrW(keybox, GWLP_WNDPROC, keybox_proc as *const () as isize);
-    KEYBOX_PROC.with(|p| *p.borrow_mut() = Some(std::mem::transmute::<isize, WNDPROC>(old)));
-    button(general, ID_KEYRESET, "Use Space", (326, 29, 100, 26));
-    if admin {
-        button(general, ID_KEYFREE, USERS_CHOOSE, (326, 62, 100, 26));
-        note(general, ID_KEYNOTE, KEY_HINT, (136, 62, 182, 30));
-    } else {
-        note(general, ID_KEYNOTE, KEY_HINT, (136, 62, 316, 30));
+    fn bottom(self) -> f32 {
+        self.y + self.h
     }
-    group(general, "Colours", (8, 106, 452, 56));
-    let themes: &[&str] = if admin { &["Follow Windows", "Light", "Dark", USERS_CHOOSE] } else { &["Follow Windows", "Light", "Dark"] };
-    let step = if admin { 108 } else { 140 };
-    for (i, name) in themes.iter().enumerate() {
-        let first = if i == 0 { WS_GROUP.0 } else { 0 };
-        add(general, BTN, name, BS_AUTORADIOBUTTON as u32 | WS_TABSTOP.0 | first, WINDOW_EX_STYLE(0), ID_THEME + i as i32, (22 + i as i32 * step, 130, step - 6, 22), Ink::Normal);
+    fn cx(self) -> f32 {
+        self.x + self.w * 0.5
     }
-    group(general, "How previews open", (8, 170, 452, 176));
-    for (i, (_, name)) in VIEW_LABELS.iter().enumerate() {
-        let y = 196 + i as i32 * 32;
-        label(general, name, (22, y + 3, 130, 20));
-        let combo = add(general, COMBO, "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0 | if i == 0 { WS_GROUP.0 } else { 0 }, WINDOW_EX_STYLE(0), ID_VIEW + i as i32, (160, y, 230, 200), Ink::Normal);
-        for text in ["Fill (window width)", "Fit (whole page in view)", USERS_CHOOSE].iter().take(if admin { 3 } else { 2 }) {
-            let t = wide(text);
-            SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(t.as_ptr() as isize));
+    fn cy(self) -> f32 {
+        self.y + self.h * 0.5
+    }
+    fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && x <= self.right() && y >= self.y && y <= self.bottom()
+    }
+    fn inflate(self, pad: f32) -> Self {
+        RectF::new(self.x - pad, self.y - pad, self.w + pad * 2.0, self.h + pad * 2.0)
+    }
+    fn lerp(self, to: Self, t: f32) -> Self {
+        RectF {
+            x: self.x + (to.x - self.x) * t,
+            y: self.y + (to.y - self.y) * t,
+            w: self.w + (to.w - self.w) * t,
+            h: self.h + (to.h - self.h) * t,
         }
     }
-    note(general, -1, "F, or the Fill / Fit button in a Preview, also changes these.", (22, 322, 420, 20));
-    if admin {
-        // Starting for everyone is the administrator's window's own box.
-    } else if super::package::packaged() {
-        // A Store install starts through its startup task, switched in Windows' Settings.
-        button(general, ID_STARTUP, "Start with Windows...", (10, 358, 180, 28));
-    } else {
-        check(general, ID_STARTUP, "Start qlite with Windows", (10, 360, 300, 22));
+    fn close_to(self, other: Self) -> bool {
+        (self.x - other.x).abs() < 0.5
+            && (self.y - other.y).abs() < 0.5
+            && (self.w - other.w).abs() < 0.5
+            && (self.h - other.h).abs() < 0.5
+    }
+    fn to_px(self, scale: f32) -> Rect {
+        let x0 = (self.x * scale).round() as i32;
+        let y0 = (self.y * scale).round() as i32;
+        let x1 = (self.right() * scale).round() as i32;
+        let y1 = (self.bottom() * scale).round() as i32;
+        Rect::new(x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FlipAnim {
+    from: RectF,
+    to: RectF,
+    start: Instant,
+    active: bool,
+}
+
+impl FlipAnim {
+    fn settled(r: RectF, now: Instant) -> Self {
+        FlipAnim { from: r, to: r, start: now, active: false }
     }
 
-    // File types. Rows of 22 px keep the buttons and the autoplay box on the page with 16 rows.
-    const ROW: i32 = 22;
-    label(types, "Untick a type to leave it alone: Space on that kind of file then does nothing.", (10, 8, 450, 20));
-    debug_assert!(ID_TYPE + SWITCHES.len() as i32 <= ID_TYPE_END, "room for every type's checkbox id");
-    for (i, t) in SWITCHES.iter().enumerate() {
-        let (col, row) = (i as i32 % 2, i as i32 / 2);
-        check(types, ID_TYPE + i as i32, t.label, (14 + col * 226, 36 + row * ROW, 220, 20));
-    }
-    let below = 36 + (SWITCHES.len() as i32 + 1) / 2 * ROW + 8;
-    button(types, ID_ALL, "Tick all", (14, below, 96, 28));
-    button(types, ID_NONE, "Untick all", (118, below, 96, 28));
-    if admin {
-        button(types, ID_FREEALL, "Users choose all", (222, below, 130, 28));
-    }
-    check(types, ID_AUTOPLAY, "Start audio and video playing as soon as they open", (14, below + 38, 440, 22));
-
-    // File managers.
-    let warning = format!(
-        "Experimental: not yet tested with these apps. Turning one on also turns on debug logging. \
-         If something goes wrong, please open an issue at {}.",
-        ISSUES_URL.trim_start_matches("https://")
-    );
-    label(apps, &warning, (10, 8, 450, 48));
-    let count = opt_in_apps().count() as i32;
-    debug_assert!(ID_APP + count <= ID_SPACE, "room for every app's checkbox id");
-    let group_h = 28 + count * 56;
-    group(apps, "Space in other file managers", (8, 64, 452, group_h));
-    for (i, m) in opt_in_apps().enumerate() {
-        let y = 90 + i as i32 * 56;
-        check(apps, ID_APP + i as i32, spec(m).label, (22, y, 420, 22));
-        note(apps, -1, spec(m).note, (40, y + 24, 410, 30));
-    }
-    let keepers: Vec<&str> = opt_in_apps().filter(|m| spec(*m).keeps_space).map(|m| spec(m).name).collect();
-    let space_y = 64 + group_h + 12;
-    check(apps, ID_SPACE, &format!("Let Space reach {} too", keepers.join(" or ")), (10, space_y, 440, 22));
-    note(apps, -1, "Off keeps their own side panel or preview from opening next to qlite's.", (28, space_y + 24, 420, 30));
-
-    // Advanced.
-    group(advanced, "Spreadsheets and CSV", (8, 6, 452, 64));
-    label(advanced, "Show at most", (22, 36, 84, 20));
-    add(advanced, EDIT, "", (ES_NUMBER | ES_RIGHT) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE, ID_ROWS, (108, 32, 80, 24), Ink::Normal);
-    label(advanced, "rows and", (196, 36, 60, 20));
-    add(advanced, EDIT, "", (ES_NUMBER | ES_RIGHT) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE, ID_COLS, (258, 32, 60, 24), Ink::Normal);
-    label(advanced, "columns", (326, 36, 80, 20));
-    if admin {
-        note(advanced, -1, "Empty: users choose.", (22, 56, 300, 14));
-    }
-    group(advanced, "Safety", (8, 80, 452, 80));
-    check(advanced, ID_SANDBOX, "Lock each Preview down before it opens a file (recommended)", (22, 104, 430, 22));
-    note(advanced, ID_SANDBOXNOTE, "", (40, 128, 410, 30));
-    group(advanced, "Troubleshooting", (8, 170, 452, 128));
-    check(advanced, ID_DEBUG, "Debug logging", (22, 196, 200, 22));
-    note(advanced, ID_DEBUGNOTE, "", (40, 222, 270, 30));
-    // Each user's own: their log and where their Preview opens.
-    if !admin {
-        button(advanced, ID_OPENLOG, "Open debug log", (318, 194, 128, 28));
-        add(advanced, STATIC, "", 0, WINDOW_EX_STYLE(0), ID_WINDOWPOS, (22, 262, 290, 20), Ink::Normal); // filled by refresh()
-        button(advanced, ID_FORGET, "Forget", (318, 258, 128, 28));
-    }
-    group(advanced, "Programs and installers", (8, 306, 452, 112));
-    check(advanced, ID_HASH, "Work out each program's SHA-256 (uses some CPU)", (22, 330, 430, 22));
-    check(advanced, ID_VIRUSTOTAL, "Add a link to look the hash up on VirusTotal", (40, 354, 410, 22));
-    note(advanced, -1, "The link opens VirusTotal's page in your browser. qlite sends nothing itself.", (58, 378, 392, 34));
-
-    if admin {
-        // Updates: only the two settings. Updating is the administrator's window's job.
-        group(about, "Updates", (8, 6, 452, 100));
-        check(about, ID_UPDCHECK, "Check for updates when Settings opens", (22, 30, 420, 22));
-        label(about, "Get:", (22, 65, 40, 20));
-        let channel = add(about, COMBO, "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0, WINDOW_EX_STYLE(0), ID_CHANNEL, (66, 61, 280, 200), Ink::Normal);
-        for name in CHANNEL_LABELS.iter().map(|(_, n)| *n).chain(Some(USERS_CHOOSE)) {
-            let t = wide(name);
-            SendMessageW(channel, CB_ADDSTRING, WPARAM(0), LPARAM(t.as_ptr() as isize));
+    fn current(&self, now: Instant) -> RectF {
+        if !self.active {
+            return self.to;
         }
-        note(about, -1, "With update checks off for everyone, qlite makes no network requests at all; you update it from the administrator's window.", (22, 116, 430, 40));
-        note(
-            about,
-            -1,
-            "Lock this tab, at the bottom of each tab, takes the whole tab out of users' hands: what you set applies, what you leave to users takes qlite's default, and their own values are ignored.",
-            (22, 166, 430, 58),
-        );
-    } else {
-        // About.
-        group(about, "Updates", (8, 6, 452, 240));
-        label(about, &format!("Installed version: {}", upd::CURRENT), (22, 34, 420, 20));
-        note(about, ID_UPDSTATUS, "", (22, 58, 424, 54));
-        button(about, ID_CHECKNOW, "Check now", (22, 118, 110, 28));
-        button(about, ID_UPDATENOW, "Update now", (142, 118, 120, 28));
-        note(about, ID_UPDNOTE, "Open previews will close.", (22, 152, 424, 20));
-        check(about, ID_UPDCHECK, "Check for updates when Settings opens", (22, 180, 420, 22));
-        label(about, "Get:", (22, 211, 40, 20));
-        let channel = add(about, COMBO, "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0, WINDOW_EX_STYLE(0), ID_CHANNEL, (66, 207, 280, 200), Ink::Normal);
-        for (_, name) in CHANNEL_LABELS {
-            let t = wide(name);
-            SendMessageW(channel, CB_ADDSTRING, WPARAM(0), LPARAM(t.as_ptr() as isize));
-        }
-        group(about, "More", (8, 254, 452, 128));
-        button(about, ID_NOTES, "Release notes", (22, 280, 130, 28));
-        button(about, ID_LICENCES, "Licences", (162, 280, 130, 28));
-        // Beta and test builds ask for word on how they do.
-        if Version::current().is_some_and(Version::is_pre) {
-            button(about, ID_FEEDBACK, "Send feedback", (302, 280, 144, 28));
-        }
-        // An administrator on a shared copy: in Update now's place (Check now's too, when checks
-        // are off), since a user's own update can't change a shared folder.
-        let (managed, everyone) = with(|s| (s.about.managed, s.about.for_everyone)).unwrap_or_default();
-        if everyone {
-            let x = if managed { 22 } else { 142 };
-            let b = button(about, ID_FOREVERYONE, "Administer for everyone...", (x, 118, 190, 28));
-            // The UAC shield on the button (BCM_SETSHIELD): it asks for administrator rights.
-            SendMessageW(b, 0x160C, WPARAM(0), LPARAM(1));
-            note(about, ID_EVERYONENOTE, "Opens the administrator window: updates, settings and test builds for every user here. Settings closes.", (22, 152, 424, 20));
-        }
-        note(
-            about,
-            ID_NETNOTE,
-            "The only time qlite uses the network is the check above: a plain request to github.com when Settings opens, or when you press Check now. Untick it to switch that off.",
-            (22, 316, 424, 58),
-        );
-
-        for page in 0..4 {
-            note([general, types, apps, advanced][page], ID_ADMINNOTE + page as i32, "", (10, 434, 440, 20));
-        }
+        let elapsed = now.saturating_duration_since(self.start).as_secs_f32();
+        let dur = FLIP_DURATION.as_secs_f32();
+        let raw = (elapsed / dur).clamp(0.0, 1.0);
+        // Smooth cubic-out easing.
+        let eased = 1.0 - (1.0 - raw).powi(3);
+        self.from.lerp(self.to, eased)
     }
 
-    // Along the bottom.
-    let y = CLIENT_H - 44;
-    if admin {
-        // One box for the tab showing: [`show_page`] sets it from that tab's state.
-        add(main, BTN, "Lock this tab for users", BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, WINDOW_EX_STYLE(0), ID_LOCK, (14, y + 4, 196, 22), Ink::Normal);
-    } else {
-        button(main, ID_OPENFILE, "Open settings file", (10, y, 140, 30));
-    }
-    add(main, BTN, "OK", BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0, WINDOW_EX_STYLE(0), ID_OK, (CLIENT_W - 286, y, 88, 30), Ink::Normal);
-    button(main, ID_CANCEL, "Cancel", (CLIENT_W - 190, y, 88, 30));
-    button(main, ID_APPLY, "Apply", (CLIENT_W - 94, y, 84, 30));
-    let _ = keybox;
-}
-
-/// The "Preview window position" line: the last label added to the Advanced page.
-fn window_label() -> HWND {
-    item(ID_WINDOWPOS)
-}
-
-fn ctrl_id(hwnd: HWND) -> i32 {
-    unsafe { GetDlgCtrlID(hwnd) }
-}
-
-/// The control with id `id`, on whichever page (or the window itself) holds it.
-fn item(id: i32) -> HWND {
-    with(|s| s.placed.iter().find(|p| ctrl_id(p.hwnd) == id).map(|p| p.hwnd)).flatten().unwrap_or_default()
-}
-
-fn set_check(id: i32, on: bool) {
-    unsafe {
-        SendMessageW(item(id), BM_SETCHECK, WPARAM(if on { 1 } else { 0 }), LPARAM(0));
-    }
-}
-
-fn checked(id: i32) -> bool {
-    unsafe { SendMessageW(item(id), BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1 }
-}
-
-/// A three-state box: `Some(on)` for everyone, None when users choose.
-fn set_tri(id: i32, value: Option<bool>) {
-    let state = value.map_or(FREE, usize::from);
-    unsafe {
-        SendMessageW(item(id), BM_SETCHECK, WPARAM(state), LPARAM(0));
-    }
-}
-
-fn tri(id: i32) -> Option<bool> {
-    match unsafe { SendMessageW(item(id), BM_GETCHECK, WPARAM(0), LPARAM(0)).0 } as usize {
-        FREE => None,
-        state => Some(state == 1),
-    }
-}
-
-fn selection(id: i32) -> usize {
-    usize::try_from(unsafe { SendMessageW(item(id), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 }).unwrap_or(0)
-}
-
-fn select(id: i32, i: usize) {
-    unsafe {
-        SendMessageW(item(id), CB_SETCURSEL, WPARAM(i), LPARAM(0));
-    }
-}
-
-fn set_text(hwnd: HWND, text: &str) {
-    let t = wide(text);
-    unsafe {
-        let _ = SetWindowTextW(hwnd, PCWSTR(t.as_ptr()));
-    }
-}
-
-fn text_of(hwnd: HWND) -> String {
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
-}
-
-/// Enables or disables a control; one the administrator's file sets stays disabled.
-fn enable(id: i32, on: bool) {
-    let locked = with(|s| s.locked_ids.iter().any(|(i, _)| *i == id)).unwrap_or(false);
-    unsafe {
-        let _ = EnableWindow(item(id), on && !locked);
-    }
-    // Update now follows whether there is something to apply.
-    if id == ID_APPLY {
-        about_refresh();
-    }
-}
-
-/// Whether there are changes not yet applied (Apply is enabled). Update now restarts qlite and
-/// closes this window, so it waits until they are applied or cancelled.
-fn unapplied() -> bool {
-    unsafe { IsWindowEnabled(item(ID_APPLY)).as_bool() }
-}
-
-/// The controls whose setting the administrator's file sets, with the page each is on.
-fn lock_ids(locked: &[(&str, &str)]) -> Vec<(i32, usize)> {
-    setting_controls().into_iter().filter(|(_, _, s, k)| locked.contains(&(*s, *k))).map(|(id, page, _, _)| (id, page)).collect()
-}
-
-/// Every control that shows a setting: its id, its page, and the setting's section and key.
-fn setting_controls() -> Vec<(i32, usize, &'static str, &'static str)> {
-    let mut all: Vec<(i32, usize, &str, &str)> = vec![(ID_KEYBOX, 0, "keys", "preview"), (ID_KEYRESET, 0, "keys", "preview")];
-    all.extend((0..3).map(|i| (ID_THEME + i, 0, "view", "theme")));
-    all.extend(VIEW_LABELS.iter().enumerate().map(|(i, (k, _))| (ID_VIEW + i as i32, 0, "view", *k)));
-    all.extend(SWITCHES.iter().enumerate().map(|(i, t)| (ID_TYPE + i as i32, 1, "types", t.name)));
-    all.push((ID_AUTOPLAY, 1, "media", "autoplay"));
-    all.extend(opt_in_apps().enumerate().filter_map(|(i, m)| spec(m).setting.map(|k| (ID_APP + i as i32, 2, "apps", k))));
-    all.extend([
-        (ID_SPACE, 2, "apps", "space_to_app"),
-        (ID_ROWS, 3, "sheet", "max_rows"),
-        (ID_COLS, 3, "sheet", "max_cols"),
-        (ID_SANDBOX, 3, "security", "sandbox"),
-        (ID_HASH, 3, "program", "hash"),
-        (ID_VIRUSTOTAL, 3, "program", "virustotal"),
-        (ID_DEBUG, 3, "debug", "enabled"),
-        (ID_UPDCHECK, 4, "updates", "check"),
-        (ID_CHANNEL, 4, "updates", "channel"),
-    ]);
-    all
-}
-
-/// Greys the controls the administrator's file sets, and says so on each tab that has one.
-fn apply_locks() {
-    let Some(ids) = with(|s| s.locked_ids.clone()) else { return };
-    for (id, _) in &ids {
-        enable(*id, false);
-    }
-    // Tick all and Untick all have nothing left to do when every type is the administrator's.
-    if (0..SWITCHES.len() as i32).all(|i| ids.iter().any(|(id, _)| *id == ID_TYPE + i)) {
-        unsafe {
-            let _ = EnableWindow(item(ID_ALL), false);
-            let _ = EnableWindow(item(ID_NONE), false);
-        }
-    }
-    let all = setting_controls();
-    for page in 0..4 {
-        let on_page = |p: &usize| *p == page;
-        let (mine, every) = (ids.iter().filter(|(_, p)| on_page(p)).count(), all.iter().filter(|(_, p, _, _)| on_page(p)).count());
-        if mine > 0 {
-            set_text(item(ID_ADMINNOTE + page as i32), if mine == every { ALL_ADMIN_NOTE } else { ADMIN_NOTE });
-        }
-    }
-}
-
-/// Puts the settings into the controls.
-fn fill() {
-    if is_admin() {
-        admin_fill();
-        return;
-    }
-    let Some((saved, startup, everyone, key, debug, window)) = with(|s| {
-        s.loading = true;
-        (s.saved.clone(), s.startup_saved, s.everyone_starts, s.key, s.debug, s.window)
-    }) else {
-        return;
-    };
-    set_text(item(ID_KEYBOX), &key.label());
-    for (i, c) in [Choice::System, Choice::Light, Choice::Dark].iter().enumerate() {
-        set_check(ID_THEME + i as i32, saved.theme == *c);
-    }
-    for (i, (key, _)) in VIEW_LABELS.iter().enumerate() {
-        let sel = if saved.view_mode(key) == ViewMode::Fill { 0 } else { 1 };
-        unsafe {
-            SendMessageW(item(ID_VIEW + i as i32), CB_SETCURSEL, WPARAM(sel), LPARAM(0));
-        }
-    }
-    set_check(ID_STARTUP, startup || everyone);
-    if everyone && !super::package::packaged() {
-        set_text(item(ID_STARTUP), "Start qlite with Windows (on for everyone)");
-    }
-    for (i, t) in SWITCHES.iter().enumerate() {
-        set_check(ID_TYPE + i as i32, saved.types.is_on(t.name));
-    }
-    for (i, m) in opt_in_apps().enumerate() {
-        set_check(ID_APP + i as i32, saved.apps.on(m));
-    }
-    set_check(ID_SPACE, saved.space_to_app);
-    set_check(ID_AUTOPLAY, saved.autoplay);
-    set_text(item(ID_ROWS), &saved.max_rows.to_string());
-    set_text(item(ID_COLS), &saved.max_cols.to_string());
-    set_check(ID_SANDBOX, saved.sandbox);
-    set_check(ID_HASH, saved.program_hash);
-    set_check(ID_VIRUSTOTAL, saved.virustotal);
-    set_check(ID_DEBUG, debug);
-    set_check(ID_UPDCHECK, saved.update_check);
-    let sel = CHANNEL_LABELS.iter().position(|(c, _)| *c == saved.update_channel).unwrap_or(0);
-    unsafe {
-        SendMessageW(item(ID_CHANNEL), CB_SETCURSEL, WPARAM(sel), LPARAM(0));
-    }
-    let _ = window;
-    refresh();
-    apply_locks();
-    if everyone {
-        enable(ID_STARTUP, false);
-    }
-    enable(ID_APPLY, false);
-    with(|s| s.loading = false);
-}
-
-/// The parts that follow other controls: debug mode while a file manager is on, the Space
-/// switch, the sandbox and window notes.
-fn refresh() {
-    if is_admin() {
-        admin_refresh();
-        return;
-    }
-    let any_app = opt_in_apps().enumerate().any(|(i, _)| checked(ID_APP + i as i32));
-    let copy_path = opt_in_apps().enumerate().any(|(i, m)| spec(m).keeps_space && checked(ID_APP + i as i32));
-    let debug = with(|s| s.debug).unwrap_or(false);
-    set_check(ID_DEBUG, debug || any_app);
-    enable(ID_DEBUG, !any_app);
-    set_text(
-        item(ID_DEBUGNOTE),
-        if any_app { "On while a file manager under File managers is on." } else { "Logs timings, memory and key presses to qlite-debug.log." },
-    );
-    enable(ID_SPACE, copy_path);
-    enable(ID_VIRUSTOTAL, checked(ID_HASH));
-    let sandbox = checked(ID_SANDBOX);
-    set_text(
-        item(ID_SANDBOXNOTE),
-        if sandbox {
-            "Previews can read files but not change them, load add-ins or read the clipboard."
-        } else {
-            "Off: only for remote-desktop add-ins that must load into every program."
-        },
-    );
-    with(|s| {
-        if let Some(ink) = s.inks.iter_mut().find(|(h, _)| ctrl_id(*h) == ID_SANDBOXNOTE) {
-            ink.1 = if sandbox { Ink::Note } else { Ink::Error };
-        }
-    });
-    let kept = with(|s| s.window.is_some()).unwrap_or(false);
-    set_text(window_label(), if kept { "Preview window position: remembered" } else { "Preview window position: beside Explorer" });
-    enable(ID_FORGET, kept);
-    unsafe {
-        let _ = InvalidateRect(item(ID_SANDBOXNOTE), None, true);
-    }
-}
-
-fn changed() {
-    if with(|s| s.loading).unwrap_or(true) {
-        return;
-    }
-    refresh();
-    enable(ID_APPLY, true);
-}
-
-fn key_note(text: &str, error: bool) {
-    let note = item(ID_KEYNOTE);
-    set_text(note, text);
-    with(|s| {
-        if let Some(ink) = s.inks.iter_mut().find(|(h, _)| *h == note) {
-            ink.1 = if error { Ink::Error } else { Ink::Note };
-        }
-    });
-    unsafe {
-        let _ = InvalidateRect(note, None, true);
-    }
-}
-
-/// The settings as the controls show them. Err names the problem (and the tab it is on).
-fn gather() -> Result<(Settings, bool), (usize, &'static str)> {
-    let rows = text_of(item(ID_ROWS)).trim().parse::<usize>().ok().filter(|&n| n > 0);
-    let cols = text_of(item(ID_COLS)).trim().parse::<usize>().ok().filter(|&n| n > 0);
-    let (Some(max_rows), Some(max_cols)) = (rows, cols) else {
-        return Err((3, "Rows and columns need to be whole numbers above 0."));
-    };
-    let mut s = with(|st| {
-        let mut s = st.saved.clone();
-        s.preview_key = st.key;
-        s.debug = st.debug;
-        s.window = st.window;
-        s
-    })
-    .ok_or((0, ""))?;
-    s.max_rows = max_rows;
-    s.max_cols = max_cols;
-    s.theme = [Choice::System, Choice::Light, Choice::Dark].into_iter().enumerate().find(|(i, _)| checked(ID_THEME + *i as i32)).map_or(s.theme, |(_, c)| c);
-    for (i, (key, _)) in VIEW_LABELS.iter().enumerate() {
-        let sel = unsafe { SendMessageW(item(ID_VIEW + i as i32), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
-        s.set_view_mode(key, if sel == 1 { ViewMode::Fit } else { ViewMode::Fill });
-    }
-    for (i, t) in SWITCHES.iter().enumerate() {
-        s.types.set(t.name, checked(ID_TYPE + i as i32));
-    }
-    for (i, m) in opt_in_apps().enumerate() {
-        s.apps.set(m, checked(ID_APP + i as i32));
-    }
-    s.space_to_app = checked(ID_SPACE);
-    s.autoplay = checked(ID_AUTOPLAY);
-    s.sandbox = checked(ID_SANDBOX);
-    s.program_hash = checked(ID_HASH);
-    s.virustotal = checked(ID_VIRUSTOTAL);
-    s.update_check = checked(ID_UPDCHECK);
-    s.update_channel = shown_channel();
-    // Ticked for everyone by the administrator is not an entry of this user's own.
-    let everyone = with(|s| s.everyone_starts).unwrap_or(false);
-    Ok((s, checked(ID_STARTUP) && !everyone))
-}
-
-/// Saves what changed and tells the Helper. False if nothing could be saved (the user was
-/// told why), so OK keeps the window open.
-fn apply() -> bool {
-    if is_admin() {
-        return admin_apply();
-    }
-    let main = with(|s| s.main).unwrap_or_default();
-    let (new, startup) = match gather() {
-        Ok(v) => v,
-        Err((page, why)) => {
-            select_tab(page);
-            message(main, why);
+    fn tick(&mut self, now: Instant) -> bool {
+        if !self.active {
             return false;
         }
-    };
-    let Some((path, startup_was, before, locked)) = with(|s| (s.path.clone(), s.startup_saved, s.saved.clone(), s.locked.clone())) else { return false };
-    if let Some(path) = &path {
-        // Never the administrator's values: those aren't the user's to write.
-        let edits = qlite::settings::unlocked(qlite::settings::edits(&before, &new), &locked);
-        if let Err(e) = super::settings_save::locked(|| qlite::settings::save_edits(path, &edits)) {
-            message(main, &format!("qlite couldn't save {}:\n{e}", path.display()));
+        if now.saturating_duration_since(self.start) >= FLIP_DURATION {
+            self.from = self.to;
+            self.active = false;
             return false;
         }
-    }
-    if startup != startup_was && !super::package::packaged() {
-        let exe = std::env::current_exe().unwrap_or_default();
-        tray::set_startup(startup.then(|| startup_command(&exe)).as_deref());
-    }
-    if let Some(helper) = instance::helper_window() {
-        instance::send(helper, RELOAD_SETTINGS, None);
-    }
-    theme::title_bar(main, theme::resolve(new.theme));
-    // The controls are the new starting point. The placement is whatever the file says now
-    // (a Preview may have saved one meanwhile), so the Forget button follows it.
-    let now = super::load_settings().settings;
-    with(|s| {
-        s.window = now.window;
-        s.saved = Settings { window: now.window, ..new };
-        s.startup_saved = startup;
-    });
-    refresh();
-    enable(ID_APPLY, false);
-    true
-}
-
-fn message(owner: HWND, text: &str) {
-    let t = wide(text);
-    unsafe {
-        MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("qlite settings"), MB_OK | MB_ICONWARNING);
+        true
     }
 }
 
-fn select_tab(i: usize) {
-    let tab = with(|s| s.tab).unwrap_or_default();
-    unsafe {
-        SendMessageW(tab, TCM_SETCURSEL, WPARAM(i), LPARAM(0));
+// ---------------------------------------------------------------------------------------------
+// Button Definitions & UI State
+
+fn button_meta(id: &str) -> (&'static str, UiIcon) {
+    match id {
+        "toc" => ("大纲", UiIcon::Toc),
+        "pin" => ("置顶", UiIcon::Pin),
+        "open" => ("打开", UiIcon::OpenDoc),
+        "context" => ("版式", UiIcon::DocMode),
+        "clean" => ("净化", UiIcon::Clean),
+        "folder" => ("目录", UiIcon::Folder),
+        "copy" => ("复制", UiIcon::Copy),
+        "reload" => ("刷新", UiIcon::Reload),
+        "theme" => ("主题", UiIcon::Theme),
+        _ => ("更多", UiIcon::More),
     }
-    show_page(i);
 }
 
-fn show_page(i: usize) {
-    let Some(pages) = with(|s| s.pages) else { return };
-    if let Some(locked) = with(|s| {
-        s.admin.as_mut().map(|a| {
-            a.page = i.min(4);
-            a.lock_now[a.page]
-        })
-    })
-    .flatten()
-    {
-        set_check(ID_LOCK, locked);
-    }
-    unsafe {
-        for (n, page) in pages.iter().enumerate() {
-            let _ = ShowWindow(*page, if n == i { SW_SHOW } else { SW_HIDE });
+fn canonical_id(id: &str) -> Option<&'static str> {
+    TOOLBAR_IDS.iter().copied().find(|&known| known == id)
+}
+
+/// Ensures all 9 valid button IDs appear exactly once across `(toolbar_outer, toolbar_overflow)`
+/// and `toolbar_outer.len() <= MAX_OUTER_BUTTONS`.
+fn normalize_toolbar(ui: &mut UiSettings) {
+    let mut seen: Vec<&'static str> = Vec::with_capacity(TOOLBAR_IDS.len());
+    let mut outer: Vec<String> = Vec::new();
+    let mut overflow: Vec<String> = Vec::new();
+
+    for raw in &ui.toolbar_outer {
+        if let Some(id) = canonical_id(raw) {
+            if !seen.contains(&id) {
+                seen.push(id);
+                if outer.len() < MAX_OUTER_BUTTONS {
+                    outer.push(id.to_string());
+                } else {
+                    overflow.push(id.to_string());
+                }
+            }
         }
-        let _ = RedrawWindow(pages[i.min(4)], None, None, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
+    for raw in &ui.toolbar_overflow {
+        if let Some(id) = canonical_id(raw) {
+            if !seen.contains(&id) {
+                seen.push(id);
+                overflow.push(id.to_string());
+            }
+        }
+    }
+    for &id in TOOLBAR_IDS {
+        if !seen.contains(&id) {
+            overflow.push(id.to_string());
+        }
+    }
+    ui.toolbar_outer = outer;
+    ui.toolbar_overflow = overflow;
 }
 
-/// Places every control for the window's DPI, in the font Windows uses for dialogs there.
-fn layout() {
-    let Some((main, tab, pages, dpi)) = with(|s| (s.main, s.tab, s.pages, s.dpi)) else { return };
-    unsafe {
-        let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-        let font = if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as *mut _), 0, dpi).is_ok() {
-            CreateFontIndirectW(&ncm.lfMessageFont)
-        } else {
-            HFONT::default()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Layout,
+    Appearance,
+    Preview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Zone {
+    Outer,
+    Overflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverTarget {
+    Minimize,
+    Close,
+    NavTab(Tab),
+    ResetDefaults,
+    Discard,
+    Save,
+    ToggleLabels,
+    DockPreset(ToolbarPos),
+    ToolbarGrip,
+    TocGrip,
+    SettingsGear,
+    Button(Zone, &'static str),
+    SchemeCard(Scheme),
+    AccentChip(Accent),
+    WinSizeSeg(WinSize),
+    PreviewRow(usize),
+    OpenConfigFile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WinAction {
+    None,
+    Close,
+    Minimize,
+    Capture,
+}
+
+#[derive(Clone, Debug)]
+enum DragState {
+    Button {
+        id: &'static str,
+        start_pt: (f32, f32),
+        current_pt: (f32, f32),
+        grab_offset: (f32, f32),
+        ghost_size: (f32, f32),
+        dragging: bool,
+    },
+    ToolbarRegion {
+        current_pt: (f32, f32),
+        hovered: Option<ToolbarPos>,
+    },
+    TocRegion {
+        current_pt: (f32, f32),
+        hovered: Option<TocSide>,
+    },
+    SettingsRegion {
+        current_pt: (f32, f32),
+        hovered: Option<SettingsPos>,
+    },
+}
+
+struct Toast {
+    text: String,
+    until: Instant,
+}
+
+/// Precomputed layout rectangles for Tab 1's wireframe so paint & hit-testing agree 100%.
+#[derive(Clone, Default)]
+struct LayoutGeom {
+    wireframe: RectF,
+    wf_topbar: RectF,
+    wf_body: RectF,
+    toc_rect: RectF,
+    toc_grip: RectF,
+    stage: RectF,
+    paper: RectF,
+    toolbar_box: RectF,
+    toolbar_grip: RectF,
+    more_btn: RectF,
+    overflow_box: RectF,
+    settings_btn: RectF,
+    outer_slots: Vec<(&'static str, RectF)>,
+    overflow_slots: Vec<(&'static str, RectF)>,
+}
+
+struct Customizer {
+    hwnd: HWND,
+    gdi: Gdi,
+    scale: f32,
+    path: Option<PathBuf>,
+    locked: Vec<(&'static str, &'static str)>,
+    committed: Settings,
+    draft: Settings,
+    tab: Tab,
+    hover: Option<HoverTarget>,
+    drag: Option<DragState>,
+    flips: HashMap<&'static str, FlipAnim>,
+    geom: LayoutGeom,
+    toast: Option<Toast>,
+    timer_on: bool,
+    tracking_mouse: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<Customizer>> = const { RefCell::new(None) };
+}
+
+impl Customizer {
+    fn ui_colors(&self) -> UiColors {
+        UiColors::for_scheme(self.draft.ui.scheme, self.draft.ui.accent)
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.draft.ui != self.committed.ui
+            || self.draft.theme != self.committed.theme
+            || self.draft.apps.on(FileManager::Everything) != self.committed.apps.on(FileManager::Everything)
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: msg.into(),
+            until: Instant::now() + TOAST_DURATION,
+        });
+        self.ensure_timer();
+    }
+
+    fn ensure_timer(&mut self) {
+        if !self.timer_on && !self.hwnd.0.is_null() {
+            unsafe {
+                SetTimer(self.hwnd, ANIM_TIMER, ANIM_TICK_MS, None);
+            }
+            self.timer_on = true;
+        }
+    }
+
+    fn stop_timer_if_idle(&mut self, now: Instant) {
+        let mut any = false;
+        for anim in self.flips.values_mut() {
+            if anim.tick(now) {
+                any = true;
+            }
+        }
+        if let Some(t) = &self.toast {
+            if now >= t.until {
+                self.toast = None;
+            } else {
+                any = true;
+            }
+        }
+        if !any && self.timer_on && !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, ANIM_TIMER);
+            }
+            self.timer_on = false;
+        }
+    }
+
+    fn invalidate(&self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        }
+    }
+
+    /// Recomputes Tab 1's wireframe geometry and schedules smooth FLIP transitions for any
+    /// toolbar or overflow button whose target slot moved.
+    fn relayout(&mut self, animate: bool) {
+        let now = Instant::now();
+        let g = compute_layout_geom(&self.draft.ui);
+        let dragged_id = match &self.drag {
+            Some(DragState::Button { id, dragging: true, .. }) => Some(*id),
+            _ => None,
         };
-        let placed: Vec<(HWND, (i32, i32, i32, i32))> = with(|s| s.placed.iter().map(|p| (p.hwnd, p.rect)).collect()).unwrap_or_default();
-        for (hwnd, (x, y, w, h)) in placed {
-            let _ = SetWindowPos(hwnd, None, scale(x, dpi), scale(y, dpi), scale(w, dpi), scale(h, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
-            SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
+
+        let mut targets: Vec<(&'static str, RectF)> = Vec::with_capacity(TOOLBAR_IDS.len());
+        targets.extend(g.outer_slots.iter().copied());
+        targets.extend(g.overflow_slots.iter().copied());
+
+        let mut started_anim = false;
+        for (id, target) in targets {
+            if !animate || dragged_id == Some(id) {
+                self.flips.insert(id, FlipAnim::settled(target, now));
+                continue;
+            }
+            match self.flips.get_mut(&id) {
+                Some(existing) => {
+                    if !existing.to.close_to(target) {
+                        let cur = existing.current(now);
+                        existing.from = cur;
+                        existing.to = target;
+                        existing.start = now;
+                        existing.active = true;
+                        started_anim = true;
+                    }
+                }
+                None => {
+                    self.flips.insert(id, FlipAnim::settled(target, now));
+                }
+            }
         }
-        // The pages fill the tab control's display area.
-        let mut r = RECT::default();
-        let _ = GetWindowRect(tab, &mut r);
-        let _ = MapWindowPoints(None, main, std::slice::from_raw_parts_mut(&mut r as *mut RECT as *mut POINT, 2));
-        SendMessageW(tab, TCM_ADJUSTRECT, WPARAM(0), LPARAM(&mut r as *mut RECT as isize));
-        for page in pages {
-            let _ = SetWindowPos(page, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+        self.geom = g;
+        if started_anim {
+            self.ensure_timer();
         }
-        let old = with(|s| std::mem::replace(&mut s.font, font)).unwrap_or_default();
-        if !old.is_invalid() {
-            let _ = DeleteObject(old);
+    }
+
+    fn button_rect_visual(&self, id: &'static str, now: Instant) -> Option<RectF> {
+        self.flips.get(&id).map(|a| a.current(now))
+    }
+
+    fn button_target_rect(&self, id: &'static str) -> Option<(Zone, RectF)> {
+        if let Some((_, r)) = self.geom.outer_slots.iter().find(|(k, _)| *k == id) {
+            return Some((Zone::Outer, *r));
+        }
+        if let Some((_, r)) = self.geom.overflow_slots.iter().find(|(k, _)| *k == id) {
+            return Some((Zone::Overflow, *r));
+        }
+        None
+    }
+
+    fn apply_scheme_live(&mut self, scheme: Scheme) {
+        self.draft.ui.scheme = scheme;
+        self.draft.theme = if scheme.is_dark() { Choice::Dark } else { Choice::Light };
+        theme::title_bar(self.hwnd, scheme.is_dark());
+        self.invalidate();
+    }
+
+    fn reset_defaults(&mut self) {
+        self.draft.ui = UiSettings::default();
+        normalize_toolbar(&mut self.draft.ui);
+        self.draft.theme = Choice::Light;
+        self.draft.apps.set(FileManager::Everything, false);
+        theme::title_bar(self.hwnd, false);
+        self.relayout(true);
+        self.show_toast("已恢复推荐默认配置（点击右下角「保存并生效」后应用）");
+        self.invalidate();
+    }
+
+    fn save_and_close(&mut self) -> WinAction {
+        normalize_toolbar(&mut self.draft.ui);
+        if let Some(path) = &self.path {
+            let mut edits = settings::ui_edits(&self.draft.ui);
+            edits.push(Edit::Set {
+                section: "view",
+                key: "theme",
+                value: format!("\"{}\"", self.draft.theme.name()),
+            });
+            edits.push(Edit::Set {
+                section: "apps",
+                key: "everything",
+                value: self.draft.apps.on(FileManager::Everything).to_string(),
+            });
+            let unlocked = settings::unlocked(edits, &self.locked);
+            if let Err(e) = super::settings_save::locked(|| settings::save_edits(path, &unlocked)) {
+                self.show_toast(format!("保存配置失败：{e}"));
+                self.invalidate();
+                return WinAction::None;
+            }
+        }
+        if let Some(helper) = instance::helper_window() {
+            instance::send(helper, RELOAD_SETTINGS, None);
+        }
+        WinAction::Close
+    }
+
+    fn discard_and_close(&mut self) -> WinAction {
+        WinAction::Close
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layout Geometry Computation (Strict Zero-Scroll 980x680 Logical Grid)
+
+fn topbar_min_rect() -> RectF {
+    RectF::new(LOGICAL_W - 84.0, 4.0, 38.0, 36.0)
+}
+
+fn topbar_close_rect() -> RectF {
+    RectF::new(LOGICAL_W - 44.0, 4.0, 38.0, 36.0)
+}
+
+fn nav_tab_rect(idx: usize) -> RectF {
+    RectF::new(10.0, TOPBAR_H + 14.0 + idx as f32 * 44.0, NAV_W - 20.0, 38.0)
+}
+
+fn nav_reset_rect() -> RectF {
+    RectF::new(12.0, LOGICAL_H - FOOTER_H - 46.0, NAV_W - 24.0, 34.0)
+}
+
+fn footer_discard_rect() -> RectF {
+    RectF::new(LOGICAL_W - 264.0, LOGICAL_H - FOOTER_H + 8.0, 126.0, 32.0)
+}
+
+fn footer_save_rect() -> RectF {
+    RectF::new(LOGICAL_W - 128.0, LOGICAL_H - FOOTER_H + 8.0, 112.0, 32.0)
+}
+
+fn tab1_labels_switch_rect() -> RectF {
+    RectF::new(958.0 - 118.0, 62.0, 118.0, 24.0)
+}
+
+fn tab1_dock_preset_rect(idx: usize) -> RectF {
+    let gap = 10.0;
+    let w = (768.0 - gap * 3.0) / 4.0;
+    RectF::new(190.0 + idx as f32 * (w + gap), 96.0, w, 34.0)
+}
+
+fn tab2_scheme_card_rect(idx: usize) -> RectF {
+    let gap = 12.0;
+    let w = (768.0 - gap * 4.0) / 5.0;
+    RectF::new(190.0 + idx as f32 * (w + gap), 132.0, w, 138.0)
+}
+
+fn tab2_accent_chip_rect(idx: usize) -> RectF {
+    let gap = 12.0;
+    let w = (768.0 - gap * 3.0) / 4.0;
+    RectF::new(190.0 + idx as f32 * (w + gap), 316.0, w, 52.0)
+}
+
+fn tab2_winsize_seg_rect(idx: usize) -> RectF {
+    let inner_x = 190.0 + 6.0;
+    let inner_w = 768.0 - 12.0;
+    let gap = 8.0;
+    let w = (inner_w - gap * 2.0) / 3.0;
+    RectF::new(inner_x + idx as f32 * (w + gap), 426.0, w, 68.0)
+}
+
+fn tab3_row_rect(idx: usize) -> RectF {
+    RectF::new(190.0, 108.0 + idx as f32 * 74.0, 768.0, 74.0)
+}
+
+fn tab3_open_file_btn_rect() -> RectF {
+    RectF::new(958.0 - 122.0, 504.0, 108.0, 30.0)
+}
+
+fn compute_layout_geom(ui: &UiSettings) -> LayoutGeom {
+    let wf = RectF::new(190.0, 140.0, 768.0, 478.0);
+    let wf_topbar = RectF::new(wf.x, wf.y, wf.w, 44.0);
+    let wf_body = RectF::new(wf.x, wf_topbar.bottom(), wf.w, wf.h - wf_topbar.h);
+
+    let toc_w = 144.0;
+    let (toc_rect, stage) = match ui.toc_side {
+        TocSide::Left => (
+            RectF::new(wf_body.x, wf_body.y, toc_w, wf_body.h),
+            RectF::new(wf_body.x + toc_w, wf_body.y, wf_body.w - toc_w, wf_body.h),
+        ),
+        TocSide::Right => (
+            RectF::new(wf_body.right() - toc_w, wf_body.y, toc_w, wf_body.h),
+            RectF::new(wf_body.x, wf_body.y, wf_body.w - toc_w, wf_body.h),
+        ),
+    };
+    let toc_grip = RectF::new(toc_rect.x + 8.0, toc_rect.y + 8.0, toc_rect.w - 16.0, 28.0);
+
+    // Draggable dashed Settings gear button (computed first so TopRight toolbar aligns beside it).
+    let settings_btn = match ui.settings_pos {
+        SettingsPos::BottomLeft => RectF::new(wf.x + 12.0, wf.bottom() - 42.0, 32.0, 32.0),
+        SettingsPos::BottomRight => RectF::new(wf.right() - 44.0, wf.bottom() - 42.0, 32.0, 32.0),
+        SettingsPos::TopRight => RectF::new(wf.right() - 124.0, wf.y + 6.0, 32.0, 32.0),
+    };
+
+    // Paper card centered cleanly inside the stage (nudged when LeftRail or BottomCenter overlaps).
+    let paper_w = 332.0;
+    let paper_h = 316.0;
+    let left_offset = match ui.toolbar_pos {
+        ToolbarPos::LeftRail => if ui.show_labels { 44.0 } else { 26.0 },
+        _ => 0.0,
+    };
+    let top_offset = match ui.toolbar_pos {
+        ToolbarPos::BottomCenter => -16.0,
+        ToolbarPos::TopLeft | ToolbarPos::TopRight | ToolbarPos::LeftRail => 0.0,
+    };
+    let paper = RectF::new(
+        (stage.x + (stage.w - paper_w) * 0.5 + left_offset).clamp(stage.x + 16.0, stage.right() - paper_w - 16.0),
+        (stage.y + (stage.h - paper_h) * 0.5 + top_offset).clamp(stage.y + 18.0, stage.bottom() - paper_h - 18.0),
+        paper_w,
+        paper_h,
+    );
+
+    // Outer toolbar sizing and button slots.
+    let in_topbar = matches!(ui.toolbar_pos, ToolbarPos::TopLeft | ToolbarPos::TopRight);
+    let pad = if in_topbar { 4.0 } else { 6.0 };
+    let gap = if in_topbar { 3.0 } else { 4.0 };
+    let is_vertical = ui.toolbar_pos == ToolbarPos::LeftRail;
+    let mut outer_slots: Vec<(&'static str, RectF)> = Vec::with_capacity(ui.toolbar_outer.len());
+
+    let (toolbar_box, toolbar_grip, more_btn) = if !is_vertical {
+        let btn_w = if ui.show_labels {
+            if in_topbar { 52.0 } else { 58.0 }
+        } else if in_topbar {
+            28.0
+        } else {
+            32.0
+        };
+        let btn_h = if in_topbar { 26.0 } else { 28.0 };
+        let grip_w = if in_topbar { 16.0 } else { 18.0 };
+        let more_w = if in_topbar { 30.0 } else { 34.0 };
+        let n = ui.toolbar_outer.len();
+        let inner_w = grip_w
+            + gap
+            + if n > 0 { n as f32 * btn_w + (n - 1) as f32 * gap + gap } else { 0.0 }
+            + more_w;
+        let bar_w = inner_w + pad * 2.0;
+        let bar_h = btn_h + pad * 2.0;
+        let (bx, by) = match ui.toolbar_pos {
+            ToolbarPos::TopLeft => (
+                wf_topbar.x + 8.0,
+                wf_topbar.y + (wf_topbar.h - bar_h) * 0.5,
+            ),
+            ToolbarPos::TopRight => {
+                let right_anchor = if ui.settings_pos == SettingsPos::TopRight {
+                    settings_btn.x - 8.0
+                } else {
+                    wf_topbar.right() - 94.0
+                };
+                (
+                    (right_anchor - bar_w).max(wf_topbar.x + 150.0),
+                    wf_topbar.y + (wf_topbar.h - bar_h) * 0.5,
+                )
+            }
+            ToolbarPos::BottomCenter => (stage.x + (stage.w - bar_w) * 0.5, stage.bottom() - bar_h - 14.0),
+            ToolbarPos::LeftRail => unreachable!(),
+        };
+        let box_r = RectF::new(bx, by, bar_w, bar_h);
+        let grip_r = RectF::new(bx + pad, by + pad, grip_w, btn_h);
+        let mut cursor_x = grip_r.right() + gap;
+        for raw in &ui.toolbar_outer {
+            if let Some(id) = canonical_id(raw) {
+                outer_slots.push((id, RectF::new(cursor_x, by + pad, btn_w, btn_h)));
+                cursor_x += btn_w + gap;
+            }
+        }
+        let more_r = RectF::new(cursor_x, by + pad, more_w, btn_h);
+        (box_r, grip_r, more_r)
+    } else {
+        let btn_w = if ui.show_labels { 66.0 } else { 32.0 };
+        let btn_h = 28.0;
+        let grip_h = 18.0;
+        let more_h = 28.0;
+        let n = ui.toolbar_outer.len();
+        let inner_h = grip_h
+            + gap
+            + if n > 0 { n as f32 * btn_h + (n - 1) as f32 * gap + gap } else { 0.0 }
+            + more_h;
+        let bar_w = btn_w + pad * 2.0;
+        let bar_h = inner_h + pad * 2.0;
+        let bx = stage.x + 12.0;
+        let by = stage.y + 12.0;
+        let box_r = RectF::new(bx, by, bar_w, bar_h);
+        let grip_r = RectF::new(bx + pad, by + pad, btn_w, grip_h);
+        let mut cursor_y = grip_r.bottom() + gap;
+        for raw in &ui.toolbar_outer {
+            if let Some(id) = canonical_id(raw) {
+                outer_slots.push((id, RectF::new(bx + pad, cursor_y, btn_w, btn_h)));
+                cursor_y += btn_h + gap;
+            }
+        }
+        let more_r = RectF::new(bx + pad, cursor_y, btn_w, more_h);
+        (box_r, grip_r, more_r)
+    };
+
+    // Always-expanded `···` Overflow Menu anchored dynamically right beside `more_btn`.
+    let menu_w = 136.0;
+    let menu_header_h = 24.0;
+    let item_h = 28.0;
+    let item_gap = 3.0;
+    let menu_pad = 6.0;
+    let n_over = ui.toolbar_overflow.len();
+    let list_h = if n_over > 0 {
+        n_over as f32 * item_h + (n_over - 1) as f32 * item_gap
+    } else {
+        36.0
+    };
+    let menu_h = menu_header_h + list_h + menu_pad * 2.0;
+
+    let (mx, my) = match ui.toolbar_pos {
+        ToolbarPos::TopLeft => (
+            more_btn.x.clamp(wf.x + 10.0, wf.right() - menu_w - 10.0),
+            (wf_topbar.bottom() + 8.0).min(stage.bottom() - menu_h - 10.0),
+        ),
+        ToolbarPos::TopRight => (
+            (more_btn.right() - menu_w).clamp(wf.x + 10.0, wf.right() - menu_w - 10.0),
+            (wf_topbar.bottom() + 8.0).min(stage.bottom() - menu_h - 10.0),
+        ),
+        ToolbarPos::LeftRail => (
+            (more_btn.right() + 8.0).min(stage.right() - menu_w - 10.0),
+            (more_btn.bottom() - menu_h).clamp(stage.y + 10.0, stage.bottom() - menu_h - 10.0),
+        ),
+        ToolbarPos::BottomCenter => (
+            (more_btn.right() - menu_w).clamp(stage.x + 10.0, stage.right() - menu_w - 10.0),
+            (more_btn.y - menu_h - 6.0).max(stage.y + 10.0),
+        ),
+    };
+    let overflow_box = RectF::new(mx, my, menu_w, menu_h);
+    let mut overflow_slots = Vec::with_capacity(n_over);
+    let mut oy = overflow_box.y + menu_header_h + menu_pad * 0.5;
+    for raw in &ui.toolbar_overflow {
+        if let Some(id) = canonical_id(raw) {
+            overflow_slots.push((id, RectF::new(overflow_box.x + menu_pad, oy, menu_w - menu_pad * 2.0, item_h)));
+            oy += item_h + item_gap;
+        }
+    }
+
+    LayoutGeom {
+        wireframe: wf,
+        wf_topbar,
+        wf_body,
+        toc_rect,
+        toc_grip,
+        stage,
+        paper,
+        toolbar_box,
+        toolbar_grip,
+        more_btn,
+        overflow_box,
+        settings_btn,
+        outer_slots,
+        overflow_slots,
+    }
+}
+
+/// Drop zone rectangles for Toolbar magnetic region drag.
+fn toolbar_drop_zones(wf_topbar: RectF, stage: RectF) -> [(ToolbarPos, RectF, &'static str); 4] {
+    [
+        (ToolbarPos::TopLeft, RectF::new(wf_topbar.x + 6.0, wf_topbar.y + 4.0, 214.0, wf_topbar.h - 8.0), "停靠左上方"),
+        (ToolbarPos::TopRight, RectF::new(wf_topbar.right() - 310.0, wf_topbar.y + 4.0, 214.0, wf_topbar.h - 8.0), "停靠右上方"),
+        (ToolbarPos::LeftRail, RectF::new(stage.x + 12.0, stage.y + 18.0, 74.0, 290.0), "左竖排"),
+        (
+            ToolbarPos::BottomCenter,
+            RectF::new(stage.x + (stage.w - 260.0) * 0.5, stage.bottom() - 56.0, 260.0, 44.0),
+            "底部居中悬浮",
+        ),
+    ]
+}
+
+/// Drop zone rectangles for Outline Sidebar magnetic region drag.
+fn toc_drop_zones(wf_body: RectF) -> [(TocSide, RectF, &'static str); 2] {
+    [
+        (TocSide::Left, RectF::new(wf_body.x + 8.0, wf_body.y + 8.0, 136.0, wf_body.h - 16.0), "大纲放左侧"),
+        (TocSide::Right, RectF::new(wf_body.right() - 144.0, wf_body.y + 8.0, 136.0, wf_body.h - 16.0), "大纲放右侧"),
+    ]
+}
+
+/// Drop zone rectangles for Settings Gear magnetic region drag.
+fn settings_drop_zones(wf: RectF) -> [(SettingsPos, RectF, &'static str); 3] {
+    [
+        (SettingsPos::BottomLeft, RectF::new(wf.x + 10.0, wf.bottom() - 48.0, 96.0, 38.0), "左下角"),
+        (SettingsPos::BottomRight, RectF::new(wf.right() - 106.0, wf.bottom() - 48.0, 96.0, 38.0), "右下角"),
+        (SettingsPos::TopRight, RectF::new(wf.right() - 196.0, wf.y + 4.0, 102.0, 34.0), "顶栏右侧"),
+    ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing Primitives
+
+fn s_px(v: f32, scale: f32) -> i32 {
+    (v * scale).round() as i32
+}
+
+fn draw_text(
+    frame: &mut Frame,
+    r: RectF,
+    scale: f32,
+    text: &str,
+    size_pt: f32,
+    color: Color,
+    bold: bool,
+    align: Align,
+) {
+    let style = TextStyle {
+        size: (size_pt * scale).round().max(10.0) as i32,
+        family: Family::Sans,
+        bold,
+        color,
+        align,
+        ..TextStyle::default()
+    };
+    let pr = r.to_px(scale);
+    // Vertically center text inside `pr` using approximate cap/line height.
+    let line_h = (size_pt * 1.25 * scale).round() as i32;
+    let ty = pr.y + ((pr.h - line_h) / 2).max(0);
+    frame.text(Rect::new(pr.x, ty, pr.w, pr.h.max(line_h)), text, style);
+}
+
+fn draw_rbox(
+    frame: &mut Frame,
+    r: RectF,
+    scale: f32,
+    radius: f32,
+    fill: Option<Color>,
+    border: Option<(Color, f32, Dash)>,
+) {
+    let border = border.map(|(c, w, d)| (c, (w * scale).max(1.0), d));
+    rounded_box(frame, r.to_px(scale), radius * scale, fill, border);
+}
+
+fn draw_circle(frame: &mut Frame, cx: f32, cy: f32, radius: f32, scale: f32, fill: Color) {
+    let d = radius * 2.0;
+    let r = RectF::new(cx - radius, cy - radius, d, d);
+    draw_rbox(frame, r, scale, radius, Some(fill), None);
+}
+
+fn draw_toggle(frame: &mut Frame, r: RectF, scale: f32, on: bool, ui: &UiColors) {
+    let track_fill = if on { ui.accent } else { ui.border_strong };
+    draw_rbox(frame, r, scale, r.h * 0.5, Some(track_fill), None);
+    let knob_d = r.h - 4.0;
+    let knob_x = if on { r.right() - knob_d - 2.0 } else { r.x + 2.0 };
+    let knob_color = if on { ui.accent_fg } else { Color::WHITE };
+    draw_rbox(
+        frame,
+        RectF::new(knob_x, r.y + 2.0, knob_d, knob_d),
+        scale,
+        knob_d * 0.5,
+        Some(knob_color),
+        None,
+    );
+}
+
+fn draw_mini_dock_icon(frame: &mut Frame, r: RectF, scale: f32, pos: ToolbarPos, active: bool, ui: &UiColors) {
+    let bg = if active { ui.win_bg } else { ui.surface };
+    let stroke = if active { ui.accent } else { ui.text_muted };
+    draw_rbox(frame, r, scale, 3.0, Some(bg), Some((stroke, 1.0, Dash::Solid)));
+    let bar = match pos {
+        ToolbarPos::TopLeft => RectF::new(r.x + 2.5, r.y + 2.5, r.w * 0.52, 3.2),
+        ToolbarPos::TopRight => RectF::new(r.right() - r.w * 0.52 - 2.5, r.y + 2.5, r.w * 0.52, 3.2),
+        ToolbarPos::LeftRail => RectF::new(r.x + 2.5, r.y + 2.5, 3.4, r.h - 5.0),
+        ToolbarPos::BottomCenter => RectF::new(r.x + r.w * 0.22, r.bottom() - 5.7, r.w * 0.56, 3.2),
+    };
+    let bar_color = if active { ui.accent } else { ui.text_2 };
+    draw_rbox(frame, bar, scale, 1.5, Some(bar_color), None);
+}
+
+fn draw_checkmark(frame: &mut Frame, r: RectF, scale: f32, color: Color) {
+    let pr = r.to_px(scale);
+    let w = pr.w as f32;
+    let h = pr.h as f32;
+    let segs = vec![
+        Seg::Move(w * 0.24, h * 0.52),
+        Seg::Line(w * 0.43, h * 0.72),
+        Seg::Line(w * 0.78, h * 0.30),
+    ];
+    let vec = Vector {
+        segs,
+        fill: None,
+        pen: Some(Pen { color, width: (1.6 * scale).max(1.2), dash: Dash::Solid }),
+    };
+    frame.shape(pr, Arc::new(vec));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame Builder
+
+impl Customizer {
+    fn build_frame(&self, client_w: i32, client_h: i32) -> Frame {
+        let now = Instant::now();
+        let ui = self.ui_colors();
+        let sc = self.scale;
+        let mut frame = Frame::new(
+            ui.win_bg,
+            Size { width: client_w, height: client_h },
+            Steps { line_x: 1, line_y: 1, page_y: 1, wheel_y: 1 },
+        );
+
+        self.paint_topbar(&mut frame, &ui, sc);
+        self.paint_nav(&mut frame, &ui, sc);
+        self.paint_footer(&mut frame, &ui, sc);
+
+        match self.tab {
+            Tab::Layout => self.paint_tab_layout(&mut frame, &ui, sc, now),
+            Tab::Appearance => self.paint_tab_appearance(&mut frame, &ui, sc),
+            Tab::Preview => self.paint_tab_preview(&mut frame, &ui, sc),
+        }
+
+        // Crisp 1px outer border around entire borderless window.
+        let outer = Rect::new(0, 0, client_w, client_h);
+        rounded_box(&mut frame, outer, 0.0, None, Some((ui.border_strong, 1.0, Dash::Solid)));
+
+        // Floating toast overlay if active.
+        if let Some(toast) = &self.toast {
+            if now < toast.until {
+                let text_style = TextStyle::sized((12.0 * sc).round() as i32);
+                let tw = (self.gdi.text_width(&toast.text, &text_style) as f32 / sc).clamp(180.0, 560.0);
+                let pill_w = tw + 30.0;
+                let pill_h = 30.0;
+                let tr = RectF::new(190.0 + (768.0 - pill_w) * 0.5, LOGICAL_H - FOOTER_H - pill_h - 14.0, pill_w, pill_h);
+                draw_rbox(&mut frame, tr, sc, 15.0, Some(ui.tip_bg), None);
+                draw_text(&mut frame, tr, sc, &toast.text, 12.0, ui.tip_text, false, Align::Center);
+            }
+        }
+
+        frame
+    }
+
+    fn paint_topbar(&self, frame: &mut Frame, ui: &UiColors, sc: f32) {
+        let bar = RectF::new(0.0, 0.0, LOGICAL_W, TOPBAR_H);
+        frame.fill(bar.to_px(sc), ui.bar_bg);
+        frame.fill(RectF::new(0.0, TOPBAR_H - 1.0, LOGICAL_W, 1.0).to_px(sc), ui.border);
+
+        // Gear icon + Title.
+        ui_icons::draw(frame, RectF::new(16.0, 13.0, 18.0, 18.0).to_px(sc), UiIcon::Gear, ui.accent, 1.4 * sc);
+        draw_text(
+            frame,
+            RectF::new(40.0, 0.0, 210.0, TOPBAR_H),
+            sc,
+            "QView 设置与自定义布局",
+            14.0,
+            ui.text,
+            true,
+            Align::Left,
+        );
+
+        // Draft mode pill badge.
+        let dirty = self.is_dirty();
+        let pill_bg = if dirty {
+            if ui.dark { Color::hex(0x3B2E14) } else { Color::hex(0xFEF3C7) }
+        } else {
+            ui.surface
+        };
+        let pill_fg = if dirty {
+            if ui.dark { Color::hex(0xF59E0B) } else { Color::hex(0xB45309) }
+        } else {
+            ui.text_muted
+        };
+        let badge = RectF::new(220.0, 11.0, 138.0, 22.0);
+        draw_rbox(frame, badge, sc, 11.0, Some(pill_bg), None);
+        draw_text(frame, badge, sc, "草稿模式 · 保存后生效", 11.0, pill_fg, false, Align::Center);
+
+        // Minimize & Close buttons.
+        let min_r = topbar_min_rect();
+        if self.hover == Some(HoverTarget::Minimize) {
+            draw_rbox(frame, min_r, sc, 6.0, Some(ui.surface_hover), None);
+        }
+        ui_icons::draw(
+            frame,
+            RectF::new(min_r.cx() - 7.0, min_r.cy() - 7.0, 14.0, 14.0).to_px(sc),
+            UiIcon::Minimize,
+            ui.text_2,
+            1.3 * sc,
+        );
+
+        let close_r = topbar_close_rect();
+        let close_hot = self.hover == Some(HoverTarget::Close);
+        if close_hot {
+            draw_rbox(frame, close_r, sc, 6.0, Some(ui.danger_hover), None);
+        }
+        ui_icons::draw(
+            frame,
+            RectF::new(close_r.cx() - 7.0, close_r.cy() - 7.0, 14.0, 14.0).to_px(sc),
+            UiIcon::Close,
+            if close_hot { Color::WHITE } else { ui.text_2 },
+            1.3 * sc,
+        );
+    }
+
+    fn paint_nav(&self, frame: &mut Frame, ui: &UiColors, sc: f32) {
+        let nav = RectF::new(0.0, TOPBAR_H, NAV_W, LOGICAL_H - TOPBAR_H - FOOTER_H);
+        frame.fill(nav.to_px(sc), ui.toc_bg);
+        frame.fill(RectF::new(NAV_W - 1.0, TOPBAR_H, 1.0, nav.h).to_px(sc), ui.border);
+
+        let tabs = [
+            (Tab::Layout, UiIcon::Layout, "自定义布局"),
+            (Tab::Appearance, UiIcon::Theme, "外观与尺寸"),
+            (Tab::Preview, UiIcon::DocMode, "预览与格式"),
+        ];
+        for (i, (tab, icon, label)) in tabs.into_iter().enumerate() {
+            let r = nav_tab_rect(i);
+            let active = self.tab == tab;
+            let hovered = self.hover == Some(HoverTarget::NavTab(tab));
+            if active {
+                draw_rbox(frame, r, sc, 8.0, Some(ui.accent_soft), None);
+                draw_rbox(
+                    frame,
+                    RectF::new(r.x, r.y + 8.0, 3.0, r.h - 16.0),
+                    sc,
+                    1.5,
+                    Some(ui.accent),
+                    None,
+                );
+            } else if hovered {
+                draw_rbox(frame, r, sc, 8.0, Some(ui.surface_hover), None);
+            }
+            let fg = if active { ui.text } else { ui.text_2 };
+            let ic = if active { ui.accent } else { ui.text_muted };
+            ui_icons::draw(frame, RectF::new(r.x + 12.0, r.cy() - 8.5, 17.0, 17.0).to_px(sc), icon, ic, 1.35 * sc);
+            draw_text(
+                frame,
+                RectF::new(r.x + 36.0, r.y, r.w - 42.0, r.h),
+                sc,
+                label,
+                13.0,
+                fg,
+                active,
+                Align::Left,
+            );
+        }
+
+        // Bottom Reset Defaults button.
+        let rr = nav_reset_rect();
+        let reset_hot = self.hover == Some(HoverTarget::ResetDefaults);
+        draw_rbox(
+            frame,
+            rr,
+            sc,
+            7.0,
+            Some(if reset_hot { ui.surface_hover } else { ui.win_bg }),
+            Some((ui.border_strong, 1.0, Dash::Solid)),
+        );
+        ui_icons::draw(
+            frame,
+            RectF::new(rr.x + 16.0, rr.cy() - 7.0, 14.0, 14.0).to_px(sc),
+            UiIcon::Reload,
+            ui.text_2,
+            1.25 * sc,
+        );
+        draw_text(
+            frame,
+            RectF::new(rr.x + 34.0, rr.y, rr.w - 40.0, rr.h),
+            sc,
+            "恢复推荐默认",
+            12.0,
+            ui.text_2,
+            false,
+            Align::Left,
+        );
+    }
+
+    fn paint_footer(&self, frame: &mut Frame, ui: &UiColors, sc: f32) {
+        let fy = LOGICAL_H - FOOTER_H;
+        frame.fill(RectF::new(0.0, fy, LOGICAL_W, FOOTER_H).to_px(sc), ui.bar_bg);
+        frame.fill(RectF::new(0.0, fy, LOGICAL_W, 1.0).to_px(sc), ui.border);
+
+        let dirty = self.is_dirty();
+        let dot_color = if dirty { Color::hex(0xD97706) } else { ui.text_muted };
+        draw_circle(frame, 22.0, fy + FOOTER_H * 0.5, 4.0, sc, dot_color);
+        let status = if dirty {
+            "有未保存的改动，点击右侧「保存并生效」后应用到主窗口"
+        } else {
+            "当前草稿与生效配置一致"
+        };
+        draw_text(
+            frame,
+            RectF::new(34.0, fy, 640.0, FOOTER_H),
+            sc,
+            status,
+            12.0,
+            if dirty { ui.text } else { ui.text_muted },
+            false,
+            Align::Left,
+        );
+
+        let discard_r = footer_discard_rect();
+        let discard_hot = self.hover == Some(HoverTarget::Discard);
+        draw_rbox(
+            frame,
+            discard_r,
+            sc,
+            7.0,
+            Some(if discard_hot { ui.surface_hover } else { ui.surface }),
+            Some((ui.border_strong, 1.0, Dash::Solid)),
+        );
+        draw_text(frame, discard_r, sc, "返回 / 放弃修改", 12.0, ui.text, false, Align::Center);
+
+        let save_r = footer_save_rect();
+        let save_hot = self.hover == Some(HoverTarget::Save);
+        let save_bg = if save_hot {
+            mix(ui.accent, if ui.dark { Color::WHITE } else { Color::BLACK }, 0.12)
+        } else {
+            ui.accent
+        };
+        draw_rbox(frame, save_r, sc, 7.0, Some(save_bg), None);
+        draw_text(frame, save_r, sc, "保存并生效", 12.5, ui.accent_fg, true, Align::Center);
+    }
+
+    fn paint_tab_layout(&self, frame: &mut Frame, ui: &UiColors, sc: f32, now: Instant) {
+        // Header row (y: 58..90).
+        draw_text(frame, RectF::new(190.0, 58.0, 120.0, 30.0), sc, "自定义布局", 15.0, ui.text, true, Align::Left);
+        draw_text(
+            frame,
+            RectF::new(280.0, 60.0, 460.0, 28.0),
+            sc,
+            "拖拽图标实时挤压排序或进出「更多」菜单，拖拽握把切换停靠区",
+            11.5,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+
+        // Outer count pill (`外显 X/6`).
+        let count_pill = RectF::new(756.0, 62.0, 72.0, 24.0);
+        let outer_n = self.draft.ui.toolbar_outer.len();
+        draw_rbox(frame, count_pill, sc, 12.0, Some(ui.accent_soft), None);
+        draw_text(
+            frame,
+            count_pill,
+            sc,
+            &format!("外显 {outer_n}/{MAX_OUTER_BUTTONS}"),
+            11.5,
+            ui.accent,
+            true,
+            Align::Center,
+        );
+
+        // Inline `图标带文字` toggle switch.
+        let sw_hit = tab1_labels_switch_rect();
+        if self.hover == Some(HoverTarget::ToggleLabels) {
+            draw_rbox(frame, sw_hit.inflate(2.0), sc, 6.0, Some(ui.surface_hover), None);
+        }
+        draw_text(
+            frame,
+            RectF::new(sw_hit.x + 2.0, sw_hit.y, 74.0, sw_hit.h),
+            sc,
+            "图标带文字",
+            12.0,
+            ui.text_2,
+            false,
+            Align::Left,
+        );
+        draw_toggle(
+            frame,
+            RectF::new(sw_hit.right() - 38.0, sw_hit.y + 2.0, 36.0, 20.0),
+            sc,
+            self.draft.ui.show_labels,
+            ui,
+        );
+
+        // Dock quick-switcher strip (y: 96..130).
+        let docks = [
+            (ToolbarPos::TopLeft, "左上方"),
+            (ToolbarPos::LeftRail, "左竖排"),
+            (ToolbarPos::TopRight, "右上方"),
+            (ToolbarPos::BottomCenter, "底部居中"),
+        ];
+        for (i, (pos, label)) in docks.into_iter().enumerate() {
+            let r = tab1_dock_preset_rect(i);
+            let active = self.draft.ui.toolbar_pos == pos;
+            let hovered = self.hover == Some(HoverTarget::DockPreset(pos));
+            let fill = if active {
+                ui.accent_soft
+            } else if hovered {
+                ui.surface_hover
+            } else {
+                ui.bar_bg
+            };
+            let border = if active {
+                (ui.accent, 1.5, Dash::Solid)
+            } else {
+                (ui.border_strong, 1.0, Dash::Solid)
+            };
+            draw_rbox(frame, r, sc, 8.0, Some(fill), Some(border));
+            draw_mini_dock_icon(frame, RectF::new(r.x + 48.0, r.cy() - 7.5, 22.0, 15.0), sc, pos, active, ui);
+            draw_text(
+                frame,
+                RectF::new(r.x + 78.0, r.y, r.w - 86.0, r.h),
+                sc,
+                label,
+                12.5,
+                if active { ui.text } else { ui.text_2 },
+                active,
+                Align::Left,
+            );
+        }
+
+        // Hero Whole-Window Neutral Gray/Charcoal Skeleton Wireframe.
+        let g = &self.geom;
+        // Subtle outer wireframe shadow + rounded container.
+        draw_rbox(frame, RectF::new(g.wireframe.x + 1.0, g.wireframe.y + 2.0, g.wireframe.w, g.wireframe.h), sc, 10.0, Some(ui.paper_shadow), None);
+        draw_rbox(frame, g.wireframe, sc, 10.0, Some(ui.stage_bg), Some((ui.border_strong, 1.5, Dash::Solid)));
+
+        // Wireframe Topbar (42px).
+        let top = g.wf_topbar;
+        let top_inner = RectF::new(top.x + 1.0, top.y + 1.0, top.w - 2.0, top.h - 1.0);
+        draw_rbox(frame, top_inner, sc, 9.0, Some(ui.bar_bg), None);
+        // Square off bottom corners of wireframe topbar cleanly.
+        frame.fill(RectF::new(top.x + 1.0, top.bottom() - 10.0, top.w - 2.0, 10.0).to_px(sc), ui.bar_bg);
+        frame.fill(RectF::new(top.x + 1.0, top.bottom() - 1.0, top.w - 2.0, 1.0).to_px(sc), ui.border);
+
+        // Neutral gray dot + dark charcoal title bar + light gray meta bar (ZERO fake MD text/icon),
+        // positioned cleanly beside the in-topbar toolbar when docked TopLeft or TopRight.
+        let charcoal = mix(ui.text_2, ui.skel_strong, 0.35);
+        let title_start = match self.draft.ui.toolbar_pos {
+            ToolbarPos::TopLeft => g.toolbar_box.right() + 14.0,
+            _ => top.x + 16.0,
+        };
+        let title_limit = match self.draft.ui.toolbar_pos {
+            ToolbarPos::TopRight => g.toolbar_box.x - 12.0,
+            _ => {
+                if self.draft.ui.settings_pos == SettingsPos::TopRight {
+                    g.settings_btn.x - 14.0
+                } else {
+                    top.right() - 96.0
+                }
+            }
+        };
+        let avail = (title_limit - title_start).max(0.0);
+        if avail >= 36.0 {
+            draw_circle(frame, title_start + 5.0, top.cy(), 5.0, sc, ui.skel_strong);
+            let title_w = (avail - 18.0).min(118.0);
+            if title_w >= 24.0 {
+                draw_rbox(frame, RectF::new(title_start + 18.0, top.cy() - 4.5, title_w, 9.0), sc, 4.5, Some(charcoal), None);
+            }
+            let meta_avail = avail - 18.0 - title_w - 10.0;
+            if meta_avail >= 24.0 {
+                let meta_w = meta_avail.min(68.0);
+                draw_rbox(frame, RectF::new(title_start + 18.0 + title_w + 10.0, top.cy() - 3.5, meta_w, 7.0), sc, 3.5, Some(ui.skel_mid), None);
+            }
+        }
+
+        // Wireframe topbar `- □ ×` window control skeletons.
+        for (idx, icon) in [UiIcon::Minimize, UiIcon::Maximize, UiIcon::Close].into_iter().enumerate() {
+            let cx = top.right() - 84.0 + idx as f32 * 26.0;
+            ui_icons::draw(frame, RectF::new(cx, top.cy() - 6.0, 12.0, 12.0).to_px(sc), icon, ui.text_muted, 1.15 * sc);
+        }
+
+        // Wireframe Outline Sidebar (144px, docks Left or Right).
+        let toc = g.toc_rect;
+        let toc_inner = RectF::new(toc.x + 1.0, toc.y, toc.w - 1.0, toc.h - 1.0);
+        frame.fill(toc_inner.to_px(sc), ui.toc_bg);
+        let div_x = if self.draft.ui.toc_side == TocSide::Left { toc.right() - 1.0 } else { toc.x };
+        frame.fill(RectF::new(div_x, toc.y, 1.0, toc.h - 1.0).to_px(sc), ui.border);
+
+        // Draggable Outline Sidebar Header (`⋮⋮ 大纲栏（可拖）`).
+        let toc_hot = self.hover == Some(HoverTarget::TocGrip);
+        draw_rbox(
+            frame,
+            g.toc_grip,
+            sc,
+            6.0,
+            Some(if toc_hot { ui.surface_hover } else { ui.surface }),
+            Some((if toc_hot { ui.accent } else { ui.border_strong }, 1.0, Dash::Dash)),
+        );
+        ui_icons::draw(
+            frame,
+            RectF::new(g.toc_grip.x + 5.0, g.toc_grip.cy() - 6.5, 13.0, 13.0).to_px(sc),
+            UiIcon::GripV,
+            ui.text_muted,
+            1.1 * sc,
+        );
+        draw_text(
+            frame,
+            RectF::new(g.toc_grip.x + 20.0, g.toc_grip.y, g.toc_grip.w - 22.0, g.toc_grip.h),
+            sc,
+            "大纲栏（可拖）",
+            11.0,
+            ui.text_2,
+            false,
+            Align::Left,
+        );
+
+        // 1 highlighted dark bar + 5 subtle gray bars inside Outline Sidebar.
+        let active_item = RectF::new(toc.x + 10.0, toc.y + 46.0, toc.w - 20.0, 26.0);
+        draw_rbox(frame, active_item, sc, 6.0, Some(ui.accent_soft), None);
+        draw_rbox(frame, RectF::new(active_item.x, active_item.y + 5.0, 3.0, active_item.h - 10.0), sc, 1.5, Some(ui.accent), None);
+        draw_rbox(frame, RectF::new(active_item.x + 12.0, active_item.cy() - 4.0, 74.0, 8.0), sc, 4.0, Some(charcoal), None);
+
+        let skel_rows: [(f32, f32); 5] = [(10.0, 86.0), (20.0, 70.0), (20.0, 62.0), (10.0, 92.0), (20.0, 56.0)];
+        for (i, (indent, w)) in skel_rows.into_iter().enumerate() {
+            let y = toc.y + 84.0 + i as f32 * 26.0;
+            let bar_col = if indent <= 12.0 { ui.skel_strong } else { ui.skel_mid };
+            draw_rbox(frame, RectF::new(toc.x + 10.0 + indent, y, w, 7.0), sc, 3.5, Some(bar_col), None);
+        }
+
+        // Wireframe Centered Paper Card (ONLY abstract neutral dark/gray skeleton bars + subtle table block).
+        let p = g.paper;
+        draw_rbox(frame, RectF::new(p.x + 2.0, p.y + 3.0, p.w, p.h), sc, 7.0, Some(ui.paper_shadow), None);
+        draw_rbox(frame, p, sc, 7.0, Some(ui.paper_bg), Some((ui.border, 1.0, Dash::Solid)));
+        let p_dark = if ui.dark { Color::hex(0x6E6E6E) } else { Color::hex(0x4B5563) };
+        let p_mid = if ui.dark { Color::hex(0xA6A6A6) } else { Color::hex(0xCBD2D9) };
+        let p_soft = if ui.dark { Color::hex(0xC2C2C2) } else { Color::hex(0xE2E7EC) };
+        let p_tbl_bg = if ui.dark { Color::hex(0xDFDFDF) } else { Color::hex(0xF4F6F8) };
+        let p_tbl_hd = if ui.dark { Color::hex(0xCCCCCC) } else { Color::hex(0xE7EBF0) };
+        let p_tbl_ln = if ui.dark { Color::hex(0xBDBDBD) } else { Color::hex(0xDCE1E8) };
+
+        let px = p.x + 26.0;
+        let pw = p.w - 52.0;
+        draw_rbox(frame, RectF::new(px, p.y + 24.0, pw * 0.56, 11.0), sc, 5.0, Some(p_dark), None);
+        draw_rbox(frame, RectF::new(px, p.y + 43.0, pw * 0.34, 7.0), sc, 3.5, Some(p_mid), None);
+        frame.fill(RectF::new(px, p.y + 60.0, pw, 1.0).to_px(sc), p_tbl_ln);
+
+        // Paragraph 1 skeleton lines.
+        draw_rbox(frame, RectF::new(px, p.y + 74.0, pw * 0.94, 7.0), sc, 3.5, Some(p_mid), None);
+        draw_rbox(frame, RectF::new(px, p.y + 89.0, pw * 0.86, 7.0), sc, 3.5, Some(p_soft), None);
+        draw_rbox(frame, RectF::new(px, p.y + 104.0, pw * 0.62, 7.0), sc, 3.5, Some(p_soft), None);
+
+        // Subtle table block.
+        let tbl = RectF::new(px, p.y + 124.0, pw, 86.0);
+        draw_rbox(frame, tbl, sc, 6.0, Some(p_tbl_bg), Some((p_tbl_ln, 1.0, Dash::Solid)));
+        draw_rbox(frame, RectF::new(tbl.x + 1.0, tbl.y + 1.0, tbl.w - 2.0, 22.0), sc, 5.0, Some(p_tbl_hd), None);
+        frame.fill(RectF::new(tbl.x + 1.0, tbl.y + 23.0, tbl.w - 2.0, 1.0).to_px(sc), p_tbl_ln);
+        frame.fill(RectF::new(tbl.x + 1.0, tbl.y + 44.0, tbl.w - 2.0, 1.0).to_px(sc), p_tbl_ln);
+        frame.fill(RectF::new(tbl.x + 1.0, tbl.y + 65.0, tbl.w - 2.0, 1.0).to_px(sc), p_tbl_ln);
+        let c1 = tbl.x + tbl.w * 0.34;
+        let c2 = tbl.x + tbl.w * 0.68;
+        frame.fill(RectF::new(c1, tbl.y + 1.0, 1.0, tbl.h - 2.0).to_px(sc), p_tbl_ln);
+        frame.fill(RectF::new(c2, tbl.y + 1.0, 1.0, tbl.h - 2.0).to_px(sc), p_tbl_ln);
+        for row in 0..4 {
+            let ry = tbl.y + 8.0 + row as f32 * 21.0;
+            let col = if row == 0 { p_dark } else { p_mid };
+            draw_rbox(frame, RectF::new(tbl.x + 10.0, ry, 52.0, 5.5), sc, 2.5, Some(col), None);
+            draw_rbox(frame, RectF::new(c1 + 10.0, ry, 46.0, 5.5), sc, 2.5, Some(col), None);
+            draw_rbox(frame, RectF::new(c2 + 10.0, ry, 40.0, 5.5), sc, 2.5, Some(col), None);
+        }
+
+        // Paragraph 2 skeleton lines.
+        draw_rbox(frame, RectF::new(px, p.y + 226.0, pw * 0.90, 7.0), sc, 3.5, Some(p_mid), None);
+        draw_rbox(frame, RectF::new(px, p.y + 241.0, pw * 0.96, 7.0), sc, 3.5, Some(p_soft), None);
+        draw_rbox(frame, RectF::new(px, p.y + 256.0, pw * 0.72, 7.0), sc, 3.5, Some(p_soft), None);
+        draw_rbox(frame, RectF::new(px, p.y + 278.0, pw * 0.44, 7.0), sc, 3.5, Some(p_mid), None);
+
+        // Live Toolbar Container.
+        let tb = g.toolbar_box;
+        draw_rbox(frame, RectF::new(tb.x + 1.0, tb.y + 2.0, tb.w, tb.h), sc, 9.0, Some(ui.paper_shadow), None);
+        draw_rbox(frame, tb, sc, 9.0, Some(ui.popover_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
+
+        // Toolbar Grab Handle (`⋮⋮`).
+        let grip_hot = self.hover == Some(HoverTarget::ToolbarGrip);
+        if grip_hot {
+            draw_rbox(frame, g.toolbar_grip, sc, 5.0, Some(ui.surface_hover), None);
+        }
+        let grip_icon = if self.draft.ui.toolbar_pos == ToolbarPos::LeftRail {
+            UiIcon::GripH
+        } else {
+            UiIcon::GripV
+        };
+        ui_icons::draw(
+            frame,
+            RectF::new(g.toolbar_grip.cx() - 7.0, g.toolbar_grip.cy() - 7.0, 14.0, 14.0).to_px(sc),
+            grip_icon,
+            if grip_hot { ui.accent } else { ui.text_muted },
+            1.15 * sc,
+        );
+
+        // `···` Overflow trigger badge (active look because overflow menu is always expanded).
+        draw_rbox(frame, g.more_btn, sc, 6.0, Some(ui.accent_soft), Some((ui.accent, 1.0, Dash::Solid)));
+        ui_icons::draw(
+            frame,
+            RectF::new(g.more_btn.cx() - 7.5, g.more_btn.cy() - 7.5, 15.0, 15.0).to_px(sc),
+            UiIcon::More,
+            ui.accent,
+            1.2 * sc,
+        );
+
+        // Always-Expanded `···` Overflow Menu container.
+        let ob = g.overflow_box;
+        draw_rbox(frame, RectF::new(ob.x + 1.0, ob.y + 2.0, ob.w, ob.h), sc, 9.0, Some(ui.paper_shadow), None);
+        draw_rbox(frame, ob, sc, 9.0, Some(ui.popover_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
+        draw_text(
+            frame,
+            RectF::new(ob.x + 8.0, ob.y + 3.0, ob.w - 16.0, 20.0),
+            sc,
+            "更多菜单（可拖入/拖出）",
+            10.5,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+        if g.overflow_slots.is_empty() {
+            let empty_r = RectF::new(ob.x + 8.0, ob.y + 26.0, ob.w - 16.0, 30.0);
+            draw_rbox(frame, empty_r, sc, 6.0, Some(ui.surface), Some((ui.border_strong, 1.0, Dash::Dash)));
+            draw_text(frame, empty_r, sc, "拖到此处收纳", 11.0, ui.text_muted, false, Align::Center);
+        }
+
+        // Render outer & overflow buttons (using live FLIP positions; dragged slot shows dashed placeholder).
+        let dragged_btn = match &self.drag {
+            Some(DragState::Button { id, dragging: true, .. }) => Some(*id),
+            _ => None,
+        };
+
+        for &(id, slot) in &g.outer_slots {
+            if dragged_btn == Some(id) {
+                draw_rbox(frame, slot, sc, 6.0, Some(ui.accent_soft), Some((ui.accent, 1.4, Dash::Dash)));
+            } else {
+                let r = self.button_rect_visual(id, now).unwrap_or(slot);
+                let hot = self.hover == Some(HoverTarget::Button(Zone::Outer, id));
+                self.paint_toolbar_button(frame, r, id, Zone::Outer, hot, false, ui, sc);
+            }
+        }
+        for &(id, slot) in &g.overflow_slots {
+            if dragged_btn == Some(id) {
+                draw_rbox(frame, slot, sc, 6.0, Some(ui.accent_soft), Some((ui.accent, 1.4, Dash::Dash)));
+            } else {
+                let r = self.button_rect_visual(id, now).unwrap_or(slot);
+                let hot = self.hover == Some(HoverTarget::Button(Zone::Overflow, id));
+                self.paint_toolbar_button(frame, r, id, Zone::Overflow, hot, false, ui, sc);
+            }
+        }
+
+        // Draggable dashed Settings Gear button.
+        let gear_hot = self.hover == Some(HoverTarget::SettingsGear);
+        let gear_dragging = matches!(self.drag, Some(DragState::SettingsRegion { .. }));
+        draw_rbox(
+            frame,
+            g.settings_btn,
+            sc,
+            8.0,
+            Some(if gear_hot || gear_dragging { ui.accent_soft } else { ui.win_bg }),
+            Some((if gear_hot || gear_dragging { ui.accent } else { ui.border_strong }, 1.4, Dash::Dash)),
+        );
+        ui_icons::draw(
+            frame,
+            RectF::new(g.settings_btn.cx() - 7.5, g.settings_btn.cy() - 7.5, 15.0, 15.0).to_px(sc),
+            UiIcon::Gear,
+            if gear_hot || gear_dragging { ui.accent } else { ui.text_2 },
+            1.35 * sc,
+        );
+
+        // Magnetic Region Drop Overlays & Floating Ghost Card (drawn on top!).
+        match &self.drag {
+            Some(DragState::ToolbarRegion { current_pt, hovered }) => {
+                for (pos, zr, label) in toolbar_drop_zones(g.wf_topbar, g.stage) {
+                    let active = *hovered == Some(pos);
+                    self.paint_drop_zone(frame, zr, label, active, ui, sc);
+                }
+                self.paint_drag_chip(frame, *current_pt, "移动工具栏停靠位置", ui, sc);
+            }
+            Some(DragState::TocRegion { current_pt, hovered }) => {
+                for (side, zr, label) in toc_drop_zones(g.wf_body) {
+                    let active = *hovered == Some(side);
+                    self.paint_drop_zone(frame, zr, label, active, ui, sc);
+                }
+                self.paint_drag_chip(frame, *current_pt, "移动大纲栏位置", ui, sc);
+            }
+            Some(DragState::SettingsRegion { current_pt, hovered }) => {
+                for (pos, zr, label) in settings_drop_zones(g.wireframe) {
+                    let active = *hovered == Some(pos);
+                    self.paint_drop_zone(frame, zr, label, active, ui, sc);
+                }
+                self.paint_drag_chip(frame, *current_pt, "移动设置入口位置", ui, sc);
+            }
+            Some(DragState::Button { id, current_pt, grab_offset, ghost_size, dragging: true, .. }) => {
+                let ghost = RectF::new(
+                    current_pt.0 - grab_offset.0,
+                    current_pt.1 - grab_offset.1,
+                    ghost_size.0,
+                    ghost_size.1,
+                );
+                let in_overflow = self.draft.ui.toolbar_overflow.iter().any(|k| k == id);
+                let zone = if in_overflow { Zone::Overflow } else { Zone::Outer };
+                draw_rbox(
+                    frame,
+                    RectF::new(ghost.x + 2.0, ghost.y + 4.0, ghost.w, ghost.h),
+                    sc,
+                    7.0,
+                    Some(ui.paper_shadow),
+                    None,
+                );
+                self.paint_toolbar_button(frame, ghost, id, zone, true, true, ui, sc);
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_toolbar_button(
+        &self,
+        frame: &mut Frame,
+        r: RectF,
+        id: &'static str,
+        zone: Zone,
+        hovered: bool,
+        ghost: bool,
+        ui: &UiColors,
+        sc: f32,
+    ) {
+        let (label, icon) = button_meta(id);
+        let fill = if ghost {
+            ui.popover_bg
+        } else if hovered {
+            ui.surface_hover
+        } else {
+            ui.surface
+        };
+        let border = if ghost {
+            Some((ui.accent, 1.5, Dash::Solid))
+        } else if hovered {
+            Some((ui.border_strong, 1.0, Dash::Solid))
+        } else {
+            None
+        };
+        draw_rbox(frame, r, sc, 6.0, Some(fill), border);
+
+        let show_text = zone == Zone::Overflow || self.draft.ui.show_labels;
+        let icon_color = if ghost { ui.accent } else { ui.text };
+        if show_text {
+            ui_icons::draw(frame, RectF::new(r.x + 7.0, r.cy() - 7.0, 14.0, 14.0).to_px(sc), icon, icon_color, 1.25 * sc);
+            draw_text(
+                frame,
+                RectF::new(r.x + 25.0, r.y, (r.w - 30.0).max(12.0), r.h),
+                sc,
+                label,
+                11.5,
+                ui.text,
+                ghost,
+                Align::Left,
+            );
+            if zone == Zone::Overflow {
+                ui_icons::draw(
+                    frame,
+                    RectF::new(r.right() - 16.0, r.cy() - 5.5, 11.0, 11.0).to_px(sc),
+                    UiIcon::GripV,
+                    ui.text_muted,
+                    1.0 * sc,
+                );
+            }
+        } else {
+            ui_icons::draw(
+                frame,
+                RectF::new(r.cx() - 7.5, r.cy() - 7.5, 15.0, 15.0).to_px(sc),
+                icon,
+                icon_color,
+                1.3 * sc,
+            );
+        }
+    }
+
+    fn paint_drop_zone(&self, frame: &mut Frame, r: RectF, label: &str, active: bool, ui: &UiColors, sc: f32) {
+        let fill = if active { ui.accent_soft } else { mix(ui.stage_bg, ui.accent, 0.05) };
+        let border_col = if active { ui.accent } else { ui.text_muted };
+        let border_w = if active { 2.0 } else { 1.3 };
+        let dash = if active { Dash::Solid } else { Dash::Dash };
+        draw_rbox(frame, r, sc, 10.0, Some(fill), Some((border_col, border_w, dash)));
+        draw_text(
+            frame,
+            r,
+            sc,
+            label,
+            12.0,
+            if active { ui.accent } else { ui.text_2 },
+            active,
+            Align::Center,
+        );
+    }
+
+    fn paint_drag_chip(&self, frame: &mut Frame, pt: (f32, f32), label: &str, ui: &UiColors, sc: f32) {
+        let w = 136.0;
+        let h = 28.0;
+        let r = RectF::new(pt.0 - w * 0.5, pt.1 - h - 10.0, w, h);
+        draw_rbox(frame, RectF::new(r.x + 1.0, r.y + 3.0, r.w, r.h), sc, 14.0, Some(ui.paper_shadow), None);
+        draw_rbox(frame, r, sc, 14.0, Some(ui.popover_bg), Some((ui.accent, 1.4, Dash::Solid)));
+        draw_text(frame, r, sc, label, 11.5, ui.accent, true, Align::Center);
+    }
+
+    fn paint_tab_appearance(&self, frame: &mut Frame, ui: &UiColors, sc: f32) {
+        // Header.
+        draw_text(frame, RectF::new(190.0, 58.0, 200.0, 30.0), sc, "外观与尺寸", 15.0, ui.text, true, Align::Left);
+        draw_text(
+            frame,
+            RectF::new(280.0, 60.0, 560.0, 28.0),
+            sc,
+            "点击配色卡片与强调色即可在本窗口实时预览，保存后同步生效到所有预览窗",
+            11.5,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+
+        // Section 1: 5 native scheme preview cards.
+        draw_text(frame, RectF::new(190.0, 104.0, 300.0, 22.0), sc, "界面配色方案", 12.5, ui.text, true, Align::Left);
+        for (i, scheme) in Scheme::ALL.into_iter().enumerate() {
+            let r = tab2_scheme_card_rect(i);
+            let active = self.draft.ui.scheme == scheme;
+            let hovered = self.hover == Some(HoverTarget::SchemeCard(scheme));
+            let pal = UiColors::for_scheme(scheme, self.draft.ui.accent);
+
+            let card_border = if active {
+                (ui.accent, 2.0, Dash::Solid)
+            } else if hovered {
+                (ui.text_muted, 1.2, Dash::Solid)
+            } else {
+                (ui.border_strong, 1.0, Dash::Solid)
+            };
+            draw_rbox(frame, r, sc, 10.0, Some(ui.bar_bg), Some(card_border));
+
+            // Mini QView window thumbnail inside card.
+            let thumb = RectF::new(r.x + 8.0, r.y + 8.0, r.w - 16.0, 86.0);
+            draw_rbox(frame, thumb, sc, 6.0, Some(pal.stage_bg), Some((pal.border, 1.0, Dash::Solid)));
+            // Mini topbar.
+            draw_rbox(frame, RectF::new(thumb.x + 1.0, thumb.y + 1.0, thumb.w - 2.0, 16.0), sc, 5.0, Some(pal.bar_bg), None);
+            frame.fill(RectF::new(thumb.x + 1.0, thumb.y + 12.0, thumb.w - 2.0, 5.0).to_px(sc), pal.bar_bg);
+            draw_circle(frame, thumb.x + 8.0, thumb.y + 9.0, 2.2, sc, pal.accent);
+            draw_rbox(frame, RectF::new(thumb.x + 15.0, thumb.y + 7.0, 36.0, 4.0), sc, 2.0, Some(pal.skel_strong), None);
+            // Mini sidebar.
+            frame.fill(RectF::new(thumb.x + 1.0, thumb.y + 17.0, 28.0, thumb.h - 18.0).to_px(sc), pal.toc_bg);
+            draw_rbox(frame, RectF::new(thumb.x + 5.0, thumb.y + 24.0, 18.0, 4.0), sc, 2.0, Some(pal.accent), None);
+            draw_rbox(frame, RectF::new(thumb.x + 5.0, thumb.y + 33.0, 15.0, 3.5), sc, 1.5, Some(pal.skel_mid), None);
+            draw_rbox(frame, RectF::new(thumb.x + 5.0, thumb.y + 41.0, 17.0, 3.5), sc, 1.5, Some(pal.skel_mid), None);
+            // Mini paper card.
+            let mp = RectF::new(thumb.x + 36.0, thumb.y + 23.0, thumb.w - 44.0, thumb.h - 30.0);
+            draw_rbox(frame, mp, sc, 4.0, Some(pal.paper_bg), Some((pal.border, 1.0, Dash::Solid)));
+            let line_a = if pal.dark { Color::hex(0x666666) } else { Color::hex(0x4B5563) };
+            let line_b = if pal.dark { Color::hex(0xA6A6A6) } else { Color::hex(0xD2D6DC) };
+            draw_rbox(frame, RectF::new(mp.x + 7.0, mp.y + 9.0, mp.w * 0.55, 5.0), sc, 2.5, Some(line_a), None);
+            draw_rbox(frame, RectF::new(mp.x + 7.0, mp.y + 20.0, mp.w * 0.78, 4.0), sc, 2.0, Some(line_b), None);
+            draw_rbox(frame, RectF::new(mp.x + 7.0, mp.y + 29.0, mp.w * 0.64, 4.0), sc, 2.0, Some(line_b), None);
+            draw_rbox(frame, RectF::new(mp.x + 7.0, mp.y + 38.0, mp.w * 0.45, 4.0), sc, 2.0, Some(line_b), None);
+
+            // Check badge if selected.
+            if active {
+                let cb = RectF::new(r.right() - 24.0, r.y + 12.0, 16.0, 16.0);
+                draw_rbox(frame, cb, sc, 8.0, Some(ui.accent), None);
+                draw_checkmark(frame, cb, sc, ui.accent_fg);
+            }
+
+            // Scheme name + polarity tag.
+            draw_text(
+                frame,
+                RectF::new(r.x + 10.0, r.y + 102.0, r.w - 20.0, 26.0),
+                sc,
+                scheme.label(),
+                12.5,
+                ui.text,
+                active,
+                Align::Left,
+            );
+            draw_text(
+                frame,
+                RectF::new(r.right() - 42.0, r.y + 104.0, 32.0, 22.0),
+                sc,
+                if scheme.is_dark() { "深色" } else { "浅色" },
+                10.5,
+                ui.text_muted,
+                false,
+                Align::Right,
+            );
+        }
+
+        // Section 2: 4 restrained accent chips.
+        draw_text(
+            frame,
+            RectF::new(190.0, 290.0, 420.0, 22.0),
+            sc,
+            "界面强调色（用于开关、选中轮廓与导航高亮）",
+            12.5,
+            ui.text,
+            true,
+            Align::Left,
+        );
+        let accents = [
+            (Accent::Ink, "纯墨（默认）"),
+            (Accent::Slate, "石板蓝"),
+            (Accent::Pine, "松烟绿"),
+            (Accent::Clay, "暖陶棕"),
+        ];
+        for (i, (acc, label)) in accents.into_iter().enumerate() {
+            let r = tab2_accent_chip_rect(i);
+            let active = self.draft.ui.accent == acc;
+            let hovered = self.hover == Some(HoverTarget::AccentChip(acc));
+            let fill = if active {
+                ui.accent_soft
+            } else if hovered {
+                ui.surface_hover
+            } else {
+                ui.bar_bg
+            };
+            let border = if active {
+                (ui.accent, 1.8, Dash::Solid)
+            } else {
+                (ui.border_strong, 1.0, Dash::Solid)
+            };
+            draw_rbox(frame, r, sc, 9.0, Some(fill), Some(border));
+            let swatch = acc.color(ui.dark);
+            draw_circle(frame, r.x + 24.0, r.cy(), 9.0, sc, swatch);
+            if active {
+                draw_checkmark(frame, RectF::new(r.x + 17.0, r.cy() - 7.0, 14.0, 14.0), sc, ui.accent_fg);
+            }
+            draw_text(
+                frame,
+                RectF::new(r.x + 44.0, r.y, r.w - 52.0, r.h),
+                sc,
+                label,
+                12.5,
+                ui.text,
+                active,
+                Align::Left,
+            );
+        }
+
+        // Section 3: 3-way default window size segmented control.
+        draw_text(
+            frame,
+            RectF::new(190.0, 394.0, 420.0, 22.0),
+            sc,
+            "默认预览窗口尺寸",
+            12.5,
+            ui.text,
+            true,
+            Align::Left,
+        );
+        draw_rbox(frame, RectF::new(190.0, 420.0, 768.0, 80.0), sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
+        let sizes = [
+            (WinSize::Compact, "紧凑", "740 × 560 · 轻巧不遮挡桌面"),
+            (WinSize::Standard, "标准", "980 × 680 · 均衡阅读（默认）"),
+            (WinSize::Wide, "宽屏", "1180 × 740 · 适合宽表格与大纲"),
+        ];
+        for (i, (ws, title, sub)) in sizes.into_iter().enumerate() {
+            let r = tab2_winsize_seg_rect(i);
+            let active = self.draft.ui.win_size == ws;
+            let hovered = self.hover == Some(HoverTarget::WinSizeSeg(ws));
+            if active {
+                draw_rbox(frame, r, sc, 8.0, Some(ui.win_bg), Some((ui.accent, 1.6, Dash::Solid)));
+            } else if hovered {
+                draw_rbox(frame, r, sc, 8.0, Some(ui.surface_hover), None);
+            }
+            draw_text(
+                frame,
+                RectF::new(r.x, r.y + 12.0, r.w, 24.0),
+                sc,
+                title,
+                13.5,
+                if active { ui.accent } else { ui.text },
+                true,
+                Align::Center,
+            );
+            draw_text(
+                frame,
+                RectF::new(r.x, r.y + 38.0, r.w, 20.0),
+                sc,
+                sub,
+                11.0,
+                ui.text_muted,
+                false,
+                Align::Center,
+            );
+        }
+    }
+
+    fn paint_tab_preview(&self, frame: &mut Frame, ui: &UiColors, sc: f32) {
+        draw_text(frame, RectF::new(190.0, 58.0, 200.0, 30.0), sc, "预览与格式", 15.0, ui.text, true, Align::Left);
+        draw_text(
+            frame,
+            RectF::new(280.0, 60.0, 560.0, 28.0),
+            sc,
+            "配置文档渲染引擎、大纲栏行为与第三方文件搜索集成",
+            11.5,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+
+        let card = RectF::new(190.0, 108.0, 768.0, 74.0 * 5.0);
+        draw_rbox(frame, card, sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
+
+        let rows: [(&str, &str, bool); 5] = [
+            (
+                "DOCX 精确打印页热身引擎",
+                "预览 Word 文档时后台调用纯净无插件 Word 渲染原版打印页并本地缓存，兼顾秒开与零走样",
+                self.draft.ui.docx_exact_mode,
+            ),
+            (
+                "文档大纲栏默认展开",
+                "打开含标题或书签的 Markdown、DOCX、PDF 文档时默认展开大纲导航栏",
+                self.draft.ui.toc_visible,
+            ),
+            (
+                "Markdown 默认折叠 AI 思考链（<think>）",
+                "默认收起大模型导出文本中的 <think> 思考过程与状态变量块，正文阅读更清爽",
+                self.draft.ui.md_filter_ai,
+            ),
+            (
+                "查看大图时自动隐藏顶栏",
+                "预览图片时自动收起顶部操作栏，鼠标移至顶部边缘时平滑显现",
+                self.draft.ui.img_auto_hide_bar,
+            ),
+            (
+                "兼容 Everything 搜索结果空格预览",
+                "在 Everything 搜索结果列表中选中文件按空格即可预览，方向键切换实时跟随",
+                self.draft.apps.on(FileManager::Everything),
+            ),
+        ];
+
+        for (i, (title, desc, on)) in rows.into_iter().enumerate() {
+            let r = tab3_row_rect(i);
+            if self.hover == Some(HoverTarget::PreviewRow(i)) {
+                let inner = RectF::new(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0);
+                draw_rbox(frame, inner, sc, 7.0, Some(ui.surface_hover), None);
+            }
+            if i > 0 {
+                frame.fill(RectF::new(r.x + 16.0, r.y, r.w - 32.0, 1.0).to_px(sc), ui.border);
+            }
+            draw_text(
+                frame,
+                RectF::new(r.x + 20.0, r.y + 14.0, r.w - 110.0, 24.0),
+                sc,
+                title,
+                13.0,
+                ui.text,
+                true,
+                Align::Left,
+            );
+            draw_text(
+                frame,
+                RectF::new(r.x + 20.0, r.y + 40.0, r.w - 110.0, 22.0),
+                sc,
+                desc,
+                11.5,
+                ui.text_muted,
+                false,
+                Align::Left,
+            );
+            draw_toggle(frame, RectF::new(r.right() - 62.0, r.cy() - 12.0, 42.0, 24.0), sc, on, ui);
+        }
+
+        // Bottom config path strip inside Tab 3.
+        let strip = RectF::new(190.0, 494.0, 768.0, 50.0);
+        draw_rbox(frame, strip, sc, 9.0, Some(ui.bar_bg), Some((ui.border, 1.0, Dash::Solid)));
+        let path_str = self
+            .path
+            .as_ref()
+            .map(|p| format!("配置文件：{}", p.display()))
+            .unwrap_or_else(|| "配置文件：使用内置默认配置".to_string());
+        draw_text(
+            frame,
+            RectF::new(strip.x + 18.0, strip.y, strip.w - 154.0, strip.h),
+            sc,
+            &path_str,
+            11.5,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+        let open_btn = tab3_open_file_btn_rect();
+        let open_hot = self.hover == Some(HoverTarget::OpenConfigFile);
+        draw_rbox(
+            frame,
+            open_btn,
+            sc,
+            7.0,
+            Some(if open_hot { ui.surface_hover } else { ui.win_bg }),
+            Some((ui.border_strong, 1.0, Dash::Solid)),
+        );
+        draw_text(frame, open_btn, sc, "打开配置文件", 11.5, ui.text_2, false, Align::Center);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hit Testing & Pointer / FLIP Drag Logic
+
+impl Customizer {
+    fn hit_test(&self, x: f32, y: f32) -> Option<HoverTarget> {
+        if topbar_close_rect().contains(x, y) {
+            return Some(HoverTarget::Close);
+        }
+        if topbar_min_rect().contains(x, y) {
+            return Some(HoverTarget::Minimize);
+        }
+        if footer_save_rect().contains(x, y) {
+            return Some(HoverTarget::Save);
+        }
+        if footer_discard_rect().contains(x, y) {
+            return Some(HoverTarget::Discard);
+        }
+        if nav_reset_rect().contains(x, y) {
+            return Some(HoverTarget::ResetDefaults);
+        }
+        for (i, tab) in [Tab::Layout, Tab::Appearance, Tab::Preview].into_iter().enumerate() {
+            if nav_tab_rect(i).contains(x, y) {
+                return Some(HoverTarget::NavTab(tab));
+            }
+        }
+
+        match self.tab {
+            Tab::Layout => {
+                if tab1_labels_switch_rect().contains(x, y) {
+                    return Some(HoverTarget::ToggleLabels);
+                }
+                for (i, pos) in [ToolbarPos::TopLeft, ToolbarPos::LeftRail, ToolbarPos::TopRight, ToolbarPos::BottomCenter]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if tab1_dock_preset_rect(i).contains(x, y) {
+                        return Some(HoverTarget::DockPreset(pos));
+                    }
+                }
+                let g = &self.geom;
+                if g.settings_btn.contains(x, y) {
+                    return Some(HoverTarget::SettingsGear);
+                }
+                if g.toolbar_grip.contains(x, y) {
+                    return Some(HoverTarget::ToolbarGrip);
+                }
+                for &(id, r) in &g.outer_slots {
+                    if r.contains(x, y) {
+                        return Some(HoverTarget::Button(Zone::Outer, id));
+                    }
+                }
+                for &(id, r) in &g.overflow_slots {
+                    if r.contains(x, y) {
+                        return Some(HoverTarget::Button(Zone::Overflow, id));
+                    }
+                }
+                if g.toc_grip.contains(x, y) {
+                    return Some(HoverTarget::TocGrip);
+                }
+                None
+            }
+            Tab::Appearance => {
+                for (i, s) in Scheme::ALL.into_iter().enumerate() {
+                    if tab2_scheme_card_rect(i).contains(x, y) {
+                        return Some(HoverTarget::SchemeCard(s));
+                    }
+                }
+                for (i, a) in Accent::ALL.into_iter().enumerate() {
+                    if tab2_accent_chip_rect(i).contains(x, y) {
+                        return Some(HoverTarget::AccentChip(a));
+                    }
+                }
+                for (i, w) in WinSize::ALL.into_iter().enumerate() {
+                    if tab2_winsize_seg_rect(i).contains(x, y) {
+                        return Some(HoverTarget::WinSizeSeg(w));
+                    }
+                }
+                None
+            }
+            Tab::Preview => {
+                if tab3_open_file_btn_rect().contains(x, y) {
+                    return Some(HoverTarget::OpenConfigFile);
+                }
+                for i in 0..5 {
+                    if tab3_row_rect(i).contains(x, y) {
+                        return Some(HoverTarget::PreviewRow(i));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn on_mouse_down(&mut self, x: f32, y: f32) -> WinAction {
+        let hit = self.hit_test(x, y);
+        match hit {
+            Some(HoverTarget::Minimize) => WinAction::Minimize,
+            Some(HoverTarget::Close) | Some(HoverTarget::Discard) => self.discard_and_close(),
+            Some(HoverTarget::Save) => self.save_and_close(),
+            Some(HoverTarget::NavTab(t)) => {
+                if self.tab != t {
+                    self.tab = t;
+                    self.invalidate();
+                }
+                WinAction::None
+            }
+            Some(HoverTarget::ResetDefaults) => {
+                self.reset_defaults();
+                WinAction::None
+            }
+            Some(HoverTarget::ToggleLabels) => {
+                self.draft.ui.show_labels = !self.draft.ui.show_labels;
+                self.relayout(true);
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::DockPreset(pos)) => {
+                if self.draft.ui.toolbar_pos != pos {
+                    self.draft.ui.toolbar_pos = pos;
+                    self.relayout(true);
+                    self.invalidate();
+                }
+                WinAction::None
+            }
+            Some(HoverTarget::Button(_, id)) => {
+                if let Some((_, rect)) = self.button_target_rect(id) {
+                    self.drag = Some(DragState::Button {
+                        id,
+                        start_pt: (x, y),
+                        current_pt: (x, y),
+                        grab_offset: (x - rect.x, y - rect.y),
+                        ghost_size: (rect.w, rect.h),
+                        dragging: false,
+                    });
+                    self.invalidate();
+                    return WinAction::Capture;
+                }
+                WinAction::None
+            }
+            Some(HoverTarget::ToolbarGrip) => {
+                self.drag = Some(DragState::ToolbarRegion {
+                    current_pt: (x, y),
+                    hovered: Some(self.draft.ui.toolbar_pos),
+                });
+                self.invalidate();
+                WinAction::Capture
+            }
+            Some(HoverTarget::TocGrip) => {
+                self.drag = Some(DragState::TocRegion {
+                    current_pt: (x, y),
+                    hovered: Some(self.draft.ui.toc_side),
+                });
+                self.invalidate();
+                WinAction::Capture
+            }
+            Some(HoverTarget::SettingsGear) => {
+                self.drag = Some(DragState::SettingsRegion {
+                    current_pt: (x, y),
+                    hovered: Some(self.draft.ui.settings_pos),
+                });
+                self.invalidate();
+                WinAction::Capture
+            }
+            Some(HoverTarget::SchemeCard(scheme)) => {
+                self.apply_scheme_live(scheme);
+                WinAction::None
+            }
+            Some(HoverTarget::AccentChip(accent)) => {
+                self.draft.ui.accent = accent;
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::WinSizeSeg(ws)) => {
+                self.draft.ui.win_size = ws;
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::PreviewRow(idx)) => {
+                match idx {
+                    0 => self.draft.ui.docx_exact_mode = !self.draft.ui.docx_exact_mode,
+                    1 => self.draft.ui.toc_visible = !self.draft.ui.toc_visible,
+                    2 => self.draft.ui.md_filter_ai = !self.draft.ui.md_filter_ai,
+                    3 => self.draft.ui.img_auto_hide_bar = !self.draft.ui.img_auto_hide_bar,
+                    4 => {
+                        let next = !self.draft.apps.on(FileManager::Everything);
+                        self.draft.apps.set(FileManager::Everything, next);
+                    }
+                    _ => {}
+                }
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::OpenConfigFile) => {
+                if let Some(path) = &self.path {
+                    tray::open_in_notepad(path);
+                }
+                WinAction::None
+            }
+            None => WinAction::None,
+        }
+    }
+
+    fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if !self.tracking_mouse {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            self.tracking_mouse = true;
+        }
+
+        if let Some(drag) = self.drag.take() {
+            let next_drag = self.update_drag(drag, x, y);
+            self.drag = Some(next_drag);
+            self.invalidate();
+            return;
+        }
+
+        let new_hover = self.hit_test(x, y);
+        if new_hover != self.hover {
+            self.hover = new_hover;
+            self.invalidate();
+        }
+    }
+
+    fn update_drag(&mut self, drag: DragState, x: f32, y: f32) -> DragState {
+        match drag {
+            DragState::Button { id, start_pt, mut grab_offset, mut ghost_size, mut dragging, .. } => {
+                if !dragging {
+                    let dx = x - start_pt.0;
+                    let dy = y - start_pt.1;
+                    if dx * dx + dy * dy >= 16.0 {
+                        dragging = true;
+                    }
+                }
+                if dragging {
+                    self.squeeze_sort_button(id, x, y);
+                    // Adapt ghost width/height proportionally if button crossed between outer <-> overflow.
+                    if let Some((_, target_rect)) = self.button_target_rect(id) {
+                        let old_w = ghost_size.0.max(1.0);
+                        let old_h = ghost_size.1.max(1.0);
+                        if (target_rect.w - old_w).abs() > 0.5 || (target_rect.h - old_h).abs() > 0.5 {
+                            grab_offset.0 = (grab_offset.0 / old_w * target_rect.w).clamp(4.0, (target_rect.w - 4.0).max(4.0));
+                            grab_offset.1 = (grab_offset.1 / old_h * target_rect.h).clamp(4.0, (target_rect.h - 4.0).max(4.0));
+                            ghost_size = (target_rect.w, target_rect.h);
+                        }
+                    }
+                }
+                DragState::Button {
+                    id,
+                    start_pt,
+                    current_pt: (x, y),
+                    grab_offset,
+                    ghost_size,
+                    dragging,
+                }
+            }
+            DragState::ToolbarRegion { .. } => {
+                let hovered = toolbar_drop_zones(self.geom.wf_topbar, self.geom.stage)
+                    .into_iter()
+                    .find(|(_, zr, _)| zr.inflate(16.0).contains(x, y))
+                    .map(|(pos, _, _)| pos);
+                DragState::ToolbarRegion { current_pt: (x, y), hovered }
+            }
+            DragState::TocRegion { .. } => {
+                let hovered = toc_drop_zones(self.geom.wf_body)
+                    .into_iter()
+                    .find(|(_, zr, _)| zr.inflate(24.0).contains(x, y))
+                    .map(|(side, _, _)| side);
+                DragState::TocRegion { current_pt: (x, y), hovered }
+            }
+            DragState::SettingsRegion { .. } => {
+                let hovered = settings_drop_zones(self.geom.wireframe)
+                    .into_iter()
+                    .find(|(_, zr, _)| zr.inflate(24.0).contains(x, y))
+                    .map(|(pos, _, _)| pos);
+                DragState::SettingsRegion { current_pt: (x, y), hovered }
+            }
+        }
+    }
+
+    /// Real-time midpoint squeeze-sorting across both the outer toolbar and the expanded
+    /// overflow menu, triggering 190ms cubic-out FLIP transitions on every displaced neighbor.
+    fn squeeze_sort_button(&mut self, id: &'static str, cx: f32, cy: f32) {
+        let cur_outer_idx = self.draft.ui.toolbar_outer.iter().position(|k| k == id);
+        let cur_over_idx = self.draft.ui.toolbar_overflow.iter().position(|k| k == id);
+        let current_zone = if cur_outer_idx.is_some() {
+            Zone::Outer
+        } else if cur_over_idx.is_some() {
+            Zone::Overflow
+        } else {
+            return;
+        };
+
+        let outer_hit = self.geom.toolbar_box.inflate(22.0);
+        let over_hit = self.geom.overflow_box.inflate(22.0);
+        let target_zone = if outer_hit.contains(cx, cy) && !over_hit.contains(cx, cy) {
+            Zone::Outer
+        } else if over_hit.contains(cx, cy) && !outer_hit.contains(cx, cy) {
+            Zone::Overflow
+        } else if outer_hit.contains(cx, cy) && over_hit.contains(cx, cy) {
+            let d_out = (cx - self.geom.toolbar_box.cx()).hypot(cy - self.geom.toolbar_box.cy());
+            let d_over = (cx - self.geom.overflow_box.cx()).hypot(cy - self.geom.overflow_box.cy());
+            if d_out <= d_over { Zone::Outer } else { Zone::Overflow }
+        } else {
+            current_zone
+        };
+
+        // Enforce maximum 6 outer buttons when dragging from overflow into toolbar.
+        if target_zone == Zone::Outer && current_zone == Zone::Overflow && self.draft.ui.toolbar_outer.len() >= MAX_OUTER_BUTTONS {
+            self.show_toast("工具栏最多外显 6 个按钮，请先将其他按钮拖入「更多」菜单");
+            return;
+        }
+
+        // Compute target insertion index using midpoints of the OTHER buttons in target zone.
+        let is_vertical_outer = self.draft.ui.toolbar_pos == ToolbarPos::LeftRail;
+        let target_idx = match target_zone {
+            Zone::Outer => {
+                let mut idx = 0usize;
+                for &(other_id, r) in &self.geom.outer_slots {
+                    if other_id == id {
+                        continue;
+                    }
+                    let past = if is_vertical_outer { cy > r.cy() } else { cx > r.cx() };
+                    if past {
+                        idx += 1;
+                    }
+                }
+                idx
+            }
+            Zone::Overflow => {
+                let mut idx = 0usize;
+                for &(other_id, r) in &self.geom.overflow_slots {
+                    if other_id == id {
+                        continue;
+                    }
+                    if cy > r.cy() {
+                        idx += 1;
+                    }
+                }
+                idx
+            }
+        };
+
+        let already_there = match (current_zone, target_zone) {
+            (Zone::Outer, Zone::Outer) => cur_outer_idx == Some(target_idx),
+            (Zone::Overflow, Zone::Overflow) => cur_over_idx == Some(target_idx),
+            _ => false,
+        };
+        if already_there {
+            return;
+        }
+
+        // Mutate draft lists and trigger FLIP animation for all displaced neighbors.
+        self.draft.ui.toolbar_outer.retain(|k| k != id);
+        self.draft.ui.toolbar_overflow.retain(|k| k != id);
+        match target_zone {
+            Zone::Outer => {
+                let pos = target_idx.min(self.draft.ui.toolbar_outer.len());
+                self.draft.ui.toolbar_outer.insert(pos, id.to_string());
+            }
+            Zone::Overflow => {
+                let pos = target_idx.min(self.draft.ui.toolbar_overflow.len());
+                self.draft.ui.toolbar_overflow.insert(pos, id.to_string());
+            }
+        }
+        self.relayout(true);
+    }
+
+    fn on_mouse_up(&mut self) -> bool {
+        let Some(drag) = self.drag.take() else { return false };
+        let now = Instant::now();
+        match drag {
+            DragState::Button { id, current_pt, grab_offset, ghost_size, dragging: true, .. } => {
+                // Smoothly land the floating ghost card right into its snapped slot.
+                if let Some((_, target)) = self.button_target_rect(id) {
+                    let ghost = RectF::new(
+                        current_pt.0 - grab_offset.0,
+                        current_pt.1 - grab_offset.1,
+                        ghost_size.0,
+                        ghost_size.1,
+                    );
+                    self.flips.insert(
+                        id,
+                        FlipAnim { from: ghost, to: target, start: now, active: true },
+                    );
+                    self.ensure_timer();
+                }
+            }
+            DragState::ToolbarRegion { hovered: Some(pos), .. } => {
+                if self.draft.ui.toolbar_pos != pos {
+                    self.draft.ui.toolbar_pos = pos;
+                    self.relayout(true);
+                }
+            }
+            DragState::TocRegion { hovered: Some(side), .. } => {
+                if self.draft.ui.toc_side != side {
+                    self.draft.ui.toc_side = side;
+                    self.relayout(true);
+                }
+            }
+            DragState::SettingsRegion { hovered: Some(pos), .. } => {
+                if self.draft.ui.settings_pos != pos {
+                    self.draft.ui.settings_pos = pos;
+                    self.relayout(false);
+                }
+            }
+            _ => {}
+        }
+        self.invalidate();
+        true
+    }
+
+    fn update_cursor(&self) {
+        let hcursor = unsafe {
+            if self.drag.is_some() {
+                cursor::closed_hand()
+            } else {
+                match self.hover {
+                    Some(HoverTarget::Button(..) | HoverTarget::ToolbarGrip | HoverTarget::TocGrip | HoverTarget::SettingsGear) => {
+                        cursor::open_hand()
+                    }
+                    Some(_) => LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+                    None => LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                }
+            }
+        };
+        unsafe {
+            SetCursor(hcursor);
         }
     }
 }
 
-/// Page windows only hold controls; what the controls report goes to the main window.
-extern "system" fn page_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+// ---------------------------------------------------------------------------------------------
+// Settings Window Entry Point & Win32 Window Procedure
+
+/// Runs QView's modern zero-scroll Visual Layout Customizer (`qview.exe --settings`).
+pub fn run(_updated_from: Option<&str>) {
+    unsafe {
+        // Single instance: bring an already-open Settings window forward.
+        if let Ok(open) = FindWindowW(CLASS, PCWSTR::null()) {
+            if !open.0.is_null() {
+                let _ = ShowWindow(open, SW_RESTORE);
+                let _ = SetForegroundWindow(open);
+                return;
+            }
+        }
+
+        let hinst: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
+        let dpi_sys = GetDpiForSystem().max(96);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(customizer_proc),
+            hInstance: hinst,
+            hIcon: super::icon::load(super::icon::big_px(dpi_sys)).unwrap_or_default(),
+            hIconSm: super::icon::load(super::icon::small_px(dpi_sys)).unwrap_or_default(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
+
+        let path = settings::default_path();
+        let loaded = super::load_settings();
+        let mut committed = loaded.settings;
+        normalize_toolbar(&mut committed.ui);
+        let draft = committed.clone();
+
+        // Borderless Win11 rounded window with native DWM drop shadow (via WS_THICKFRAME + WM_NCCALCSIZE -> 0).
+        let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            CLASS,
+            w!("QView 设置与自定义布局"),
+            style,
+            mi.rcWork.left,
+            mi.rcWork.top,
+            100,
+            100,
+            None,
+            None,
+            hinst,
+            None,
+        ) else {
+            return;
+        };
+
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let work_w = (mi.rcWork.right - mi.rcWork.left - 24).max(640) as f32;
+        let work_h = (mi.rcWork.bottom - mi.rcWork.top - 24).max(480) as f32;
+        let scale = (dpi as f32 / 96.0).min(work_w / LOGICAL_W).min(work_h / LOGICAL_H);
+        let win_w = (LOGICAL_W * scale).round() as i32;
+        let win_h = (LOGICAL_H * scale).round() as i32;
+        let x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - win_w) / 2;
+        let y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - win_h) / 2;
+
+        // Win11 rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2).
+        let corner_pref: u32 = 2;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(33),
+            std::ptr::from_ref(&corner_pref).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        theme::title_bar(hwnd, draft.ui.scheme.is_dark());
+
+        let mut app = Customizer {
+            hwnd,
+            gdi: Gdi::new(),
+            scale,
+            path,
+            locked: loaded.locked,
+            committed,
+            draft,
+            tab: Tab::Layout,
+            hover: None,
+            drag: None,
+            flips: HashMap::new(),
+            geom: LayoutGeom::default(),
+            toast: None,
+            timer_on: false,
+            tracking_mouse: false,
+        };
+        app.relayout(false);
+        APP.with(|cell| *cell.borrow_mut() = Some(app));
+
+        let _ = SetWindowPos(hwnd, None, x, y, win_w, win_h, SWP_NOZORDER | SWP_FRAMECHANGED);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        APP.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+fn with_app<R>(f: impl FnOnce(&mut Customizer) -> R) -> Option<R> {
+    APP.with(|cell| cell.borrow_mut().as_mut().map(f))
+}
+
+fn lparam_xy(lparam: LPARAM, scale: f32) -> (f32, f32) {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    (x / scale, y / scale)
+}
+
+extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_COMMAND | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => SendMessageW(GetParent(hwnd).unwrap_or_default(), msg, wparam, lparam),
+            // Remove standard non-client borders while keeping native Win11 DWM shadow & rounded corners.
+            WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
+            WM_NCACTIVATE => LRESULT(1),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_NCHITTEST => {
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let is_caption = with_app(|a| {
+                    if a.drag.is_some() {
+                        return false;
+                    }
+                    let lx = pt.x as f32 / a.scale;
+                    let ly = pt.y as f32 / a.scale;
+                    ly >= 0.0
+                        && ly < TOPBAR_H
+                        && !topbar_min_rect().contains(lx, ly)
+                        && !topbar_close_rect().contains(lx, ly)
+                })
+                .unwrap_or(false);
+                LRESULT(if is_caption { HTCAPTION } else { HTCLIENT } as isize)
+            }
+            WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
+                with_app(|a| a.update_cursor());
+                LRESULT(1)
+            }
+            WM_MOUSEMOVE => {
+                with_app(|a| {
+                    let (x, y) = lparam_xy(lparam, a.scale);
+                    a.on_mouse_move(x, y);
+                    a.update_cursor();
+                });
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                with_app(|a| {
+                    a.tracking_mouse = false;
+                    if a.drag.is_none() && a.hover.take().is_some() {
+                        a.invalidate();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let action = with_app(|a| {
+                    let (x, y) = lparam_xy(lparam, a.scale);
+                    let act = a.on_mouse_down(x, y);
+                    a.update_cursor();
+                    act
+                })
+                .unwrap_or(WinAction::None);
+                match action {
+                    WinAction::Close => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    WinAction::Minimize => {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                    WinAction::Capture => {
+                        SetCapture(hwnd);
+                    }
+                    WinAction::None => {}
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let had_drag = with_app(|a| {
+                    let had = a.on_mouse_up();
+                    a.update_cursor();
+                    had
+                })
+                .unwrap_or(false);
+                if had_drag {
+                    let _ = ReleaseCapture();
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                with_app(|a| {
+                    let _ = a.on_mouse_up();
+                    a.update_cursor();
+                });
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                if wparam.0 as u16 == VK_ESCAPE.0 {
+                    let (cancelled_drag, should_close) = with_app(|a| {
+                        if a.drag.take().is_some() {
+                            a.invalidate();
+                            (true, false)
+                        } else {
+                            (false, true)
+                        }
+                    })
+                    .unwrap_or((false, false));
+                    if cancelled_drag {
+                        let _ = ReleaseCapture();
+                    } else if should_close {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == ANIM_TIMER => {
+                with_app(|a| {
+                    a.stop_timer_if_idle(Instant::now());
+                    a.invalidate();
+                });
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let dpi = (wparam.0 & 0xFFFF) as u32;
+                let suggested = &*(lparam.0 as *const RECT);
+                let scale = dpi.max(96) as f32 / 96.0;
+                let w = (LOGICAL_W * scale).round() as i32;
+                let h = (LOGICAL_H * scale).round() as i32;
+                with_app(|a| {
+                    a.scale = scale;
+                });
+                let _ = SetWindowPos(hwnd, None, suggested.left, suggested.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let cw = (rc.right - rc.left).max(1);
+                let ch = (rc.bottom - rc.top).max(1);
+                with_app(|a| {
+                    a.scale = (cw as f32 / LOGICAL_W).min(ch as f32 / LOGICAL_H).max(0.5);
+                    let frame = a.build_frame(cw, ch);
+                    paint_buffered(hdc, &a.gdi, &frame, rc);
+                });
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                with_app(|a| {
+                    if a.timer_on {
+                        let _ = KillTimer(hwnd, ANIM_TIMER);
+                        a.timer_on = false;
+                    }
+                });
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 }
 
-extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+// ---------------------------------------------------------------------------------------------
+// Compact Administrator Settings Window (`--admin-settings`, called from win/mod.rs)
+
+struct AdminDialog {
+    before: AdminFile,
+    font: HFONT,
+}
+
+thread_local! {
+    static ADMIN: RefCell<Option<AdminDialog>> = const { RefCell::new(None) };
+}
+
+const ADM_SANDBOX: i32 = 101;
+const ADM_DEBUG: i32 = 102;
+const ADM_UPDCHECK: i32 = 103;
+const ADM_AUTOPLAY: i32 = 104;
+const ADM_TYPE_BASE: i32 = 200;
+const ADM_OK: i32 = 1;
+const ADM_CANCEL: i32 = 2;
+
+/// Compact elevated administrator settings dialog over `%ProgramData%\qlite\settings.toml`.
+pub fn run_admin() {
+    unsafe {
+        if let Ok(open) = FindWindowW(ADMIN_CLASS, PCWSTR::null()) {
+            if !open.0.is_null() {
+                let _ = ShowWindow(open, SW_RESTORE);
+                let _ = SetForegroundWindow(open);
+                return;
+            }
+        }
+        let Some(path) = settings::admin_path() else { return };
+        if !super::trust::elevated() {
+            let msg = wide("全局管理员设置需要以管理员身份运行 QView。");
+            MessageBoxW(HWND::default(), PCWSTR(msg.as_ptr()), w!("QView 管理员设置"), MB_OK | MB_ICONWARNING);
+            return;
+        }
+        let text = match super::trust::read_admin_file() {
+            settings::AdminFileState::Missing => String::new(),
+            settings::AdminFileState::Honoured(text) => text,
+            settings::AdminFileState::Ignored(why) => {
+                let msg = wide(&format!("当前系统忽略了 {}：{}。\n\n{}", path.display(), why.reason(), why.fix()));
+                MessageBoxW(HWND::default(), PCWSTR(msg.as_ptr()), w!("QView 管理员设置"), MB_OK | MB_ICONWARNING);
+                return;
+            }
+        };
+        let before = AdminFile::read(&text);
+        let hinst: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
+        common_controls(hinst);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(admin_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            lpszClassName: ADMIN_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            ADMIN_CLASS,
+            w!("QView 全局管理员设置"),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            100,
+            100,
+            None,
+            None,
+            hinst,
+            None,
+        ) else {
+            return;
+        };
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let cw = 520;
+        let ch = 540;
+        let mut rc = RECT { left: 0, top: 0, right: s_px(cw as f32, dpi as f32 / 96.0), bottom: s_px(ch as f32, dpi as f32 / 96.0) };
+        let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WS_EX_CONTROLPARENT, dpi);
+        let _ = SetWindowPos(hwnd, None, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        theme::title_bar(hwnd, theme::resolve(Choice::System));
+
+        let mut controls = Vec::new();
+        let mut add_ctl = |class: PCWSTR, label: &str, st: u32, id: i32, rect: (i32, i32, i32, i32)| {
+            let t = wide(label);
+            let h = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                PCWSTR(t.as_ptr()),
+                WINDOW_STYLE(st) | WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                0,
+                0,
+                hwnd,
+                HMENU(id as isize as *mut _),
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            controls.push((h, rect));
+            h
+        };
+
+        let tri_st = BS_AUTO3STATE as u32 | WS_TABSTOP.0;
+        add_ctl(w!("STATIC"), "三态复选框：勾选=强制启用，空=强制关闭，半选=由用户自行决定。", 0, -1, (14, 12, 492, 20));
+        add_ctl(w!("BUTTON"), "启用预览进程沙盒隔离（推荐）", tri_st, ADM_SANDBOX, (14, 38, 460, 22));
+        add_ctl(w!("BUTTON"), "启用调试日志", tri_st, ADM_DEBUG, (14, 64, 460, 22));
+        add_ctl(w!("BUTTON"), "允许检查更新", tri_st, ADM_UPDCHECK, (14, 90, 460, 22));
+        add_ctl(w!("BUTTON"), "音视频自动播放", tri_st, ADM_AUTOPLAY, (14, 116, 460, 22));
+        add_ctl(w!("STATIC"), "允许预览的文件类型（三态）：", 0, -1, (14, 146, 460, 20));
+
+        let max_shown = SWITCHES.len().min(32);
+        for (i, sw) in SWITCHES.iter().take(max_shown).enumerate() {
+            let col = (i % 2) as i32;
+            let row = (i / 2) as i32;
+            add_ctl(w!("BUTTON"), sw.label, tri_st, ADM_TYPE_BASE + i as i32, (14 + col * 246, 170 + row * 20, 240, 19));
+        }
+
+        add_ctl(w!("BUTTON"), "保存", BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0, ADM_OK, (320, ch - 42, 88, 30));
+        add_ctl(w!("BUTTON"), "取消", BS_PUSHBUTTON as u32 | WS_TABSTOP.0, ADM_CANCEL, (416, ch - 42, 88, 30));
+
+        let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
+        let font = if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(std::ptr::from_mut(&mut ncm).cast()), 0, dpi).is_ok() {
+            CreateFontIndirectW(&ncm.lfMessageFont)
+        } else {
+            HFONT::default()
+        };
+        let sc = dpi as f32 / 96.0;
+        for &(h, (x, y, w, hgt)) in &controls {
+            let _ = SetWindowPos(h, None, s_px(x as f32, sc), s_px(y as f32, sc), s_px(w as f32, sc), s_px(hgt as f32, sc), SWP_NOZORDER | SWP_NOACTIVATE);
+            SendMessageW(h, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
+        }
+
+        let set_tri = |id: i32, val: Option<bool>| {
+            let st = val.map_or(2usize, usize::from);
+            if let Ok(h) = GetDlgItem(hwnd, id) {
+                SendMessageW(h, BM_SETCHECK, WPARAM(st), LPARAM(0));
+            }
+        };
+        let v = &before.settings;
+        set_tri(ADM_SANDBOX, before.sets("security", "sandbox").then_some(v.sandbox));
+        set_tri(ADM_DEBUG, before.sets("debug", "enabled").then_some(v.debug));
+        set_tri(ADM_UPDCHECK, before.sets("updates", "check").then_some(v.update_check));
+        set_tri(ADM_AUTOPLAY, before.sets("media", "autoplay").then_some(v.autoplay));
+        for (i, sw) in SWITCHES.iter().take(max_shown).enumerate() {
+            set_tri(ADM_TYPE_BASE + i as i32, before.sets("types", sw.name).then_some(v.types.is_on(sw.name)));
+        }
+
+        ADMIN.with(|a| *a.borrow_mut() = Some(AdminDialog { before, font }));
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if IsDialogMessageW(hwnd, &msg).as_bool() {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        ADMIN.with(|a| {
+            if let Some(d) = a.borrow_mut().take() {
+                let _ = DeleteObject(d.font);
+            }
+        });
+    }
+}
+
+unsafe fn admin_save(hwnd: HWND) -> bool {
+    let read_tri = |id: i32| -> Option<bool> {
+        let h = GetDlgItem(hwnd, id).ok()?;
+        match SendMessageW(h, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize {
+            2 => None,
+            st => Some(st == 1),
+        }
+    };
+    let Some(before) = ADMIN.with(|a| a.borrow().as_ref().map(|d| d.before.clone())) else {
+        return false;
+    };
+    let mut s = before.settings.clone();
+    let max_shown = SWITCHES.len().min(32);
+    let mut managed: Vec<(&'static str, &'static str)> = vec![
+        ("security", "sandbox"),
+        ("debug", "enabled"),
+        ("updates", "check"),
+        ("media", "autoplay"),
+    ];
+    managed.extend(SWITCHES.iter().take(max_shown).map(|sw| ("types", sw.name)));
+    let mut set: Vec<(&'static str, &'static str)> = before.set.iter().copied().filter(|k| !managed.contains(k)).collect();
+
+    let mut apply_bool = |id: i32, sec: &'static str, key: &'static str, put: fn(&mut Settings, bool)| {
+        if let Some(val) = read_tri(id) {
+            put(&mut s, val);
+            if !set.contains(&(sec, key)) {
+                set.push((sec, key));
+            }
+        }
+    };
+    apply_bool(ADM_SANDBOX, "security", "sandbox", |st, v| st.sandbox = v);
+    apply_bool(ADM_DEBUG, "debug", "enabled", |st, v| st.debug = v);
+    apply_bool(ADM_UPDCHECK, "updates", "check", |st, v| st.update_check = v);
+    apply_bool(ADM_AUTOPLAY, "media", "autoplay", |st, v| st.autoplay = v);
+    for (i, sw) in SWITCHES.iter().take(max_shown).enumerate() {
+        if let Some(on) = read_tri(ADM_TYPE_BASE + i as i32) {
+            s.types.set(sw.name, on);
+            if !set.contains(&("types", sw.name)) {
+                set.push(("types", sw.name));
+            }
+        }
+    }
+    let after = AdminFile { settings: s, set, locks: before.locks.clone() };
+    let edits = after.edits_from(&before);
+    if !edits.is_empty() {
+        if let Err(why) = super::admin_window::save_admin_file(&edits) {
+            let msg = wide(&why);
+            MessageBoxW(hwnd, PCWSTR(msg.as_ptr()), w!("QView 管理员设置"), MB_OK | MB_ICONWARNING);
+            return false;
+        }
+        if let Some(helper) = instance::helper_window() {
+            instance::send(helper, RELOAD_SETTINGS, None);
+        }
+    }
+    true
+}
+
+extern "system" fn admin_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_COMMAND => {
-                let (id, code) = ((wparam.0 & 0xffff) as i32, (wparam.0 >> 16) as u32);
-                command(hwnd, id, code);
-                LRESULT(0)
-            }
-            WM_NOTIFY => {
-                let hdr = &*(lparam.0 as *const NMHDR);
-                if hdr.idFrom == ID_TAB as usize && hdr.code == TCN_SELCHANGE {
-                    let i = SendMessageW(hdr.hwndFrom, TCM_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-                    show_page(i.max(0) as usize);
+                let id = (wparam.0 & 0xFFFF) as i32;
+                let code = (wparam.0 >> 16) as u32;
+                if code == BN_CLICKED {
+                    if id == ADM_OK && admin_save(hwnd) {
+                        let _ = DestroyWindow(hwnd);
+                    } else if id == ADM_CANCEL {
+                        let _ = DestroyWindow(hwnd);
+                    }
                 }
                 LRESULT(0)
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-                let (dc, ctl) = (HDC(wparam.0 as *mut _), HWND(lparam.0 as *mut _));
-                let ink = with(|s| s.inks.iter().find(|(h, _)| *h == ctl).map(|(_, i)| *i)).flatten();
-                match ink {
-                    Some(Ink::Note) => {
-                        SetTextColor(dc, COLORREF(0x005c5c5c));
-                    }
-                    Some(Ink::Error) => {
-                        SetTextColor(dc, COLORREF(0x002c26a4));
-                    }
-                    _ => {}
-                }
+            WM_CTLCOLORSTATIC => {
+                let dc = HDC(wparam.0 as *mut _);
+                SetTextColor(dc, COLORREF(0x0040_4040));
                 SetBkMode(dc, TRANSPARENT);
                 LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
             }
-            WM_CHECKED => {
-                about_checked(*Box::from_raw(lparam.0 as *mut Result<Version, String>));
-                LRESULT(0)
-            }
-            WM_UPDATE_STATUS => {
-                about_status(&Box::from_raw(lparam.0 as *mut String), false);
-                LRESULT(0)
-            }
-            WM_UPDATED => {
-                about_updated(*Box::from_raw(lparam.0 as *mut update::Outcome), hwnd);
-                LRESULT(0)
-            }
-            WM_DPICHANGED => {
-                with(|s| s.dpi = (wparam.0 & 0xffff) as u32);
-                let r = &*(lparam.0 as *const RECT);
-                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                layout();
-                LRESULT(0)
-            }
-            WM_SETTINGCHANGE if theme::is_color_change(lparam) => {
-                let choice = with(|s| s.saved.theme).unwrap_or(Choice::System);
-                theme::title_bar(hwnd, theme::resolve(choice));
-                LRESULT(0)
-            }
-            // Not while qlite's files are being replaced.
-            WM_CLOSE if updating() => LRESULT(0),
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
@@ -1160,698 +2880,4 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
-}
-
-fn command(hwnd: HWND, id: i32, code: u32) {
-    if updating() && matches!(id, ID_OK | ID_CANCEL | ID_APPLY) {
-        return;
-    }
-    match id {
-        ID_CHECKNOW => about_check(),
-        ID_UPDATENOW => about_update(),
-        ID_NOTES => {
-            let url = with(|s| s.about.latest).flatten().map_or_else(|| upd::LATEST_URL.to_string(), Version::release_page);
-            update::open_url(&url);
-        }
-        ID_LICENCES => update::open_url(upd::LICENCES_URL),
-        ID_FEEDBACK => update::open_url(&upd::feedback_url()),
-        // A new channel asks again at once, so the line says what that channel offers.
-        ID_CHANNEL if code == CBN_SELCHANGE => {
-            changed();
-            if !with(|s| s.loading || s.about.busy != Busy::Idle || s.about.packaged || s.admin.is_some()).unwrap_or(true) {
-                about_check();
-            }
-        }
-        // The update window takes over: this window belongs to the version it replaces, so it
-        // closes (unless it holds changes not yet applied) rather than go on showing it.
-        ID_FOREVERYONE => {
-            if super::admin_window::start_elevated(hwnd) && !unapplied() {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-            }
-        }
-        ID_OK => {
-            if apply() {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-            }
-        }
-        ID_CANCEL => unsafe {
-            let _ = DestroyWindow(hwnd);
-        },
-        ID_APPLY => {
-            apply();
-        }
-        ID_OPENFILE => {
-            if let Some(path) = with(|s| s.path.clone()).flatten() {
-                tray::open_in_notepad(&path);
-            }
-        }
-        ID_OPENLOG => {
-            let log = super::log_path("qlite-debug.log");
-            if log.is_file() {
-                tray::open_in_notepad(&log);
-            } else {
-                message(hwnd, "There's no debug log yet. Tick Debug logging, press Apply, then preview a few files.");
-            }
-        }
-        ID_KEYFREE => {
-            with(|s| {
-                if let Some(a) = s.admin.as_mut() {
-                    a.key_free = true;
-                }
-            });
-            set_text(item(ID_KEYBOX), USERS_CHOOSE);
-            changed();
-        }
-        ID_LOCK if code == BN_CLICKED => {
-            let on = checked(ID_LOCK);
-            with(|s| {
-                if let Some(a) = s.admin.as_mut() {
-                    a.lock_now[a.page] = on;
-                }
-            });
-            changed();
-        }
-        ID_FREEALL => {
-            for i in 0..SWITCHES.len() as i32 {
-                set_tri(ID_TYPE + i, None);
-            }
-            changed();
-        }
-        ID_KEYRESET => {
-            with(|s| {
-                s.key = Hotkey::default();
-                if let Some(a) = s.admin.as_mut() {
-                    a.key_free = false;
-                }
-            });
-            set_text(item(ID_KEYBOX), &Hotkey::default().label());
-            key_note(KEY_HINT, false);
-            changed();
-        }
-        ID_ALL | ID_NONE => {
-            for i in 0..SWITCHES.len() as i32 {
-                if unsafe { IsWindowEnabled(item(ID_TYPE + i)).as_bool() } {
-                    set_check(ID_TYPE + i, id == ID_ALL);
-                }
-            }
-            changed();
-        }
-        ID_STARTUP if super::package::packaged() => super::package::open_startup_settings(),
-        ID_DEBUG if code == BN_CLICKED => {
-            with(|s| s.debug = !s.debug);
-            changed();
-        }
-        ID_FORGET => {
-            with(|s| s.window = None);
-            changed();
-        }
-        ID_ROWS | ID_COLS if code == EN_CHANGE => changed(),
-        _ if (ID_VIEW..ID_VIEW + 4).contains(&id) && code == CBN_SELCHANGE => changed(),
-        _ if code == BN_CLICKED && id != ID_TAB && id >= ID_THEME => changed(),
-        _ => {}
-    }
-}
-
-fn updating() -> bool {
-    with(|s| s.about.busy == Busy::Updating).unwrap_or(false)
-}
-
-fn show(id: i32, on: bool) {
-    unsafe {
-        let _ = ShowWindow(item(id), if on { SW_SHOW } else { SW_HIDE });
-    }
-}
-
-/// The update status line.
-fn about_status(text: &str, error: bool) {
-    let note = item(ID_UPDSTATUS);
-    set_text(note, text);
-    with(|s| {
-        if let Some(ink) = s.inks.iter_mut().find(|(h, _)| *h == note) {
-            ink.1 = if error { Ink::Error } else { Ink::Note };
-        }
-    });
-    unsafe {
-        let _ = InvalidateRect(note, None, true);
-    }
-}
-
-/// The update buttons, from what the checks and the update have found.
-fn about_refresh() {
-    if is_admin() {
-        return;
-    }
-    let Some((latest, busy, packaged, cant, managed)) = with(|s| (s.about.latest, s.about.busy, s.about.packaged, s.about.cant_update, s.about.managed)) else { return };
-    let everyone = with(|s| s.about.for_everyone).unwrap_or(false);
-    if managed {
-        for id in [ID_CHECKNOW, ID_UPDATENOW, ID_UPDNOTE, ID_UPDCHECK, ID_CHANNEL] {
-            show(id, false);
-        }
-        return;
-    }
-    // A user's own update can't change a shared copy: the administrator's button stands in.
-    let available = latest.is_some_and(upd::is_newer) && !cant && !everyone;
-    let idle = busy == Busy::Idle;
-    for id in [ID_CHECKNOW, ID_UPDCHECK, ID_CHANNEL] {
-        show(id, !packaged);
-    }
-    show(ID_UPDATENOW, !packaged && available);
-    show(ID_UPDNOTE, !packaged && available);
-    let pending = unapplied();
-    set_text(item(ID_UPDNOTE), if pending { "Apply or cancel your changes first." } else { "Open previews will close." });
-    enable(ID_CHECKNOW, idle);
-    enable(ID_UPDATENOW, idle && !pending);
-    enable(ID_UPDCHECK, busy != Busy::Updating);
-    enable(ID_CHANNEL, busy != Busy::Updating);
-}
-
-/// The channel the About tab's list shows (saved or not): what Check now asks about.
-fn shown_channel() -> Channel {
-    let sel = unsafe { SendMessageW(item(ID_CHANNEL), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
-    usize::try_from(sel).ok().and_then(|i| CHANNEL_LABELS.get(i)).map_or(Channel::Stable, |(c, _)| *c)
-}
-
-/// Sets the About tab up when the window opens, checking at once if the setting says to.
-fn about_start(check_on_open: bool, updated_from: Option<Version>) {
-    if managed() {
-        about_status(MANAGED, false);
-        set_text(item(ID_NETNOTE), "Your administrator has turned update checks off, so qlite doesn't use the network.");
-        about_refresh();
-    } else if with(|s| s.about.packaged).unwrap_or(false) {
-        about_status("Updates come from the Microsoft Store.", false);
-        about_refresh();
-    } else if check_on_open {
-        with(|s| s.about.updated_from = updated_from);
-        about_check();
-    } else if let Some(from) = updated_from {
-        about_status(&upd::updated_text(from), false);
-        about_refresh();
-    } else {
-        about_status("Not checked. Press Check now to look for a newer version.", false);
-        about_refresh();
-    }
-}
-
-/// Whether to offer "Update for everyone": not a Store copy, a user who is an administrator
-/// (rights held back until a UAC prompt), and a copy in a folder that user can't change
-/// without elevation. Asked once as the window opens; no file is made.
-fn everyone_offer() -> bool {
-    if update::packaged() || !super::trust::can_elevate() {
-        return false;
-    }
-    let shared = std::env::current_exe().ok().and_then(|exe| upd::run::copy_dir(&exe).and_then(super::trust::shared_folder));
-    shared == Some(true)
-}
-
-/// Whether the administrator's file turned update checks off.
-fn managed() -> bool {
-    with(|s| s.about.managed).unwrap_or(false)
-}
-
-fn about_check() {
-    if managed() {
-        return;
-    }
-    let Some(main) = with(|s| {
-        s.about.busy = Busy::Checking;
-        s.main
-    }) else {
-        return;
-    };
-    about_status("Checking for updates...", false);
-    about_refresh();
-    update::spawn_check(main, WM_CHECKED, shown_channel());
-}
-
-fn about_checked(result: Result<Version, String>) {
-    let (cant, updated) = with(|s| {
-        s.about.busy = Busy::Idle;
-        if let Ok(v) = &result {
-            s.about.latest = Some(*v);
-        }
-        (s.about.cant_update, s.about.updated_from.take())
-    })
-    .unwrap_or((false, None));
-    let (text, error) = upd::checked_text(&result, updated, cant);
-    about_status(&text, error);
-    about_refresh();
-}
-
-fn about_update() {
-    if managed() {
-        return;
-    }
-    let Some((main, latest)) = with(|s| (s.main, s.about.latest)) else { return };
-    let Some(version) = latest.filter(|v| upd::is_newer(*v)) else { return };
-    with(|s| s.about.busy = Busy::Updating);
-    about_status("Starting the update...", false);
-    about_refresh();
-    // The new Helper starts with the flag this window got from the old one.
-    let debug = qlite::cli::debug_flag(&std::env::args().skip(1).collect::<Vec<_>>());
-    update::spawn_install(main, version, debug, WM_UPDATE_STATUS, WM_UPDATED);
-}
-
-fn about_updated(outcome: update::Outcome, main: HWND) {
-    use update::Outcome::*;
-    let latest = with(|s| s.about.latest).flatten();
-    let (busy, text, error) = match outcome {
-        Restarted => {
-            // The new Helper is up; this window belongs to the old version.
-            unsafe {
-                let _ = DestroyWindow(main);
-            }
-            return;
-        }
-        NoHelper => (Busy::Done, "Updated. The new version starts the next time you run qlite.exe.".to_string(), false),
-        HelperStuck => (Busy::Done, "Updated, but the old qlite didn't close. Choose Exit in its tray menu, then run qlite.exe again.".to_string(), true),
-        OtherCopy => (Busy::Done, "Updated this copy. The qlite that's running is from another folder, so it keeps its own version.".to_string(), false),
-        Nothing(text) => (Busy::Idle, text, false),
-        CantUpdateHere => {
-            with(|s| s.about.cant_update = true);
-            let from = latest.map_or_else(|| upd::LATEST_URL.trim_start_matches("https://").to_string(), upd::release_text);
-            (Busy::Idle, format!("Can't update here. Download it from {from}"), true)
-        }
-        Failed(why) => (Busy::Idle, format!("The update didn't finish: {why}"), true),
-    };
-    with(|s| s.about.busy = busy);
-    about_status(&text, error);
-    about_refresh();
-}
-
-fn held_mods() -> Modifiers {
-    let down = |vk: u16| unsafe { GetKeyState(vk as i32) } < 0;
-    Modifiers {
-        ctrl: down(VK_CONTROL.0),
-        shift: down(VK_SHIFT.0),
-        alt: down(VK_MENU.0),
-        win: down(VK_LWIN.0) || down(VK_RWIN.0),
-    }
-}
-
-/// The key box: takes the next key press (with its modifiers) as the preview key instead
-/// of typing it. Tab still moves on, so the window stays keyboard-friendly.
-/// What the key box shows when no key is being pressed.
-fn key_label() -> String {
-    match with(|s| (s.key, s.admin.as_ref().is_some_and(|a| a.key_free))) {
-        Some((_, true)) => USERS_CHOOSE.to_string(),
-        Some((key, false)) => key.label(),
-        None => Hotkey::default().label(),
-    }
-}
-
-extern "system" fn keybox_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let original = KEYBOX_PROC.with(|p| *p.borrow()).flatten();
-    let pass = || unsafe { CallWindowProcW(original, hwnd, msg, wparam, lparam) };
-    let vk = wparam.0 as u16;
-    let is_mod = [VK_CONTROL.0, VK_SHIFT.0, VK_MENU.0, VK_LWIN.0, VK_RWIN.0, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5].contains(&vk);
-    match msg {
-        WM_GETDLGCODE => {
-            // Every key but Tab comes here, Enter and Esc included.
-            let m = lparam.0 as *const MSG;
-            if !m.is_null() && unsafe { (*m).message == WM_KEYDOWN && (*m).wParam.0 as u16 == VK_TAB.0 } && !held_mods().ctrl {
-                return LRESULT(0);
-            }
-            LRESULT((DLGC_WANTALLKEYS | DLGC_WANTCHARS) as isize)
-        }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let mods = held_mods();
-            if is_mod {
-                let mut parts: Vec<&str> = Vec::new();
-                for (on, n) in [(mods.ctrl, "Ctrl"), (mods.shift, "Shift"), (mods.alt, "Alt"), (mods.win, "Win")] {
-                    if on {
-                        parts.push(n);
-                    }
-                }
-                set_text(hwnd, &format!("{} + …", parts.join(" + ")));
-                return LRESULT(0);
-            }
-            match Hotkey::from_press(vk, mods) {
-                Ok(key) => {
-                    with(|s| {
-                        s.key = key;
-                        if let Some(a) = s.admin.as_mut() {
-                            a.key_free = false;
-                        }
-                    });
-                    set_text(hwnd, &key.label());
-                    key_note(KEY_LISTENING, false);
-                    changed();
-                }
-                Err(why) => {
-                    set_text(hwnd, &key_label());
-                    let mut why = why;
-                    if let Some(first) = why.get(..1) {
-                        why = first.to_uppercase() + &why[1..];
-                    }
-                    key_note(&format!("{why}. Pick another."), true);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_KEYUP | WM_SYSKEYUP => {
-            // Modifiers let go without a key: show the chosen key again. Eating the Alt
-            // release also keeps it from opening the window menu.
-            if is_mod {
-                set_text(hwnd, &key_label());
-            }
-            LRESULT(0)
-        }
-        WM_CHAR | WM_SYSCHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_CONTEXTMENU => LRESULT(0),
-        WM_SETFOCUS => {
-            let r = pass();
-            unsafe {
-                let _ = HideCaret(hwnd);
-            }
-            key_note(KEY_LISTENING, false);
-            r
-        }
-        WM_KILLFOCUS => {
-            set_text(hwnd, &key_label());
-            key_note(KEY_HINT, false);
-            pass()
-        }
-        WM_LBUTTONDOWN => {
-            unsafe {
-                let _ = SetFocus(hwnd);
-            }
-            LRESULT(0)
-        }
-        _ => pass(),
-    }
-}
-
-/// The settings window over the administrator's file (`qlite.exe --admin-settings`), opened
-/// elevated from the administrator's window.
-pub fn run_admin() {
-    unsafe {
-        if let Ok(open) = FindWindowW(ADMIN_CLASS, PCWSTR::null()) {
-            if !open.0.is_null() {
-                let _ = ShowWindow(open, SW_RESTORE);
-                let _ = SetForegroundWindow(open);
-                return;
-            }
-        }
-        let Some(path) = qlite::settings::admin_path() else { return };
-        if !super::trust::elevated() {
-            message(HWND::default(), "Settings for everyone can only be changed as administrator. Open qlite.exe with Run as administrator.");
-            return;
-        }
-        // The file as every user's qlite reads it; one an administrator doesn't own can't be
-        // built on, since users ignore it.
-        let text = match super::trust::read_admin_file() {
-            qlite::settings::AdminFileState::Missing => String::new(),
-            qlite::settings::AdminFileState::Honoured(text) => text,
-            qlite::settings::AdminFileState::Ignored(why) => {
-                message(HWND::default(), &not_honoured(&path, &why));
-                return;
-            }
-        };
-        let before = AdminFile::read(&text);
-
-        let hinst: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
-        common_controls(hinst);
-        register(hinst, ADMIN_CLASS);
-        let saved = before.settings.clone();
-        let Some((main, dpi)) = open_main(hinst, ADMIN_CLASS, w!("qlite settings for everyone"), saved.theme) else { return };
-        let state = State {
-            path: Some(path),
-            key: saved.preview_key,
-            debug: saved.debug,
-            window: None,
-            saved,
-            startup_saved: false,
-            everyone_starts: false,
-            main,
-            tab: HWND::default(),
-            pages: [HWND::default(); 5],
-            placed: Vec::new(),
-            inks: Vec::new(),
-            font: HFONT::default(),
-            dpi,
-            loading: true,
-            about: About { latest: None, busy: Busy::Idle, packaged: false, cant_update: false, updated_from: None, managed: false, for_everyone: false },
-            locked_ids: Vec::new(),
-            locked: Vec::new(),
-            admin: Some(Admin { before, key_free: false, lock_shown: [false; 5], lock_now: [false; 5], page: 0 }),
-        };
-        STATE.with(|s| *s.borrow_mut() = Some(state));
-        build(hinst);
-        fill();
-        layout();
-        show_page(0);
-        let _ = ShowWindow(main, SW_SHOW);
-        let _ = SetForegroundWindow(main);
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if IsDialogMessageW(main, &msg).as_bool() {
-                continue;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        with(|s| {
-            let _ = DeleteObject(s.font);
-        });
-    }
-}
-
-fn not_honoured(path: &std::path::Path, why: &qlite::settings::Ignored) -> String {
-    format!("qlite ignores {} because {}, so settings saved there would reach no one.\n\n{}", path.display(), why.reason(), why.fix())
-}
-
-/// The tab each setting's section is on, by the controls that show it.
-fn page_sections(page: usize) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = Vec::new();
-    for (_, p, section, _) in setting_controls() {
-        if p == page && !out.contains(&section) {
-            out.push(section);
-        }
-    }
-    out
-}
-
-/// The keys this window shows: what it sets or frees. Every other key in the file stays.
-fn shown_keys() -> Vec<(&'static str, &'static str)> {
-    let mut out: Vec<(&'static str, &'static str)> = Vec::new();
-    for (_, _, section, key) in setting_controls() {
-        if !out.contains(&(section, key)) {
-            out.push((section, key));
-        }
-    }
-    out
-}
-
-fn admin_fill() {
-    let Some(before) = with(|s| {
-        s.loading = true;
-        s.admin.as_ref().map(|a| a.before.clone())
-    })
-    .flatten() else {
-        return;
-    };
-    let v = &before.settings;
-    let on = |section: &str, key: &str, value: bool| before.sets(section, key).then_some(value);
-    with(|s| {
-        if let Some(a) = s.admin.as_mut() {
-            a.key_free = !before.sets("keys", "preview");
-        }
-    });
-    set_text(item(ID_KEYBOX), &key_label());
-    let theme = if before.sets("view", "theme") { [Choice::System, Choice::Light, Choice::Dark].iter().position(|c| *c == v.theme).unwrap_or(0) } else { 3 };
-    for i in 0..4 {
-        set_check(ID_THEME + i as i32, i == theme);
-    }
-    for (i, (key, _)) in VIEW_LABELS.iter().enumerate() {
-        let sel = match (before.sets("view", key), v.view_mode(key)) {
-            (false, _) => 2,
-            (true, ViewMode::Fill) => 0,
-            (true, _) => 1,
-        };
-        select(ID_VIEW + i as i32, sel);
-    }
-    for (i, t) in SWITCHES.iter().enumerate() {
-        set_tri(ID_TYPE + i as i32, on("types", t.name, v.types.is_on(t.name)));
-    }
-    for (i, m) in opt_in_apps().enumerate() {
-        if let Some(key) = spec(m).setting {
-            set_tri(ID_APP + i as i32, on("apps", key, v.apps.on(m)));
-        }
-    }
-    set_tri(ID_SPACE, on("apps", "space_to_app", v.space_to_app));
-    set_tri(ID_AUTOPLAY, on("media", "autoplay", v.autoplay));
-    set_text(item(ID_ROWS), &if before.sets("sheet", "max_rows") { v.max_rows.to_string() } else { String::new() });
-    set_text(item(ID_COLS), &if before.sets("sheet", "max_cols") { v.max_cols.to_string() } else { String::new() });
-    set_tri(ID_SANDBOX, on("security", "sandbox", v.sandbox));
-    set_tri(ID_HASH, on("program", "hash", v.program_hash));
-    set_tri(ID_VIRUSTOTAL, on("program", "virustotal", v.virustotal));
-    set_tri(ID_DEBUG, on("debug", "enabled", v.debug));
-    set_tri(ID_UPDCHECK, on("updates", "check", v.update_check));
-    let channel = if before.sets("updates", "channel") { CHANNEL_LABELS.iter().position(|(c, _)| *c == v.update_channel).unwrap_or(0) } else { CHANNEL_LABELS.len() };
-    select(ID_CHANNEL, channel);
-    let mut shown = [false; 5];
-    for (page, slot) in shown.iter_mut().enumerate() {
-        let sections = page_sections(page);
-        *slot = !sections.is_empty() && sections.iter().all(|s| before.locks.contains(s));
-    }
-    let page = with(|s| {
-        s.admin.as_mut().map(|a| {
-            a.lock_shown = shown;
-            a.lock_now = shown;
-            a.page
-        })
-    })
-    .flatten()
-    .unwrap_or(0);
-    set_check(ID_LOCK, shown[page]);
-    refresh();
-    enable(ID_APPLY, false);
-    with(|s| s.loading = false);
-}
-
-fn admin_refresh() {
-    let (text, ink) = match tri(ID_SANDBOX) {
-        Some(true) => ("On for everyone: previews can read files but not change them.", Ink::Note),
-        Some(false) => ("Off for everyone: only for remote-desktop add-ins that must load into every program.", Ink::Error),
-        None => ("Each user chooses (on unless they turn it off).", Ink::Note),
-    };
-    set_text(item(ID_SANDBOXNOTE), text);
-    set_text(item(ID_DEBUGNOTE), "Each user's log goes to their own %LOCALAPPDATA%\\qlite.");
-    with(|s| {
-        if let Some(i) = s.inks.iter_mut().find(|(h, _)| ctrl_id(*h) == ID_SANDBOXNOTE) {
-            i.1 = ink;
-        }
-    });
-    unsafe {
-        let _ = InvalidateRect(item(ID_SANDBOXNOTE), None, true);
-    }
-}
-
-/// The file as the controls show it. Err names the problem (and the tab it is on).
-fn admin_gather() -> Result<AdminFile, (usize, &'static str)> {
-    let (before, key, key_free, lock_shown, lock_now) =
-        with(|s| s.admin.as_ref().map(|a| (a.before.clone(), s.key, a.key_free, a.lock_shown, a.lock_now))).flatten().ok_or((0, ""))?;
-    let mut s = before.settings.clone();
-    let shown = shown_keys();
-    // Keys this window doesn't show stay as the file has them.
-    let mut set: Vec<(&'static str, &'static str)> = before.set.iter().copied().filter(|k| !shown.contains(k)).collect();
-    let mut take = |key: (&'static str, &'static str), value: bool| {
-        if !set.contains(&key) && value {
-            set.push(key);
-        }
-    };
-    if !key_free {
-        s.preview_key = key;
-        take(("keys", "preview"), true);
-    }
-    if let Some(i) = (0..3).find(|i| checked(ID_THEME + i)) {
-        s.theme = [Choice::System, Choice::Light, Choice::Dark][i as usize];
-        take(("view", "theme"), true);
-    }
-    for (i, (key, _)) in VIEW_LABELS.iter().enumerate() {
-        match selection(ID_VIEW + i as i32) {
-            2 => {}
-            sel => {
-                s.set_view_mode(key, if sel == 1 { ViewMode::Fit } else { ViewMode::Fill });
-                take(("view", key), true);
-            }
-        }
-    }
-    for (i, t) in SWITCHES.iter().enumerate() {
-        if let Some(on) = tri(ID_TYPE + i as i32) {
-            s.types.set(t.name, on);
-            take(("types", t.name), true);
-        }
-    }
-    for (i, m) in opt_in_apps().enumerate() {
-        if let (Some(on), Some(key)) = (tri(ID_APP + i as i32), spec(m).setting) {
-            s.apps.set(m, on);
-            take(("apps", key), true);
-        }
-    }
-    let bools: [(i32, &'static str, &'static str, fn(&mut Settings, bool)); 7] = [
-        (ID_SPACE, "apps", "space_to_app", |s, v| s.space_to_app = v),
-        (ID_AUTOPLAY, "media", "autoplay", |s, v| s.autoplay = v),
-        (ID_SANDBOX, "security", "sandbox", |s, v| s.sandbox = v),
-        (ID_HASH, "program", "hash", |s, v| s.program_hash = v),
-        (ID_VIRUSTOTAL, "program", "virustotal", |s, v| s.virustotal = v),
-        (ID_DEBUG, "debug", "enabled", |s, v| s.debug = v),
-        (ID_UPDCHECK, "updates", "check", |s, v| s.update_check = v),
-    ];
-    for (id, section, key, put) in bools {
-        if let Some(on) = tri(id) {
-            put(&mut s, on);
-            take((section, key), true);
-        }
-    }
-    for (id, key) in [(ID_ROWS, "max_rows"), (ID_COLS, "max_cols")] {
-        let text = text_of(item(id));
-        if text.trim().is_empty() {
-            continue;
-        }
-        let n = text.trim().parse::<usize>().ok().filter(|&n| n > 0).ok_or((3, "Rows and columns need to be whole numbers above 0, or empty for users to choose."))?;
-        if key == "max_rows" {
-            s.max_rows = n;
-        } else {
-            s.max_cols = n;
-        }
-        take(("sheet", key), true);
-    }
-    if let Some((c, _)) = CHANNEL_LABELS.get(selection(ID_CHANNEL)) {
-        s.update_channel = *c;
-        take(("updates", "channel"), true);
-    }
-    // Locks: a box left as it was filled keeps that tab's sections as the file had them.
-    let mut locks: Vec<&'static str> = Vec::new();
-    let all_pages: Vec<&'static str> = (0..5).flat_map(page_sections).collect();
-    locks.extend(before.locks.iter().copied().filter(|l| !all_pages.contains(l)));
-    for page in 0..5 {
-        let sections = page_sections(page);
-        let now = lock_now[page];
-        if now == lock_shown[page] {
-            locks.extend(sections.iter().copied().filter(|s| before.locks.contains(s)));
-        } else if now {
-            locks.extend(sections);
-        }
-    }
-    Ok(AdminFile { settings: s, set, locks })
-}
-
-/// Saves what changed into the administrator's file, making its folder (owned by the
-/// Administrators group) if need be. False if nothing could be saved (the administrator was
-/// told why), so OK keeps the window open.
-fn admin_apply() -> bool {
-    let main = with(|s| s.main).unwrap_or_default();
-    let after = match admin_gather() {
-        Ok(a) => a,
-        Err((page, why)) => {
-            select_tab(page);
-            message(main, why);
-            return false;
-        }
-    };
-    let Some(before) = with(|s| s.admin.as_ref().map(|a| a.before.clone())).flatten() else { return false };
-    let edits = after.edits_from(&before);
-    if !edits.is_empty() {
-        if let Err(why) = super::admin_window::save_admin_file(&edits) {
-            message(main, &why);
-            return false;
-        }
-        // This session's qlite at once; every other user's follows the file by itself.
-        if let Some(helper) = instance::helper_window() {
-            instance::send(helper, RELOAD_SETTINGS, None);
-        }
-    }
-    with(|s| {
-        s.saved = after.settings.clone();
-        if let Some(a) = s.admin.as_mut() {
-            a.before = after;
-        }
-    });
-    // Filled again from what was saved, so the lock boxes start over from the file.
-    fill();
-    true
 }

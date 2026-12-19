@@ -21,10 +21,10 @@ pub use document::{FlowDocument, NoPictures, PictureSource};
 
 pub use style::{family_for, hex_color, placeholder, RunStyle, DEFAULT_COLOR, DEFAULT_PT};
 
+use super::outline::OutlineItem;
 use super::pictures::{Picture, Pictures};
-use super::Host;
 use super::rich::{self, Atom};
-use super::{theme::Palette, Align, Color, Frame, Item, Measure, Rect, Size, Steps, Viewport};
+use super::{theme::Palette, Align, Color, Family, Frame, Host, Item, Measure, Rect, Size, Steps, TextStyle, Viewport, Wrapped};
 
 /// Table cell padding at 96 dpi.
 const CELL_PAD: i32 = 5;
@@ -37,6 +37,22 @@ pub enum Block {
     Table(Table),
     /// A horizontal line across the column (HTML `<hr>`).
     Rule,
+    /// Fenced code block card with header language tag, syntax-colored lines, and copy pill.
+    CodeBox {
+        lang: String,
+        raw: String,
+        lines: Vec<Vec<(String, Color)>>,
+        bg: Color,
+        border: Color,
+        header_bg: Color,
+        muted: Color,
+    },
+    /// Clickable collapsible AI `<think>` / `<UpdateVariable>` container card.
+    ThinkBox {
+        summary: String,
+        body: Vec<Block>,
+        expanded: bool,
+    },
 }
 
 #[derive(Default)]
@@ -52,6 +68,14 @@ pub struct Para {
     pub label: Option<(String, RunStyle)>,
     /// Style of the paragraph mark: sets an empty paragraph's height.
     pub mark: RunStyle,
+    /// Heading metadata `(level, plain_title)` recorded into the outline when laid out.
+    pub heading: Option<(u8, String)>,
+    /// Crisp 3px left accent bar color (e.g. Markdown blockquotes).
+    pub quote_bar: Option<Color>,
+    /// Subtle tinted background fill behind the paragraph (e.g. Markdown blockquotes).
+    pub bg: Option<Color>,
+    /// Bottom hairline rule color (e.g. under Markdown H1).
+    pub rule_below: Option<Color>,
 }
 
 pub enum Inline {
@@ -63,12 +87,16 @@ pub enum Inline {
     Placeholder { label: &'static str, w: i32, h: i32 },
 }
 
+#[derive(Default)]
 pub struct Table {
     /// Grid column widths in twips (may be empty: equal shares).
     pub grid: Vec<i32>,
     pub rows: Vec<Vec<Cell>>,
     /// Draw cell borders (docx always; HTML when the table asks for them).
     pub borders: bool,
+    /// Academic three-line style (Markdown): bold top/bottom rules, header divider,
+    /// thin row dividers, and generous 8px x 10px cell padding.
+    pub three_line: bool,
 }
 
 pub struct Cell {
@@ -86,18 +114,40 @@ struct Layout {
     width: i32,
     factor: f32,
     items: Vec<Placed>,
+    outline: Vec<OutlineItem>,
+    hits: Vec<HitTarget>,
     /// The first block not laid out yet, the y it starts from and the space after the block
     /// above it.
     next: usize,
     y: i32,
     prev_after: i32,
+    next_code_id: usize,
+    next_think_id: usize,
 }
 
 /// How long a view spends laying out blocks it doesn't show, while the rest is still to do.
 const LAYOUT_SLICE: std::time::Duration = std::time::Duration::from_millis(12);
 
+enum HitTarget {
+    CopyCode { rect: Rect, raw: String, id: usize },
+    ToggleThink { rect: Rect, id: usize },
+}
+
+impl HitTarget {
+    fn rect(&self) -> Rect {
+        match self {
+            HitTarget::CopyCode { rect, .. } | HitTarget::ToggleThink { rect, .. } => *rect,
+        }
+    }
+}
+
 enum Placed {
     Item(Item),
+    /// Non-content UI chrome text (language tag, expand/collapse hint): drawn normally,
+    /// omitted when `vp.text_only` is true so copying selects only document content.
+    UiText { rect: Rect, text: String, style: TextStyle },
+    /// Clickable copy pill on a [`Block::CodeBox`] header.
+    CopyButton { rect: Rect, id: usize, bg: Color, border: Color, style: TextStyle },
     Picture { rect: Rect, key: String },
     Placeholder { rect: Rect, label: &'static str },
 }
@@ -108,16 +158,24 @@ impl Placed {
             Placed::Item(
                 Item::Fill { rect, .. } | Item::Text { rect, .. } | Item::Bitmap { rect, .. } | Item::Shape { rect, .. },
             ) => *rect,
-            Placed::Picture { rect, .. } | Placed::Placeholder { rect, .. } => *rect,
+            Placed::UiText { rect, .. }
+            | Placed::CopyButton { rect, .. }
+            | Placed::Picture { rect, .. }
+            | Placed::Placeholder { rect, .. } => *rect,
         }
     }
 }
 
 struct Flow<'a> {
     factor: f32,
+    line_spacing_pct: u16,
     pal: &'a Palette,
     m: &'a dyn Measure,
     out: Vec<Placed>,
+    outline: Vec<OutlineItem>,
+    hits: Vec<HitTarget>,
+    next_code_id: usize,
+    next_think_id: usize,
 }
 
 impl Flow<'_> {
@@ -157,13 +215,32 @@ impl Flow<'_> {
                 self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, y + gap, width, self.px(1).max(1)), color: self.pal.rule }));
                 (y + 2 * gap + 1, 0)
             }
+            Block::CodeBox { lang, raw, lines, bg, border, header_bg, muted } => {
+                (self.code_box(lang, raw, lines, *bg, *border, *header_bg, *muted, x, y, width), 0)
+            }
+            Block::ThinkBox { summary, body, expanded } => {
+                (self.think_box(summary, body, *expanded, x, y, width), 0)
+            }
         }
     }
 
     fn para(&mut self, p: &Para, x: i32, y: i32, width: i32) -> i32 {
-        let indent = self.tw(p.indent).min(width - 1).max(0);
-        let col_x = x + indent;
-        let col_w = (width - indent).max(1);
+        if let Some((level, title)) = &p.heading {
+            self.outline.push(OutlineItem { level: *level, title: title.clone(), target_y: y, page: None });
+        }
+
+        let quoted = p.quote_bar.is_some() || p.bg.is_some();
+        let bar_w = if p.quote_bar.is_some() { self.px(3).max(2) } else { 0 };
+        let pad_x = if quoted { self.px(12).max(4) } else { 0 };
+        let pad_y = if quoted { self.px(6).max(2) } else { 0 };
+        let inner_left = x + bar_w + pad_x;
+        let inner_w = (width - bar_w - 2 * pad_x).max(1);
+        let indent = self.tw(p.indent).min(inner_w - 1).max(0);
+        let col_x = inner_left + indent;
+        let col_w = (inner_w - indent).max(1);
+        let text_y = y + pad_y;
+        let mark = self.out.len();
+
         // Inline objects never overflow the column: scale them down keeping aspect.
         let fit = |w: i32, h: i32| {
             let (w, h) = (self.px(w).max(1), self.px(h).max(1));
@@ -188,19 +265,45 @@ impl Flow<'_> {
             .collect();
         let empty = p.mark.text_style_in(self.factor, self.pal.text);
         let lines = rich::layout(&atoms, col_w, &empty, self.m);
+        let spacing = if p.heading.is_some() { self.line_spacing_pct.min(135) } else { self.line_spacing_pct };
 
         if let (Some((label, style)), Some(first)) = (&p.label, lines.first()) {
             let style = style.text_style_in(self.factor, self.pal.text);
             let lh = self.m.line_height(&style);
-            let lx = (col_x - self.tw(p.hanging)).max(x);
+            let lead = (rich::line_advance(first, spacing) - first.height) / 2;
+            let lx = (col_x - self.tw(p.hanging)).max(inner_left);
             let lw = self.m.text_width(label, &style);
-            let rect = Rect::new(lx, y + (first.height - lh).max(0), lw, lh);
+            let rect = Rect::new(lx, text_y + lead + (first.height - lh).max(0), lw, lh);
             self.out.push(Placed::Item(Item::Text { rect, text: label.clone(), style }));
         }
 
         let mut items = Vec::new();
         let mut boxes = Vec::new();
-        let end = rich::emit(&lines, col_x, y, col_w, p.align, &mut items, |rect, id| boxes.push((rect, id)));
+        let factor = self.factor;
+        let text_end = rich::emit_with(
+            &lines,
+            col_x,
+            text_y,
+            col_w,
+            p.align,
+            spacing,
+            &mut items,
+            |rect, atom_idx, out| {
+                if let Some(Inline::Text(_, s)) = p.inlines.get(atom_idx) {
+                    if let Some(bg) = s.bg {
+                        let px = (2.0 * factor).round().max(1.0) as i32;
+                        let py = (1.0 * factor).round().max(1.0) as i32;
+                        let bx = (rect.x - px).max(0);
+                        let by = (rect.y - py).max(0);
+                        out.push(Item::Fill {
+                            rect: Rect::new(bx, by, rect.right() + px - bx, rect.bottom() + py - by),
+                            color: bg,
+                        });
+                    }
+                }
+            },
+            |rect, id| boxes.push((rect, id)),
+        );
         self.out.extend(items.into_iter().map(Placed::Item));
         for (rect, id) in boxes {
             self.out.push(match &p.inlines[id] {
@@ -210,7 +313,221 @@ impl Flow<'_> {
                 _ => continue,
             });
         }
+
+        let mut end = text_end + pad_y;
+        if quoted {
+            let content: Vec<Placed> = self.out.drain(mark..).collect();
+            let total_h = (end - y).max(1);
+            if let Some(bg) = p.bg {
+                self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, y, width, total_h), color: bg }));
+            }
+            if let Some(bar) = p.quote_bar {
+                self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, y, bar_w, total_h), color: bar }));
+            }
+            self.out.extend(content);
+        }
+
+        if let Some(rule_col) = p.rule_below {
+            let gap = self.px(6);
+            let rh = self.px(1).max(1);
+            self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, end + gap, width, rh), color: rule_col }));
+            end = end + gap + rh + self.px(4);
+        }
         end
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn code_box(
+        &mut self,
+        lang: &str,
+        raw: &str,
+        lines: &[Vec<(String, Color)>],
+        bg: Color,
+        border: Color,
+        header_bg: Color,
+        muted: Color,
+        x: i32,
+        y: i32,
+        width: i32,
+    ) -> i32 {
+        let id = self.next_code_id;
+        self.next_code_id += 1;
+        let bw = self.px(1).max(1);
+        let header_h = self.px(28).max(18);
+        let pad_x = self.px(12).max(4);
+        let pad_y = self.px(10).max(4);
+
+        let lang_text = if lang.is_empty() { "代码" } else { lang };
+        let lang_style = TextStyle { size: self.px(11).max(8), family: Family::Sans, bold: true, color: muted, ..TextStyle::default() };
+        let lang_lh = self.m.line_height(&lang_style);
+        let lang_w = self.m.text_width(lang_text, &lang_style);
+        let lang_rect = Rect::new(x + pad_x, y + bw + ((header_h - lang_lh) / 2).max(0), lang_w, lang_lh);
+
+        let btn_style = TextStyle { size: self.px(11).max(8), family: Family::Sans, color: muted, align: Align::Center, ..TextStyle::default() };
+        let btn_tw = self.m.text_width("已复制", &btn_style).max(self.m.text_width("复制", &btn_style));
+        let btn_w = btn_tw + self.px(16);
+        let btn_h = self.px(20).max(self.m.line_height(&btn_style) + self.px(4)).min((header_h - 2).max(1));
+        let btn_x = (x + width - pad_x - btn_w).max(x + bw + 2);
+        let btn_y = y + bw + ((header_h - btn_h) / 2).max(0);
+        let btn_rect = Rect::new(btn_x, btn_y, btn_w, btn_h);
+        self.hits.push(HitTarget::CopyCode { rect: btn_rect, raw: raw.to_string(), id });
+
+        let body_top = y + bw + header_h + bw;
+        let code_x = x + pad_x;
+        let code_w = (width - 2 * pad_x).max(1);
+        let base_size = ((10.0 * 96.0 / 72.0 * self.factor).round() as i32).max(1);
+        let base_style = TextStyle { size: base_size, family: Family::Mono, color: self.pal.text, ..TextStyle::default() };
+        let raw_lh = self.m.line_height(&base_style).max(1);
+        let line_step = ((raw_lh as f32 * 1.3).round() as i32).max(raw_lh);
+        let lead = (line_step - raw_lh) / 2;
+
+        let mut code_items = Vec::new();
+        let mut cy = body_top + pad_y;
+        if lines.is_empty() {
+            cy += line_step;
+        } else {
+            for line in lines {
+                if line.is_empty() {
+                    cy += line_step;
+                    continue;
+                }
+                let mut cx = code_x;
+                let mut wrapped_line = false;
+                for (seg_text, seg_color) in line {
+                    if seg_text.is_empty() {
+                        continue;
+                    }
+                    let mut rest = seg_text.as_str();
+                    while !rest.is_empty() {
+                        let style = TextStyle {
+                            color: *seg_color,
+                            wrapped: if wrapped_line { Wrapped::Join } else { Wrapped::No },
+                            ..base_style
+                        };
+                        let avail = (code_x + code_w - cx).max(1);
+                        let full_w = self.m.text_width(rest, &style);
+                        if full_w <= avail {
+                            code_items.push(Placed::Item(Item::Text {
+                                rect: Rect::new(cx, cy + lead, full_w, raw_lh),
+                                text: rest.to_string(),
+                                style,
+                            }));
+                            cx += full_w;
+                            break;
+                        }
+                        // Fit as many characters as possible on the current line.
+                        let mut cut = 0;
+                        for (idx, ch) in rest.char_indices() {
+                            let next = idx + ch.len_utf8();
+                            if self.m.text_width(&rest[..next], &style) <= avail {
+                                cut = next;
+                            } else {
+                                break;
+                            }
+                        }
+                        if cut == 0 {
+                            if cx > code_x {
+                                cx = code_x;
+                                cy += line_step;
+                                wrapped_line = true;
+                                continue;
+                            }
+                            cut = rest.chars().next().map_or(rest.len(), char::len_utf8);
+                        }
+                        let chunk = &rest[..cut];
+                        let w = self.m.text_width(chunk, &style);
+                        code_items.push(Placed::Item(Item::Text {
+                            rect: Rect::new(cx, cy + lead, w, raw_lh),
+                            text: chunk.to_string(),
+                            style,
+                        }));
+                        rest = &rest[cut..];
+                        if !rest.is_empty() {
+                            cx = code_x;
+                            cy += line_step;
+                            wrapped_line = true;
+                        } else {
+                            cx += w;
+                        }
+                    }
+                }
+                cy += line_step;
+            }
+        }
+
+        let total_h = (cy + pad_y + bw - y).max(header_h + 2 * bw);
+        let inner_w = (width - 2 * bw).max(1);
+        let inner_h = (total_h - 2 * bw).max(1);
+        // Outer border and body fill.
+        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, y, width, total_h), color: border }));
+        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x + bw, y + bw, inner_w, inner_h), color: bg }));
+        // Header strip and divider.
+        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x + bw, y + bw, inner_w, header_h), color: header_bg }));
+        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x + bw, y + bw + header_h, inner_w, bw), color: border }));
+        // Header language label and copy pill.
+        self.out.push(Placed::UiText { rect: lang_rect, text: lang_text.to_string(), style: lang_style });
+        self.out.push(Placed::CopyButton { rect: btn_rect, id, bg: self.pal.paper, border, style: btn_style });
+        self.out.extend(code_items);
+        y + total_h + self.px(12)
+    }
+
+    fn think_box(&mut self, summary: &str, body: &[Block], expanded: bool, x: i32, y: i32, width: i32) -> i32 {
+        let id = self.next_think_id;
+        self.next_think_id += 1;
+        let bw = self.px(1).max(1);
+        let bar_w = self.px(3).max(2);
+        let header_h = self.px(32).max(22);
+        let pad_x = self.px(12).max(4);
+        let header_rect = Rect::new(x, y, width, header_h);
+        self.hits.push(HitTarget::ToggleThink { rect: header_rect, id });
+
+        let arrow = if expanded { "\u{25BE}" } else { "\u{25B8}" };
+        let title = format!("{arrow} {summary}");
+        let hint = if expanded { "收起" } else { "展开" };
+        let title_style = TextStyle { size: self.px(12).max(9), family: Family::Sans, bold: true, color: self.pal.muted, ..TextStyle::default() };
+        let hint_style = TextStyle { size: self.px(11).max(8), family: Family::Sans, color: self.pal.soft, align: Align::Right, ..TextStyle::default() };
+        let hint_lh = self.m.line_height(&hint_style);
+        let hint_w = self.m.text_width(hint, &hint_style) + self.px(4);
+        let hint_rect = Rect::new((x + width - pad_x - hint_w).max(x + bar_w + pad_x), y + ((header_h - hint_lh) / 2).max(0), hint_w, hint_lh);
+
+        let title_lh = self.m.line_height(&title_style);
+        let title_x = x + bar_w + pad_x;
+        let title_w = (hint_rect.x - title_x - self.px(8)).max(1);
+        let title_rect = Rect::new(title_x, y + ((header_h - title_lh) / 2).max(0), title_w, title_lh);
+
+        let mark = self.out.len();
+        let total_h = if expanded {
+            let body_pad_y = self.px(8).max(4);
+            let inner_x = x + bar_w + pad_x;
+            let inner_w = (width - bar_w - 2 * pad_x).max(1);
+            let body_start = y + header_h + bw + body_pad_y;
+            let body_end = self.blocks(body, inner_x, body_start, inner_w);
+            (body_end + body_pad_y + bw - y).max(header_h + bw)
+        } else {
+            header_h
+        };
+        let body_items: Vec<Placed> = self.out.drain(mark..).collect();
+
+        // Card border, subtle panel fill, and left accent bar.
+        let inner_w = (width - 2 * bw).max(1);
+        let inner_h = (total_h - 2 * bw).max(1);
+        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, y, width, total_h), color: self.pal.rule }));
+        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x + bw, y + bw, inner_w, inner_h), color: self.pal.panel }));
+        let bar_col = if self.pal.dark {
+            if expanded { self.pal.freeze } else { self.pal.border }
+        } else if expanded {
+            self.pal.accent
+        } else {
+            self.pal.muted
+        };
+        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, y, bar_w, total_h), color: bar_col }));
+        self.out.push(Placed::Item(Item::Text { rect: title_rect, text: title, style: title_style }));
+        self.out.push(Placed::UiText { rect: hint_rect, text: hint.to_string(), style: hint_style });
+        if expanded {
+            self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x + bar_w, y + header_h, (width - bar_w - bw).max(1), bw), color: self.pal.rule }));
+            self.out.extend(body_items);
+        }
+        y + total_h + self.px(10)
     }
 
     fn table(&mut self, t: &Table, x: i32, y: i32, width: i32) -> i32 {
@@ -222,7 +539,9 @@ impl Flow<'_> {
         let mut cols: Vec<i32> = (0..ncols).map(|i| t.grid.get(i).copied().unwrap_or(0).max(0)).collect();
         let total: i32 = cols.iter().sum();
         if total == 0 || cols.contains(&0) {
-            cols = vec![width / ncols as i32; ncols];
+            let base = width / ncols as i32;
+            let rem = width - base * ncols as i32;
+            cols = (0..ncols).map(|i| base + i32::from((i as i32) < rem)).collect();
         } else {
             let px_total = self.tw(total).max(1);
             let target = px_total.min(width);
@@ -235,6 +554,54 @@ impl Flow<'_> {
                 prev = edge;
             }
         }
+        let table_w: i32 = cols.iter().sum();
+
+        if t.three_line {
+            let pad_x = self.px(10).max(2);
+            let pad_y = self.px(8).max(2);
+            let bold_rule = self.px(2).max(2);
+            let thin_rule = self.px(1).max(1);
+            let strong_rule = if self.pal.dark { self.pal.freeze } else { self.pal.soft };
+            let mut row_y = y;
+            // Academic top bold rule.
+            self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, row_y, table_w, bold_rule), color: strong_rule }));
+            row_y += bold_rule;
+            let nrows = t.rows.len();
+            for (row_idx, row) in t.rows.iter().enumerate() {
+                let mut cells = Vec::new();
+                let mut cx = x;
+                let mut col = 0;
+                let mut row_h = 2 * pad_y + self.px(14);
+                let mark = self.out.len();
+                for cell in row {
+                    let w: i32 = cols[col.min(ncols)..(col + cell.span).min(ncols)].iter().sum();
+                    let bottom = self.blocks(&cell.blocks, cx + pad_x, row_y + pad_y, (w - 2 * pad_x).max(1));
+                    row_h = row_h.max(bottom - row_y + pad_y);
+                    cells.push((cx, w, cell.shade));
+                    cx += w;
+                    col += cell.span;
+                }
+                let content: Vec<Placed> = self.out.drain(mark..).collect();
+                for (cx, w, shade) in &cells {
+                    if let Some(color) = shade {
+                        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(*cx, row_y, *w, row_h), color: *color }));
+                    }
+                }
+                self.out.extend(content);
+                row_y += row_h;
+                if row_idx == 0 && nrows > 1 {
+                    self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, row_y, table_w, thin_rule), color: self.pal.border }));
+                    row_y += thin_rule;
+                } else if row_idx + 1 < nrows {
+                    self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, row_y, table_w, thin_rule), color: self.pal.rule }));
+                    row_y += thin_rule;
+                }
+            }
+            // Academic bottom bold rule.
+            self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, row_y, table_w, bold_rule), color: strong_rule }));
+            return row_y + bold_rule + self.px(4);
+        }
+
         let pad = if t.borders { self.px(CELL_PAD).max(1) } else { self.px(2) };
         let mut row_y = y;
         for row in &t.rows {
@@ -273,6 +640,135 @@ impl Flow<'_> {
     }
 }
 
+fn collect_headings(b: &Block, est_y: i32, out: &mut Vec<OutlineItem>) {
+    match b {
+        Block::Para(p) => {
+            if let Some((level, title)) = &p.heading {
+                out.push(OutlineItem { level: *level, title: title.clone(), target_y: est_y, page: None });
+            }
+        }
+        Block::ThinkBox { body, expanded: true, .. } => {
+            for child in body {
+                collect_headings(child, est_y, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn toggle_think_by_id(blocks: &mut [Block], target: usize, cur: &mut usize) -> bool {
+    for b in blocks {
+        match b {
+            Block::ThinkBox { body, expanded, .. } => {
+                let id = *cur;
+                *cur += 1;
+                if id == target {
+                    *expanded = !*expanded;
+                    return true;
+                }
+                if *expanded && toggle_think_by_id(body, target, cur) {
+                    return true;
+                }
+            }
+            Block::Table(t) => {
+                for row in &mut t.rows {
+                    for cell in row {
+                        if toggle_think_by_id(&mut cell.blocks, target, cur) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn set_think_expanded_all(blocks: &mut [Block], expanded: bool) {
+    for b in blocks {
+        match b {
+            Block::ThinkBox { body, expanded: exp, .. } => {
+                *exp = expanded;
+                set_think_expanded_all(body, expanded);
+            }
+            Block::Table(t) => {
+                for row in &mut t.rows {
+                    for cell in row {
+                        set_think_expanded_all(&mut cell.blocks, expanded);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_think_states(blocks: &[Block], out: &mut Vec<bool>) {
+    for b in blocks {
+        match b {
+            Block::ThinkBox { body, expanded, .. } => {
+                out.push(*expanded);
+                collect_think_states(body, out);
+            }
+            Block::Table(t) => {
+                for row in &t.rows {
+                    for cell in row {
+                        collect_think_states(&cell.blocks, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn restore_think_states(blocks: &mut [Block], states: &[bool], fallback: bool) {
+    let mut idx = 0usize;
+    let use_saved = count_think_boxes(blocks) == states.len();
+    apply_think_states(blocks, states, use_saved, fallback, &mut idx);
+}
+
+fn count_think_boxes(blocks: &[Block]) -> usize {
+    let mut n = 0;
+    for b in blocks {
+        match b {
+            Block::ThinkBox { body, .. } => {
+                n += 1 + count_think_boxes(body);
+            }
+            Block::Table(t) => {
+                for row in &t.rows {
+                    for cell in row {
+                        n += count_think_boxes(&cell.blocks);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+fn apply_think_states(blocks: &mut [Block], states: &[bool], use_saved: bool, fallback: bool, idx: &mut usize) {
+    for b in blocks {
+        match b {
+            Block::ThinkBox { body, expanded, .. } => {
+                *expanded = if use_saved { states[*idx] } else { fallback };
+                *idx += 1;
+                apply_think_states(body, states, use_saved, fallback, idx);
+            }
+            Block::Table(t) => {
+                for row in &mut t.rows {
+                    for cell in row {
+                        apply_think_states(&mut cell.blocks, states, use_saved, fallback, idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The view.
 
@@ -284,16 +780,59 @@ pub struct FlowView {
     /// Margins at 96 dpi, zoom 1.
     margin_x: i32,
     margin_y: i32,
+    /// Optional max reading column width at 96 dpi (centered horizontally in wide viewports).
+    max_content_width: Option<i32>,
+    /// Line spacing percentage (100 = default metrics, 175 = comfortable Markdown/CJK reading).
+    line_spacing_pct: u16,
+    host: Host,
     pictures: Pictures,
     layout: Option<Layout>,
     /// Viewed before: later views spend a time slice on the layout still to do.
     viewed: bool,
+    /// CodeBox id whose copy pill was just clicked (shows `"已复制"`).
+    copied_code: Option<usize>,
 }
 
 impl FlowView {
     /// `bg` wakes the window as pictures finish decoding.
     pub fn new(blocks: Vec<Block>, pal: Palette, margin_x: i32, margin_y: i32, bg: Host) -> Self {
-        FlowView { blocks, pal, margin_x, margin_y, pictures: Pictures::new(bg), layout: None, viewed: false }
+        FlowView {
+            blocks,
+            pal,
+            margin_x,
+            margin_y,
+            max_content_width: None,
+            line_spacing_pct: 100,
+            host: bg,
+            pictures: Pictures::new(bg),
+            layout: None,
+            viewed: false,
+            copied_code: None,
+        }
+    }
+
+    /// Configures centered reading column width and line spacing percentage.
+    pub fn with_reading_layout(mut self, max_content_width: Option<i32>, line_spacing_pct: u16) -> Self {
+        self.max_content_width = max_content_width;
+        self.line_spacing_pct = line_spacing_pct.max(100);
+        self
+    }
+
+    pub fn set_max_content_width(&mut self, max_content_width: Option<i32>) {
+        if self.max_content_width != max_content_width {
+            self.max_content_width = max_content_width;
+            self.layout = None;
+            self.viewed = false;
+        }
+    }
+
+    pub fn set_line_spacing_pct(&mut self, line_spacing_pct: u16) {
+        let pct = line_spacing_pct.max(100);
+        if self.line_spacing_pct != pct {
+            self.line_spacing_pct = pct;
+            self.layout = None;
+            self.viewed = false;
+        }
     }
 
     /// The palette it is drawn in.
@@ -310,7 +849,92 @@ impl FlowView {
         }
         self.layout = None;
         self.viewed = false;
+        self.copied_code = None;
         self.pictures.clear();
+    }
+
+    pub(crate) fn think_states(&self) -> Vec<bool> {
+        let mut out = Vec::new();
+        collect_think_states(&self.blocks, &mut out);
+        out
+    }
+
+    pub(crate) fn set_all_think_expanded(&mut self, expanded: bool) {
+        set_think_expanded_all(&mut self.blocks, expanded);
+        self.layout = None;
+        self.viewed = false;
+        self.copied_code = None;
+    }
+
+    /// Document outline items (laid-out heading positions, falling back to scanning any
+    /// blocks not yet laid out).
+    pub fn outline(&self) -> Vec<OutlineItem> {
+        let mut out = Vec::new();
+        match &self.layout {
+            Some(l) if l.next >= self.blocks.len() => {
+                out.extend(l.outline.iter().cloned());
+            }
+            Some(l) => {
+                out.extend(l.outline.iter().cloned());
+                let total_blocks = self.blocks.len();
+                let done = l.next.max(1);
+                let est_total = (l.y as i64 * total_blocks as i64 / done as i64).min(i32::MAX as i64 / 2) as i32;
+                let rem_blocks = total_blocks.saturating_sub(l.next).max(1);
+                let rem_h = (est_total - l.y).max(0);
+                for (offset, b) in self.blocks[l.next..].iter().enumerate() {
+                    let est_y = l.y + (offset as i64 * rem_h as i64 / rem_blocks as i64) as i32;
+                    collect_headings(b, est_y, &mut out);
+                }
+            }
+            None => {
+                for (idx, b) in self.blocks.iter().enumerate() {
+                    collect_headings(b, (idx as i32).saturating_mul(32), &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    fn hit_at(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> Option<usize> {
+        let cx = x.saturating_add(vp.scroll_x);
+        let cy = y.saturating_add(vp.scroll_y);
+        self.layout(vp, m, cy.saturating_add(vp.height), None);
+        let l = self.layout.as_ref()?;
+        l.hits.iter().position(|h| {
+            let r = h.rect();
+            cx >= r.x && cx < r.right() && cy >= r.y && cy < r.bottom()
+        })
+    }
+
+    pub fn clickable_at(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        self.hit_at(vp, m, x, y).is_some()
+    }
+
+    pub fn click(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
+        let idx = self.hit_at(vp, m, x, y)?;
+        enum Action {
+            Copy(String, usize),
+            ToggleThink(usize),
+        }
+        let action = match &self.layout.as_ref()?.hits[idx] {
+            HitTarget::CopyCode { raw, id, .. } => Action::Copy(raw.clone(), *id),
+            HitTarget::ToggleThink { id, .. } => Action::ToggleThink(*id),
+        };
+        match action {
+            Action::Copy(raw, id) => {
+                (self.host.platform.copy_text)(&raw);
+                self.copied_code = Some(id);
+                Some(*vp)
+            }
+            Action::ToggleThink(id) => {
+                if toggle_think_by_id(&mut self.blocks, id, &mut 0) {
+                    self.layout = None;
+                    self.viewed = false;
+                    self.copied_code = None;
+                }
+                Some(*vp)
+            }
+        }
     }
 
     /// The layout at `vp`'s width and zoom, carried on until it reaches `until_y` (or the end),
@@ -320,23 +944,55 @@ impl FlowView {
         let fresh = matches!(&self.layout, Some(l) if l.width == vp.width && l.factor == factor);
         if !fresh {
             self.pictures.clear();
-            self.layout = Some(Layout { width: vp.width, factor, items: Vec::new(), next: 0, y: vp.px(self.margin_y), prev_after: 0 });
+            self.layout = Some(Layout {
+                width: vp.width,
+                factor,
+                items: Vec::new(),
+                outline: Vec::new(),
+                hits: Vec::new(),
+                next: 0,
+                y: vp.px(self.margin_y),
+                prev_after: 0,
+                next_code_id: 0,
+                next_think_id: 0,
+            });
         }
         let l = self.layout.as_mut().expect("set above");
         if l.next < self.blocks.len() {
             let mx = vp.px(self.margin_x);
-            let width = (vp.width - 2 * mx).max(1);
-            let mut flow = Flow { factor, pal: &self.pal, m, out: std::mem::take(&mut l.items) };
+            let avail = (vp.width - 2 * mx).max(1);
+            let (col_x, width) = match self.max_content_width {
+                Some(max_w) => {
+                    let target = vp.px(max_w).min(avail);
+                    (((vp.width - target) / 2).max(mx), target)
+                }
+                None => (mx, avail),
+            };
+            let mut flow = Flow {
+                factor,
+                line_spacing_pct: self.line_spacing_pct,
+                pal: &self.pal,
+                m,
+                out: std::mem::take(&mut l.items),
+                outline: std::mem::take(&mut l.outline),
+                hits: std::mem::take(&mut l.hits),
+                next_code_id: l.next_code_id,
+                next_think_id: l.next_think_id,
+            };
             let started = std::time::Instant::now();
             while let Some(b) = self.blocks.get(l.next) {
                 let more_time = slice.is_some_and(|s| started.elapsed() < s);
                 if l.y >= until_y && !more_time {
                     break;
                 }
-                (l.y, l.prev_after) = flow.block(b, mx, l.y, width, l.prev_after);
+                (l.y, l.prev_after) = flow.block(b, col_x, l.y, width, l.prev_after);
                 l.next += 1;
             }
             l.items = flow.out;
+            l.outline = flow.outline;
+            l.hits = flow.hits;
+            l.next_code_id = flow.next_code_id;
+            l.next_think_id = flow.next_think_id;
         }
         self.layout.as_ref().expect("set above")
     }
@@ -386,7 +1042,7 @@ impl FlowView {
         let label_style = RunStyle { size_pt: Some(9.0), ..RunStyle::default() }.text_style_in(vp.factor(), self.pal.text);
         let (top, bottom) = (vp.scroll_y, vp.scroll_y.saturating_add(vp.height));
         let shift = |r: Rect| Rect::new(r.x - vp.scroll_x, r.y - vp.scroll_y, r.w, r.h);
-        let FlowView { pictures, layout, pal, .. } = self;
+        let FlowView { pictures, layout, pal, copied_code, .. } = self;
         for p in &layout.as_ref().expect("laid out above").items {
             let r = p.rect();
             if r.bottom() <= top || r.y >= bottom {
@@ -405,6 +1061,21 @@ impl FlowView {
                     Item::Bitmap { rect, bitmap } => Item::Bitmap { rect: shift(rect), bitmap },
                     Item::Shape { rect, shape } => Item::Shape { rect: shift(rect), shape },
                 }),
+                Placed::UiText { rect, text, style } => {
+                    f.items.push(Item::Text { rect: shift(*rect), text: text.clone(), style: *style });
+                }
+                Placed::CopyButton { rect, id, bg, border, style } => {
+                    let r = shift(*rect);
+                    let b = vp.px(1);
+                    f.fill(r, *border);
+                    if r.w > 2 * b && r.h > 2 * b {
+                        f.fill(Rect::new(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b), *bg);
+                    }
+                    let label = if *copied_code == Some(*id) { "已复制" } else { "复制" };
+                    let lh = m.line_height(style);
+                    let ty = r.y + ((r.h - lh) / 2).max(0);
+                    f.text(Rect::new(r.x, ty, r.w, lh.min(r.h)), label, *style);
+                }
                 Placed::Picture { rect, key } => {
                     let size = Size { width: rect.w, height: rect.h };
                     match pictures.get(key, size, pal.paper, || load(key)) {
@@ -420,5 +1091,127 @@ impl FlowView {
             pictures.end_view();
         }
         f
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::{platform::{Platform, PORTABLE}, FixedMeasure};
+    use std::sync::Mutex;
+
+    static COPIED: Mutex<Option<String>> = Mutex::new(None);
+
+    fn fake_copy(s: &str) {
+        *COPIED.lock().unwrap() = Some(s.to_string());
+    }
+
+    static TEST_PLATFORM: Platform = Platform { copy_text: fake_copy, ..PORTABLE };
+    const TEST_HOST: Host = Host { platform: &TEST_PLATFORM, ..Host::INLINE };
+
+    #[test]
+    fn centered_reading_width_and_line_spacing() {
+        let blocks = vec![Block::Para(Para {
+            inlines: vec![Inline::Text("这是一段用于验证居中阅读栏和行距排版的中文测试文本，确保宽屏下水平居中。".into(), RunStyle::default())],
+            ..Para::default()
+        })];
+        let mut narrow_view = FlowView::new(
+            vec![Block::Para(Para {
+                inlines: vec![Inline::Text("line1".into(), RunStyle::default()), Inline::Break, Inline::Text("line2".into(), RunStyle::default())],
+                ..Para::default()
+            })],
+            Palette::LIGHT,
+            28,
+            20,
+            Host::INLINE,
+        )
+        .with_reading_layout(Some(720), 100);
+        let mut spaced_view = FlowView::new(
+            vec![Block::Para(Para {
+                inlines: vec![Inline::Text("line1".into(), RunStyle::default()), Inline::Break, Inline::Text("line2".into(), RunStyle::default())],
+                ..Para::default()
+            })],
+            Palette::LIGHT,
+            28,
+            20,
+            Host::INLINE,
+        )
+        .with_reading_layout(Some(720), 175);
+
+        let vp = Viewport::new(1200, 600);
+        let f_norm = narrow_view.view(&vp, &FixedMeasure, &mut |_| None);
+        let f_wide = spaced_view.view(&vp, &FixedMeasure, &mut |_| None);
+        // Column centered: (1200 - 720) / 2 = 240.
+        let x0 = f_wide
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "line1" => Some(rect.x),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(x0, 240);
+
+        let y_gap = |f: &Frame| {
+            let ys: Vec<i32> = f
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Text { rect, .. } => Some(rect.y),
+                    _ => None,
+                })
+                .collect();
+            ys[1] - ys[0]
+        };
+        assert!(y_gap(&f_wide) > y_gap(&f_norm), "175% line spacing must breathe more than 100%");
+
+        let mut cjk = FlowView::new(blocks, Palette::LIGHT, 28, 20, Host::INLINE).with_reading_layout(Some(720), 175);
+        let f_narrow = cjk.view(&Viewport::new(500, 600), &FixedMeasure, &mut |_| None);
+        let nx = f_narrow
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, .. } => Some(rect.x),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(nx, 28, "narrow viewport falls back to margin_x");
+    }
+
+    #[test]
+    fn code_box_copy_button_copies_raw_and_updates_label() {
+        *COPIED.lock().unwrap() = None;
+        let blocks = vec![Block::CodeBox {
+            lang: "rust".into(),
+            raw: "fn main() {}\n".into(),
+            lines: vec![vec![("fn".into(), Color::hex(0x0000FF)), (" main() {}".into(), Palette::LIGHT.text)]],
+            bg: Palette::LIGHT.code_bg,
+            border: Palette::LIGHT.rule,
+            header_bg: Palette::LIGHT.header,
+            muted: Palette::LIGHT.muted,
+        }];
+        let mut view = FlowView::new(blocks, Palette::LIGHT, 28, 20, TEST_HOST);
+        let vp = Viewport::new(800, 600);
+        let f = view.view(&vp, &FixedMeasure, &mut |_| None);
+        let copy_rect = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "复制" => Some(*rect),
+                _ => None,
+            })
+            .expect("copy pill");
+        let (cx, cy) = (copy_rect.x + copy_rect.w / 2, copy_rect.y + copy_rect.h / 2);
+        assert!(view.clickable_at(&vp, &FixedMeasure, cx, cy));
+        assert!(view.click(&vp, &FixedMeasure, cx, cy).is_some());
+        assert_eq!(COPIED.lock().unwrap().as_deref(), Some("fn main() {}\n"));
+
+        let f2 = view.view(&vp, &FixedMeasure, &mut |_| None);
+        assert!(f2.texts().contains(&"已复制"));
+
+        // text_only omits UI chrome labels.
+        let f_text = view.view(&vp.text(), &FixedMeasure, &mut |_| None);
+        assert!(!f_text.texts().contains(&"已复制") && !f_text.texts().contains(&"rust"));
+        assert!(f_text.texts().concat().contains("fn main() {}"));
     }
 }

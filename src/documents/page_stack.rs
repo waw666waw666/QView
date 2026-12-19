@@ -12,9 +12,19 @@
 //! everything, margins and gaps included, so content positions are exactly proportional to
 //! zoom and [`Viewport::zoom_at`](super::Viewport::zoom_at) keeps the point under the cursor still.
 
-use std::{ops::Range, sync::Arc};
+use std::{cell::Cell, ops::Range, sync::Arc};
 
 use super::{theme, Bitmap, Color, Document, Frame, Item, Measure, Rect, Selectable, Size, Steps, TextStyle, ViewMode, Viewport, Wrapped};
+
+thread_local! {
+    static SHOW_LABEL: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Controls whether [`label`] paints the legacy top-left `"1 / 11"` page overlay.
+/// Modern QView chrome disables it because the bottom-right pill already shows the page count.
+pub fn set_show_label(show: bool) {
+    SHOW_LABEL.with(|c| c.set(show));
+}
 
 /// Margin around the stack and gap between pages, in 96-dpi pixels at zoom 1.
 pub const MARGIN: i32 = 8;
@@ -29,6 +39,9 @@ pub fn steps(vp: &Viewport) -> Steps {
 /// Draws the "3 / 12" page label in the window's top-left corner on `bg`. It does not zoom
 /// with the pages.
 pub fn label(f: &mut Frame, vp: &Viewport, layout: &StackLayout, pages: usize, bg: Color) {
+    if !SHOW_LABEL.with(Cell::get) {
+        return;
+    }
     let ui = vp.zoomed(1.0);
     let style = TextStyle::sized(ui.px(13)).colored(theme::surround().title);
     let text = format!("{} / {}", layout.current + 1, pages);

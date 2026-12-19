@@ -406,6 +406,7 @@ impl Chp {
             size_pt: Some(self.size as f32 / 2.0),
             color: self.color,
             family: self.font_mono.then_some(Family::Mono),
+            ..RunStyle::default()
         }
     }
 }
@@ -735,6 +736,7 @@ impl Builder {
             after: pap.after,
             label: self.label.take(),
             mark,
+            ..Para::default()
         }
     }
 
@@ -769,7 +771,7 @@ impl Builder {
             self.rows.push(std::mem::take(&mut self.row));
         }
         if !self.rows.is_empty() {
-            self.blocks.push(Block::Table(Table { grid: Vec::new(), rows: std::mem::take(&mut self.rows), borders: true }));
+            self.blocks.push(Block::Table(Table { grid: Vec::new(), rows: std::mem::take(&mut self.rows), borders: true, ..Table::default() }));
         }
     }
 }

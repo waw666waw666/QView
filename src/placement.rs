@@ -24,6 +24,53 @@ pub struct Monitor {
     pub scale: f32,
 }
 
+/// Picks the monitor holding the most of `explorer`, falling back to the primary monitor.
+fn target_monitor(explorer: Option<WindowRect>, monitors: &[Monitor]) -> Option<&Monitor> {
+    let primary = monitors.first()?;
+    let chosen = explorer
+        .and_then(|e| {
+            monitors
+                .iter()
+                .map(|m| (overlap(e, m.area), m))
+                .filter(|(a, _)| *a > 0)
+                .max_by_key(|(a, _)| *a)
+                .map(|(_, m)| m)
+        })
+        .unwrap_or(primary);
+    Some(chosen)
+}
+
+/// Where the Preview opens in QuickLook-style centered mode.
+///
+/// - `saved`: where the last Preview was left. Used as is while it is still grabbable on a monitor.
+/// - Otherwise (first run, or that monitor is gone) it ALWAYS opens centred on the monitor that
+///   holds most of `explorer` (or the primary monitor), sized to `preset_size * monitor.scale`
+///   clamped to that monitor's work area.
+pub fn place_centered(
+    saved: Option<WindowRect>,
+    preset_size: (i32, i32),
+    explorer: Option<WindowRect>,
+    monitors: &[Monitor],
+) -> WindowRect {
+    if let Some(saved) = saved {
+        if monitors.iter().any(|m| grabbable(saved, m.work)) {
+            return saved;
+        }
+    }
+    let Some(monitor) = target_monitor(explorer, monitors) else {
+        return WindowRect { x: 0, y: 0, width: preset_size.0.max(1), height: preset_size.1.max(1) };
+    };
+    let work = monitor.work;
+    let width = ((preset_size.0 as f32 * monitor.scale).round() as i32).clamp(1, work.width.max(1));
+    let height = ((preset_size.1 as f32 * monitor.scale).round() as i32).clamp(1, work.height.max(1));
+    WindowRect {
+        x: work.x + (work.width - width) / 2,
+        y: work.y + (work.height - height) / 2,
+        width,
+        height,
+    }
+}
+
 /// Where the Preview opens.
 ///
 /// - `saved`: where the last Preview was left. Used as is while it is still on a monitor.
@@ -40,19 +87,9 @@ pub fn place(saved: Option<WindowRect>, explorer: Option<WindowRect>, monitors: 
             return saved;
         }
     }
-    let Some(primary) = monitors.first() else {
+    let Some(monitor) = target_monitor(explorer, monitors) else {
         return WindowRect { x: 0, y: 0, width: DEFAULT_SIZE.0, height: DEFAULT_SIZE.1 };
     };
-    let monitor = explorer
-        .and_then(|e| {
-            monitors
-                .iter()
-                .map(|m| (overlap(e, m.area), m))
-                .filter(|(a, _)| *a > 0)
-                .max_by_key(|(a, _)| *a)
-                .map(|(_, m)| m)
-        })
-        .unwrap_or(primary);
     let work = monitor.work;
     let width = ((DEFAULT_SIZE.0 as f32 * monitor.scale).round() as i32).min(work.width);
     let height = ((DEFAULT_SIZE.1 as f32 * monitor.scale).round() as i32).min(work.height);
@@ -112,5 +149,62 @@ fn overlap(a: WindowRect, b: WindowRect) -> i64 {
         w as i64 * h as i64
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(x: i32, y: i32, width: i32, height: i32) -> WindowRect {
+        WindowRect { x, y, width, height }
+    }
+
+    fn primary() -> Monitor {
+        Monitor { area: r(0, 0, 1920, 1080), work: r(0, 0, 1920, 1040), scale: 1.0 }
+    }
+
+    fn second() -> Monitor {
+        Monitor { area: r(1920, 0, 2560, 1440), work: r(1920, 0, 2560, 1400), scale: 1.5 }
+    }
+
+    #[test]
+    fn place_centered_keeps_grabbable_saved_rect() {
+        let saved = r(120, 80, 900, 620);
+        let explorer = r(0, 0, 700, 900);
+        assert_eq!(place_centered(Some(saved), (980, 680), Some(explorer), &[primary(), second()]), saved);
+    }
+
+    #[test]
+    fn place_centered_always_centers_even_when_room_beside_explorer() {
+        let explorer = r(0, 100, 500, 800);
+        assert_eq!(
+            place_centered(None, (980, 680), Some(explorer), &[primary()]),
+            r((1920 - 980) / 2, (1040 - 680) / 2, 980, 680)
+        );
+    }
+
+    #[test]
+    fn place_centered_uses_explorer_monitor_scale_and_clamps() {
+        // Explorer on 150% secondary monitor: 980x680 * 1.5 = 1470x1020.
+        let explorer = r(2000, 100, 600, 800);
+        assert_eq!(
+            place_centered(None, (980, 680), Some(explorer), &[primary(), second()]),
+            r(1920 + (2560 - 1470) / 2, (1400 - 1020) / 2, 1470, 1020)
+        );
+
+        // Off-screen saved placement falls back to centered on primary.
+        let off = r(9000, 9000, 800, 600);
+        assert_eq!(
+            place_centered(Some(off), (740, 560), None, &[primary()]),
+            r((1920 - 740) / 2, (1040 - 560) / 2, 740, 560)
+        );
+
+        // Small monitor clamps to work area.
+        let small = Monitor { area: r(0, 0, 800, 600), work: r(0, 0, 800, 560), scale: 1.0 };
+        assert_eq!(place_centered(None, (1180, 740), None, &[small]), r(0, 0, 800, 560));
+
+        // Empty monitor list returns preset size at origin.
+        assert_eq!(place_centered(None, (980, 680), None, &[]), r(0, 0, 980, 680));
     }
 }

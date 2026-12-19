@@ -1175,27 +1175,6 @@ fn and_more(more: usize) -> String {
     }
 }
 
-/// A folder in box `r`, from flat fills only (shapes would start GDI+ for every listing, about
-/// 10 ms on the first paint): a tab on the top left, then the body.
-fn folder_icon(f: &mut Frame, r: Rect, color: Color) {
-    let tab_h = (r.h / 5).max(1);
-    f.fill(Rect::new(r.x, r.y, r.w * 2 / 5, tab_h + 1), color);
-    f.fill(Rect::new(r.x, r.y + tab_h, r.w, r.h - tab_h), color);
-}
-
-/// A page in box `r`: its outline, `pen` thick, and two lines of "text".
-fn file_icon(f: &mut Frame, r: Rect, color: Color, pen: i32) {
-    f.fill(Rect::new(r.x, r.y, r.w, pen), color);
-    f.fill(Rect::new(r.x, r.bottom() - pen, r.w, pen), color);
-    f.fill(Rect::new(r.x, r.y, pen, r.h), color);
-    f.fill(Rect::new(r.right() - pen, r.y, pen, r.h), color);
-    let inner = r.w - 4 * pen;
-    if inner > 0 {
-        f.fill(Rect::new(r.x + 2 * pen, r.y + r.h / 3, inner, pen), color);
-        f.fill(Rect::new(r.x + 2 * pen, r.y + r.h * 2 / 3 - pen / 2, inner * 2 / 3, pen), color);
-    }
-}
-
 impl Document for Listing {
     fn kind(&self) -> &'static str {
         match &self.inside {
@@ -1216,10 +1195,12 @@ impl Document for Listing {
         let footer = self.footer();
         let show_all = self.can_show_all();
         self.show_all = None;
+        let pal = theme::palette();
         let colors = theme::surround();
-        let style = TextStyle::sized(vp.px(12)).colored(colors.text);
+        let bg = pal.paper;
+        let style = TextStyle::sized(vp.px(13)).colored(pal.text);
         let dir_style = TextStyle { bold: true, ..style };
-        let dim = style.colored(colors.dim);
+        let dim = style.colored(pal.soft);
         let Layout { pad, row_h, top } = self.layout(vp, m);
         let date_w = m.text_width("0000-00-00 00:00", &dim) + vp.px(4);
         let size_w = m.text_width("000.0 KB", &dim) + vp.px(4);
@@ -1227,16 +1208,14 @@ impl Document for Listing {
         let date_x = (vp.width - pad - date_w).max(pad);
         let size_x = (date_x - gap - size_w).max(pad);
         let name_w = (size_x - gap - pad).max(0);
-        let indent = vp.px(16);
-        let arrow_w = vp.px(14);
-        let icon_w = vp.px(14);
-        let icon_h = vp.px(11);
-        let icon_gap = vp.px(6);
+        let indent = vp.px(20);
+        let arrow_w = vp.px(16);
+        let icon_w = vp.px(18);
+        let icon_gap = vp.px(8);
         let dark = theme::is_dark();
-        let folder_color = if dark { Color::hex(0xD8A545) } else { Color::hex(0xE0A93A) };
-        let stripe = mix(colors.bg, colors.text, if dark { 0.05 } else { 0.035 });
-        let rule = mix(colors.bg, colors.text, 0.18);
-        let picked = if dark { Color::hex(0x2E4A66) } else { Color::hex(0xCCE4F7) };
+        let stripe = mix(bg, pal.text, if dark { 0.035 } else { 0.022 });
+        let rule = pal.rule;
+        let picked = pal.selection;
 
         // A finished copy clears the picks; its message stays in the bar until the next click.
         let state = self.copy.as_ref().map(|j| j.state());
@@ -1259,16 +1238,16 @@ impl Document for Listing {
         let extent = Size { width: vp.width, height: top + pad + count as i32 * row_h + bar_h };
         let line = row_h;
         let steps = Steps { line_x: line, line_y: line, page_y: (vp.height - line).max(line), wheel_y: 3 * line };
-        let mut f = Frame::new(colors.bg, extent, steps);
+        let mut f = Frame::new(bg, extent, steps);
 
         // A summary line and the column names above the rows, once there are rows.
         if !self.rows.is_empty() && vp.scroll_y < top {
             let y = pad - vp.scroll_y;
             f.text(Rect::new(pad, y, (vp.width - 2 * pad).max(0), row_h), self.summary(), style.colored(colors.soft));
             let y = y + row_h;
-            f.text(Rect::new(pad, y, name_w, row_h), "Name", dim);
-            f.text(Rect::new(size_x, y, size_w, row_h), "Size", TextStyle { align: Align::Right, ..dim });
-            f.text(Rect::new(date_x, y, date_w, row_h), "Modified", dim);
+            f.text(Rect::new(pad, y, name_w, row_h), "名称", dim);
+            f.text(Rect::new(size_x, y, size_w, row_h), "大小", TextStyle { align: Align::Right, ..dim });
+            f.text(Rect::new(date_x, y, date_w, row_h), "修改时间", dim);
             f.fill(Rect::new(pad, y + row_h + vp.px(2), (vp.width - 2 * pad).max(0), vp.px(1)), rule);
         }
 
@@ -1288,13 +1267,8 @@ impl Document for Listing {
                         arrow(&mut f, x + arrow_w / 2, y + row_h / 2, vp.px(4), self.opens[at], colors.dim);
                     }
                     let x = x + arrow_w;
-                    if r.is_dir {
-                        folder_icon(&mut f, Rect::new(x, y + (row_h - icon_h) / 2, icon_w, icon_h), folder_color);
-                    } else {
-                        let h = icon_h + vp.px(2);
-                        let w = (h as f32 * 0.78).round() as i32;
-                        file_icon(&mut f, Rect::new(x + (icon_w - w) / 2, y + (row_h - h) / 2, w, h), colors.dim, vp.px(1));
-                    }
+                    let kind = super::file_icons::FileIconKind::for_entry(&r.name, r.is_dir);
+                    super::file_icons::draw(&mut f, Rect::new(x, y + (row_h - icon_w) / 2, icon_w, icon_w), kind, dark);
                     let text_x = x + icon_w + icon_gap;
                     let s = if r.is_dir { dir_style } else { style };
                     f.text(Rect::new(text_x, y + vp.px(3), (pad + name_w - text_x).max(0), row_h), r.name.clone(), s);
@@ -1481,6 +1455,60 @@ impl Document for Listing {
     fn servers_answered(&mut self, ask: u32, yes: bool) -> bool {
         self.inside.as_mut().is_some_and(|i| i.doc.servers_answered(ask, yes))
     }
+
+    fn outline(&self) -> Vec<super::outline::OutlineItem> {
+        self.inside.as_ref().map_or_else(Vec::new, |i| i.doc.outline())
+    }
+
+    fn outline_scroll(&self, vp: &Viewport, item: &super::outline::OutlineItem) -> i32 {
+        self.inside.as_ref().map_or(item.target_y, |i| i.doc.outline_scroll(vp, item))
+    }
+
+    fn active_outline(&self, vp: &Viewport) -> Option<usize> {
+        self.inside.as_ref().and_then(|i| i.doc.active_outline(vp))
+    }
+
+    fn docx_exact_mode(&self) -> Option<bool> {
+        self.inside.as_ref().and_then(|i| i.doc.docx_exact_mode())
+    }
+
+    fn docx_upgrading(&self) -> bool {
+        self.inside.as_ref().is_some_and(|i| i.doc.docx_upgrading())
+    }
+
+    fn toggle_docx_mode(&mut self) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.doc.toggle_docx_mode())
+    }
+
+    fn apply_word_pdf(&mut self, pdf: Box<dyn Document>) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.doc.apply_word_pdf(pdf))
+    }
+
+    fn word_pdf_failed(&mut self) {
+        if let Some(i) = self.inside.as_mut() {
+            i.doc.word_pdf_failed();
+        }
+    }
+
+    fn md_filter_ai(&self) -> Option<bool> {
+        self.inside.as_ref().and_then(|i| i.doc.md_filter_ai())
+    }
+
+    fn set_md_filter_ai(&mut self, on: bool) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.doc.set_md_filter_ai(on))
+    }
+
+    fn rotate_image_cw(&mut self) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.doc.rotate_image_cw())
+    }
+
+    fn toggle_image_checker(&mut self) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.doc.toggle_image_checker())
+    }
+
+    fn image_checker(&self) -> bool {
+        self.inside.as_ref().is_some_and(|i| i.doc.image_checker())
+    }
 }
 
 /// The "Back" button over a file previewed from the archive: top centre, like a tab, so it
@@ -1488,7 +1516,7 @@ impl Document for Listing {
 /// a workbook's sheet tabs (bottom). Returns where it was drawn.
 fn back_button(f: &mut Frame, vp: &Viewport, m: &dyn Measure) -> Rect {
     let style = TextStyle::sized(vp.px(12)).colored(Color::hex(0xFFFFFF));
-    let text = "\u{2039}  Back to the archive";
+    let text = "\u{2039}  返回列表";
     let w = m.text_width(text, &style) + vp.px(20);
     let h = m.line_height(&style) + vp.px(8);
     let r = Rect::new((vp.width - w) / 2, vp.px(8), w, h);
@@ -1511,9 +1539,9 @@ struct Layout {
 
 impl Listing {
     fn layout(&self, vp: &Viewport, m: &dyn Measure) -> Layout {
-        let style = TextStyle::sized(vp.px(12));
-        let pad = vp.px(16);
-        let row_h = m.line_height(&style) + vp.px(6);
+        let style = TextStyle::sized(vp.px(13));
+        let pad = vp.px(18);
+        let row_h = (m.line_height(&style) + vp.px(10)).max(vp.px(28));
         let head_h = if self.rows.is_empty() { 0 } else { 2 * row_h + vp.px(4) };
         Layout { pad, row_h, top: pad + head_h }
     }

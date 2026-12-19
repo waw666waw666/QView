@@ -5,8 +5,11 @@
 //! media player, fonts, signatures, clipboard and browser.
 
 use std::{
-    path::Path,
-    sync::atomic::{AtomicIsize, Ordering},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicIsize, Ordering},
+        Mutex,
+    },
 };
 
 use qlite::documents::{
@@ -49,6 +52,7 @@ pub static WINDOWS: Platform = Platform {
     look_up_hash,
     copy_out: super::copy_out::start,
     on_network: |p| super::on_network(p.as_os_str()),
+    request_word_pdf,
 };
 
 /// How the Viewer's documents reach outside themselves: threads, this window, Windows.
@@ -114,10 +118,19 @@ fn decode_image(bytes: &[u8], max: Size, bg: Color) -> Result<Bitmap, String> {
 
 /// The Preview window, for [`wake`]; 0 until it exists.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Queued Word exact-print-page PDF request emitted during initial `ShownFile::open`
+/// before `CreateWindowExW` creates the Preview HWND; flushed in [`set_wake_window`].
+static PENDING_WORD_PDF: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// The window that [`wake`] repaints (one Preview per Viewer process).
 pub fn set_wake_window(hwnd: HWND) {
     WINDOW.store(hwnd.0 as isize, Ordering::Release);
+    if !hwnd.0.is_null() {
+        let pending = PENDING_WORD_PDF.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(path) = pending {
+            let _ = super::decoder_broker::request_word_pdf(hwnd, &path);
+        }
+    }
 }
 
 /// The Preview window of this process (null before it exists).
@@ -149,4 +162,19 @@ fn look_up_hash(hex: &str) {
         }
     }
     super::update::open_url(&url);
+}
+
+fn request_word_pdf(path: &Path) -> bool {
+    let hwnd = wake_window();
+    if !hwnd.0.is_null() {
+        *PENDING_WORD_PDF.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return super::decoder_broker::request_word_pdf(hwnd, path);
+    }
+    // Cold launch: ShownFile::open runs before CreateWindowExW creates the Viewer HWND.
+    // Queue the path when the Helper's decoder broker is available and flush in set_wake_window.
+    if super::decoder_broker::window().is_none() {
+        return false;
+    }
+    *PENDING_WORD_PDF.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
+    true
 }

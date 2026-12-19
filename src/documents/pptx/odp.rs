@@ -443,6 +443,7 @@ impl Reader<'_> {
             }),
             color: get("color").and_then(odf_color),
             family: get("font-family").or_else(|| get("font-name")).map(family_for),
+            ..RunStyle::default()
         }
         .over(base)
     }

@@ -224,6 +224,10 @@ impl Frame {
         self.items.push(Item::Text { rect, text: text.into(), style });
     }
 
+    pub fn shape(&mut self, rect: Rect, shape: Arc<Vector>) {
+        self.items.push(Item::Shape { rect, shape });
+    }
+
     /// Every text item's string, in paint order. Handy for tests and tracing.
     pub fn texts(&self) -> Vec<&str> {
         self.items

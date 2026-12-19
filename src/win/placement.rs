@@ -4,8 +4,8 @@
 
 use qlite::{
     file_managers::{self, Switches},
-    placement::{cascade, place, Monitor, CASCADE_STEP},
-    settings::{self, WindowRect},
+    placement::{cascade, place, place_centered, Monitor, CASCADE_STEP},
+    settings::{self, WinSize, WindowRect},
 };
 use windows::Win32::{
     Foundation::{BOOL, HWND, LPARAM, RECT, TRUE},
@@ -41,8 +41,15 @@ pub fn off_pinned(at: WindowRect, pinned: &[HWND]) -> WindowRect {
 }
 
 /// Where a new Preview window goes, from its saved placement and the screen as it is now.
+#[allow(dead_code)]
 pub fn initial_rect(saved: Option<WindowRect>) -> WindowRect {
     unsafe { place(saved, explorer_rect(), &monitors()) }
+}
+
+/// Where a fresh QView popup opens: dead-center on the active monitor (matching QuickLook)
+/// sized to `preset`, or restoring `saved` when still grabbable on screen.
+pub fn initial_rect_for(saved: Option<WindowRect>, preset: WinSize) -> WindowRect {
+    unsafe { place_centered(saved, preset.dimensions(), explorer_rect(), &monitors()) }
 }
 
 /// The Explorer window the user pressed Space in: the foreground window when the Viewer

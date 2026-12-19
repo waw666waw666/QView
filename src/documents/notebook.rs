@@ -182,7 +182,7 @@ fn code_box(code: &str, syntax: Syntax, style: RunStyle, pal: &Palette) -> Block
         }
     }
     let cell = Cell { span: 1, shade: Some(pal.code_bg), blocks: vec![Block::Para(Para { inlines, mark: style, ..Para::default() })] };
-    Block::Table(Table { grid: Vec::new(), rows: vec![vec![cell]], borders: true })
+    Block::Table(Table { grid: Vec::new(), rows: vec![vec![cell]], borders: true, ..Table::default() })
 }
 
 fn text_para(text: &str, style: RunStyle) -> Block {

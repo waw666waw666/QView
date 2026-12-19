@@ -650,6 +650,7 @@ extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
 
 /// Starts this window elevated (Windows asks for consent first), from `owner`, the About tab.
 /// False if it didn't start (the prompt was declined).
+#[allow(dead_code)]
 pub fn start_elevated(owner: HWND) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let exe = wide(&exe.display().to_string());

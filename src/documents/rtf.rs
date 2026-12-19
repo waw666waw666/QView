@@ -305,6 +305,7 @@ impl Builder {
             size_pt: Some(g.half_pt.max(2) as f32 / 2.0),
             color: self.colors.get(g.color).copied().flatten(),
             family: Some(font.family),
+            ..RunStyle::default()
         };
         let cp = if font.codepage != 0 { font.codepage } else { self.codepage };
         (style, cp, font.symbol)
@@ -386,6 +387,7 @@ impl Builder {
             after: p.after,
             label: self.label.take(),
             mark,
+            ..Para::default()
         };
         if p.in_table {
             self.cell.push(Block::Para(para));
@@ -428,7 +430,7 @@ impl Builder {
             let rows = std::mem::take(&mut self.rows);
             let grid = std::mem::take(&mut self.grid);
             let grid = if grid.len() == rows.iter().map(Vec::len).max().unwrap_or(0) { grid } else { Vec::new() };
-            self.blocks.push(Block::Table(Table { grid, rows, borders: true }));
+            self.blocks.push(Block::Table(Table { grid, rows, borders: true, ..Table::default() }));
         }
     }
 }

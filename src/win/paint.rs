@@ -59,7 +59,7 @@ impl Gdi {
             self.fonts_created.set(self.fonts_created.get() + 1);
             let loaded: Vec<u16>;
             let face = match s.family {
-                Family::Sans => w!("Segoe UI"),
+                Family::Sans => w!("Microsoft YaHei UI"),
                 Family::Serif => w!("Cambria"),
                 Family::Mono => w!("Consolas"),
                 // A font file's own face, loaded for this process while its preview is open.
@@ -68,7 +68,7 @@ impl Gdi {
                         loaded = name.encode_utf16().chain([0]).collect();
                         PCWSTR(loaded.as_ptr())
                     }
-                    None => w!("Segoe UI"),
+                    None => w!("Microsoft YaHei UI"),
                 },
             };
             CreateFontW(
@@ -165,14 +165,103 @@ pub unsafe fn paint_buffered(hdc: HDC, gdi: &Gdi, frame: &Frame, client: RECT) -
     st
 }
 
+/// Paints `doc_frame` clipped into `doc_rect` and `chrome_frame` across full `client` into
+/// ONE off-screen compatible bitmap, blitting the final composite in a single step and
+/// releasing the bitmap immediately (zero retained backbuffer RAM when idle).
+pub unsafe fn paint_composite(
+    hdc: HDC,
+    gdi: &Gdi,
+    bg: Color,
+    doc_frame: &Frame,
+    doc_rect: Rect,
+    chrome_frame: &Frame,
+    client: RECT,
+) -> PaintStats {
+    let (w, h) = (client.right - client.left, client.bottom - client.top);
+    if w <= 0 || h <= 0 {
+        return PaintStats::default();
+    }
+    let mem = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, w, h);
+    if mem.is_invalid() || bmp.is_invalid() {
+        if !bmp.is_invalid() {
+            let _ = DeleteObject(bmp);
+        }
+        if !mem.is_invalid() {
+            let _ = DeleteDC(mem);
+        }
+        return paint_composite_into(hdc, gdi, bg, doc_frame, doc_rect, chrome_frame, client);
+    }
+    let old = SelectObject(mem, bmp);
+    let st = paint_composite_into(mem, gdi, bg, doc_frame, doc_rect, chrome_frame, client);
+    let _ = BitBlt(hdc, client.left, client.top, w, h, mem, client.left, client.top, SRCCOPY);
+    SelectObject(mem, old);
+    let _ = DeleteObject(bmp);
+    let _ = DeleteDC(mem);
+    st
+}
+
+unsafe fn paint_composite_into(
+    target: HDC,
+    gdi: &Gdi,
+    bg: Color,
+    doc_frame: &Frame,
+    doc_rect: Rect,
+    chrome_frame: &Frame,
+    client: RECT,
+) -> PaintStats {
+    let bg_brush = CreateSolidBrush(colorref(bg));
+    FillRect(target, &client, bg_brush);
+    let _ = DeleteObject(bg_brush);
+
+    let mut total = PaintStats::default();
+    if doc_rect.w > 0 && doc_rect.h > 0 {
+        let saved = SaveDC(target);
+        let clip = rect(doc_rect);
+        IntersectClipRect(target, clip.left, clip.top, clip.right, clip.bottom);
+        // Offset coordinates explicitly instead of SetViewportOrgEx so both GDI and GDI+
+        // shapes share the exact same clip and origin on memory DCs.
+        let st_doc = paint_items(target, gdi, doc_frame, clip, (doc_rect.x, doc_rect.y), true);
+        let _ = RestoreDC(target, saved);
+        total.fill_ms += st_doc.fill_ms;
+        total.text_ms += st_doc.text_ms;
+        total.bitmap_ms += st_doc.bitmap_ms;
+        total.texts += st_doc.texts;
+        total.fonts_created += st_doc.fonts_created;
+    }
+
+    let st_chrome = paint_items(target, gdi, chrome_frame, client, (0, 0), false);
+    total.fill_ms += st_chrome.fill_ms;
+    total.text_ms += st_chrome.text_ms;
+    total.bitmap_ms += st_chrome.bitmap_ms;
+    total.texts += st_chrome.texts;
+    total.fonts_created += st_chrome.fonts_created;
+    total
+}
+
 /// Paints `frame` onto `hdc`, whose client area is `client`.
 pub unsafe fn paint_frame(hdc: HDC, gdi: &Gdi, frame: &Frame, client: RECT) -> PaintStats {
+    paint_items(hdc, gdi, frame, client, (0, 0), true)
+}
+
+unsafe fn paint_items(
+    hdc: HDC,
+    gdi: &Gdi,
+    frame: &Frame,
+    clip_rect: RECT,
+    offset: (i32, i32),
+    fill_bg: bool,
+) -> PaintStats {
     let fonts_before = gdi.fonts_created.get();
     let mut st = PaintStats::default();
+    let (ox, oy) = offset;
+    let shift = |r: Rect| Rect::new(r.x + ox, r.y + oy, r.w, r.h);
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
     let mut brushes: HashMap<Color, HBRUSH> = HashMap::new();
     let mut brush = |c: Color| *brushes.entry(c).or_insert_with(|| CreateSolidBrush(colorref(c)));
-    FillRect(hdc, &client, brush(frame.background));
+    if fill_bg {
+        FillRect(hdc, &clip_rect, brush(frame.background));
+    }
     SetBkMode(hdc, TRANSPARENT);
     let old_font = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
     // Shapes are drawn with GDI+, which holds the DC until released before GDI draws again.
@@ -184,16 +273,17 @@ pub unsafe fn paint_frame(hdc: HDC, gdi: &Gdi, frame: &Frame, client: RECT) -> P
         }
         match item {
             Item::Shape { rect: r, shape } => {
-                canvas.shape(*r, shape);
+                canvas.shape(shift(*r), shape);
                 // Counted with fills: both are flat drawing, and the debug log keeps its fields.
                 st.fill_ms += ms(t);
             }
             Item::Fill { rect: r, color } => {
-                FillRect(hdc, &rect(*r), brush(*color));
+                FillRect(hdc, &rect(shift(*r)), brush(*color));
                 st.fill_ms += ms(t);
             }
             Item::Text { style, .. } if style.hidden => {}
             Item::Text { rect: r, text, style } => {
+                let r = shift(*r);
                 st.texts += 1;
                 let started = t;
                 let t: Vec<u16> = text.encode_utf16().collect();
@@ -213,16 +303,17 @@ pub unsafe fn paint_frame(hdc: HDC, gdi: &Gdi, frame: &Frame, client: RECT) -> P
                     };
                     (x, r.y)
                 };
-                let clip = rect(*r);
+                let clip = rect(r);
                 let _ = ExtTextOutW(hdc, x, y, ETO_CLIPPED, Some(&clip), PCWSTR(t.as_ptr()), t.len() as u32, None);
                 st.text_ms += ms(started);
             }
             Item::Bitmap { rect: r, bitmap } if bitmap.alpha => {
-                paint_see_through(hdc, *r, bitmap);
+                paint_see_through(hdc, shift(*r), bitmap);
                 st.bitmap_ms += ms(t);
             }
             Item::Bitmap { bitmap, .. } if !whole(bitmap) => {}
             Item::Bitmap { rect: r, bitmap } => {
+                let r = shift(*r);
                 let bmi = bitmap_info(bitmap.width, bitmap.height);
                 if r.w == bitmap.width && r.h == bitmap.height {
                     SetDIBitsToDevice(
@@ -264,7 +355,7 @@ pub unsafe fn paint_frame(hdc: HDC, gdi: &Gdi, frame: &Frame, client: RECT) -> P
     canvas.release();
     SelectObject(hdc, old_font);
     if !frame.marks.is_empty() {
-        paint_marks(hdc, &frame.marks);
+        paint_marks(hdc, &frame.marks, offset);
     }
     for b in brushes.into_values() {
         let _ = DeleteObject(b);
@@ -275,7 +366,8 @@ pub unsafe fn paint_frame(hdc: HDC, gdi: &Gdi, frame: &Frame, client: RECT) -> P
 
 /// Selected text: the system highlight colour laid over the rects, see-through so text and
 /// page images under it still show.
-unsafe fn paint_marks(hdc: HDC, marks: &[Rect]) {
+unsafe fn paint_marks(hdc: HDC, marks: &[Rect], offset: (i32, i32)) {
+    let (ox, oy) = offset;
     let c = GetSysColor(COLOR_HIGHLIGHT);
     // One premultiplied BGRA pixel, stretched over each rect.
     const ALPHA: u32 = 0x60;
@@ -294,7 +386,7 @@ unsafe fn paint_marks(hdc: HDC, marks: &[Rect]) {
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
     for m in marks {
         if m.w > 0 && m.h > 0 {
-            let _ = AlphaBlend(hdc, m.x, m.y, m.w, m.h, mdc, 0, 0, 1, 1, blend);
+            let _ = AlphaBlend(hdc, m.x + ox, m.y + oy, m.w, m.h, mdc, 0, 0, 1, 1, blend);
         }
     }
     SelectObject(mdc, old);

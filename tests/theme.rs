@@ -148,7 +148,7 @@ fn the_surround_and_folder_follow_the_theme_both_ways() {
         theme::set_dark(dark);
         let mut folder = documents::open(&dir.join("sub"), &OpenContext::default());
         let f = frame(&mut folder);
-        assert_eq!(f.background, theme::surround().bg);
+        assert_eq!(f.background, theme::palette().paper);
         assert_eq!(luma(f.background) < 0.5, dark, "folder background in {} mode", if dark { "dark" } else { "light" });
         let text = f.items.iter().find_map(|i| match i {
             Item::Text { style, .. } => Some(style.color),
@@ -209,10 +209,10 @@ fn the_palettes_are_light_and_dark() {
 
 #[test]
 fn theme_choice_reads_and_writes_in_the_settings_file() {
-    assert_eq!(Settings::parse(settings::DEFAULT_FILE).settings.theme, Choice::System);
+    assert_eq!(Settings::parse(settings::DEFAULT_FILE).settings.theme, Choice::Light);
     assert_eq!(Settings::parse("[view]\ntheme = \"dark\"\n").settings.theme, Choice::Dark);
     let bad = Settings::parse("[view]\ntheme = \"purple\"\n");
-    assert_eq!(bad.settings.theme, Choice::System);
+    assert_eq!(bad.settings.theme, Choice::Light);
     assert!(bad.problems[0].contains("view.theme"), "{:?}", bad.problems);
 
     let text = "[view]\n# mine\npdf = \"fit\"\ntheme = \"light\"   # kept\n";

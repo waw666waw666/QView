@@ -457,6 +457,7 @@ fn run_style(rpr: &Node, theme: &Theme) -> RunStyle {
             .and_then(|f| theme.color_in(f))
             .or_else(|| rpr.child("gradFill").and_then(|g| g.child("gsLst")?.elems().find_map(|s| theme.color_in(s)))),
         family: rpr.child("latin").and_then(|l| l.attr("typeface")).filter(|t| !t.starts_with('+')).map(family_for),
+        ..RunStyle::default()
     }
 }
 

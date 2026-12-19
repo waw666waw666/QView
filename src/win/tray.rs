@@ -94,7 +94,7 @@ pub fn create(send: fn(Event)) {
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("qlite_tray"),
-            w!("qlite"),
+            w!("QView"),
             WINDOW_STYLE::default(),
             0,
             0,
@@ -141,10 +141,10 @@ fn add_icon() {
 
 fn tip() -> &'static str {
     match (PAUSED.load(Ordering::Relaxed), super::debug::on()) {
-        (true, false) => "qlite (paused)",
-        (true, true) => "qlite (paused, debug log on)",
-        (false, false) => "qlite: Space previews the selected file",
-        (false, true) => "qlite: Space previews the selected file (debug log on)",
+        (true, false) => "QView（已暂停）",
+        (true, true) => "QView（已暂停，调试日志已开启）",
+        (false, false) => "QView：选中文件按空格即可预览",
+        (false, true) => "QView：选中文件按空格即可预览（调试日志已开启）",
     }
 }
 
@@ -164,7 +164,7 @@ pub fn notify(text: &str) {
     let mut nid = icon_data();
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
-    fill(&mut nid.szInfoTitle, "qlite");
+    fill(&mut nid.szInfoTitle, "QView");
     fill(&mut nid.szInfo, text);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -282,36 +282,36 @@ fn send(event: Event) {
 unsafe fn show_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let checked = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
-    let _ = AppendMenuW(menu, MF_STRING | checked(PAUSED.load(Ordering::Relaxed)), CMD_PAUSE, w!("Pause"));
+    let _ = AppendMenuW(menu, MF_STRING | checked(PAUSED.load(Ordering::Relaxed)), CMD_PAUSE, w!("暂停预览"));
     if super::package::packaged() {
         // The package's startup task is switched in Settings, which the item opens.
-        let _ = AppendMenuW(menu, MF_STRING, CMD_STARTUP, w!("Start with Windows..."));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_STARTUP, w!("开机自启..."));
     } else {
         let mine = startup_on();
         if !mine && machine_startup().is_some() {
-            // The administrator starts qlite for everyone; a user entry too would only start a
+            // The administrator starts QView for everyone; a user entry too would only start a
             // second Helper that exits again. A user who has one can still untick it.
-            let _ = AppendMenuW(menu, MF_STRING | MF_CHECKED | MF_GRAYED, CMD_STARTUP, w!("Start with Windows (on for everyone)"));
+            let _ = AppendMenuW(menu, MF_STRING | MF_CHECKED | MF_GRAYED, CMD_STARTUP, w!("开机自启（已为所有用户启用）"));
         } else {
-            let _ = AppendMenuW(menu, MF_STRING | checked(mine), CMD_STARTUP, w!("Start with Windows"));
+            let _ = AppendMenuW(menu, MF_STRING | checked(mine), CMD_STARTUP, w!("开机自启"));
         }
     }
     if let Ok(themes) = CreatePopupMenu() {
         let current = THEME.load(Ordering::Relaxed);
-        for (choice, label) in [(Choice::System, w!("Follow system")), (Choice::Light, w!("Light")), (Choice::Dark, w!("Dark"))] {
+        for (choice, label) in [(Choice::System, w!("跟随系统")), (Choice::Light, w!("经典纯白")), (Choice::Dark, w!("中性暗黑"))] {
             let _ = AppendMenuW(themes, MF_STRING, CMD_THEME + choice.code(), label);
         }
         // Radio dots rather than ticks: one of the three is always on.
         let _ = CheckMenuRadioItem(themes, CMD_THEME as u32, (CMD_THEME + 2) as u32, (CMD_THEME + current) as u32, MF_BYCOMMAND.0);
         // Destroyed with `menu`.
-        let _ = AppendMenuW(menu, MF_POPUP, themes.0 as usize, w!("Theme"));
+        let _ = AppendMenuW(menu, MF_POPUP, themes.0 as usize, w!("外观主题"));
     }
-    let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("Settings"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("自定义布局与设置..."));
     if super::debug::on() {
-        let _ = AppendMenuW(menu, MF_STRING, CMD_DEBUG_LOG, w!("Open debug log"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_DEBUG_LOG, w!("打开调试日志"));
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Exit"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("退出 QView"));
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     // Without this the menu doesn't close when the user clicks elsewhere.

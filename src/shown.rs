@@ -90,8 +90,8 @@ impl ShownFile {
 
     /// The window's title bar text.
     pub fn window_title(&self) -> String {
-        let pin = if self.pinned { "Pinned: " } else { "" };
-        format!("{pin}{} - qlite", self.title)
+        let pin = if self.pinned { "已钉住: " } else { "" };
+        format!("{pin}{} - QView", self.title)
     }
 
     pub fn pinned(&self) -> bool {

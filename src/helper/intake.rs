@@ -13,8 +13,10 @@ use std::path::{Path, PathBuf};
 
 use super::Event;
 use crate::handover::{
-    parse_copy_out, parse_decoder_request, parse_file_request, COPY_TEXT, parse_save, virustotal_url, CopyOutRequest, DecoderRequest,
-    FileRequest, COPY_OUT, FILE_REQUEST, LOOK_UP_HASH, PINNED, PIN_REFUSED, RELOAD_SETTINGS, RETIRED, SAVE_SETTING, SPAWN_DECODER, UNPINNED,
+    parse_copy_out, parse_decoder_request, parse_file_request, parse_save, parse_word_pdf_request, virustotal_url,
+    CopyOutRequest, DecoderRequest, FileRequest, WordPdfRequest, COPY_OUT, COPY_TEXT, FILE_REQUEST, LOOK_UP_HASH,
+    OPEN_EXTERNAL, OPEN_SETTINGS, PINNED, PIN_REFUSED, RELOAD_SETTINGS, RETIRED, REVEAL_EXPLORER, SAVE_SETTING,
+    SPAWN_DECODER, UNPINNED, WORD_PDF_REQUEST,
 };
 
 /// Which of the Helper's windows the message reached.
@@ -40,10 +42,18 @@ pub enum Request {
     CopyOut(CopyOutRequest),
     /// Put text on the clipboard for a Viewer that may not (Copy text in an AppContainer).
     CopyText(String),
+    /// Open a previewed file in its default Windows application (for sandboxed Viewers).
+    OpenExternal(PathBuf),
+    /// Open Windows Explorer and select a previewed file (for sandboxed Viewers).
+    RevealExplorer(PathBuf),
+    /// Open the QView settings and layout customizer window.
+    OpenSettings,
     /// Start a photo decoder. Which process the handles may come from is the broker's check.
     SpawnDecoder(DecoderRequest),
     /// Open a file for a Viewer in an AppContainer. What it may have is the broker's check.
     File(FileRequest),
+    /// Convert a Word document to an exact print-page PDF in the background.
+    WordPdf(WordPdfRequest),
 }
 
 /// The request in a message with `tag` and `data` that reached `window`, or None to refuse it.
@@ -52,6 +62,7 @@ pub fn read(window: Window, tag: usize, data: Option<&str>) -> Option<Request> {
         Window::DecoderBroker => match tag {
             SPAWN_DECODER => parse_decoder_request(data?).map(Request::SpawnDecoder),
             FILE_REQUEST => parse_file_request(data?).map(Request::File),
+            WORD_PDF_REQUEST => parse_word_pdf_request(data?).map(Request::WordPdf),
             _ => None,
         },
         Window::Helper => match tag {
@@ -64,6 +75,9 @@ pub fn read(window: Window, tag: usize, data: Option<&str>) -> Option<Request> {
             LOOK_UP_HASH => virustotal_url(data?).map(Request::LookUp),
             COPY_OUT => parse_copy_out(data?).map(Request::CopyOut),
             COPY_TEXT => data.filter(|t| !t.is_empty() && t.len() <= crate::documents::select::COPY_CAP).map(|t| Request::CopyText(t.to_string())),
+            OPEN_EXTERNAL => preview_path(data?).map(Request::OpenExternal),
+            REVEAL_EXPLORER => preview_path(data?).map(Request::RevealExplorer),
+            OPEN_SETTINGS => Some(Request::OpenSettings),
             _ => None,
         },
     }
@@ -88,4 +102,74 @@ pub fn preview_path(text: &str) -> Option<PathBuf> {
 /// Whether `path` is one [`preview_path`] accepts.
 pub fn is_preview_path(path: &Path) -> bool {
     path.to_str().is_some_and(|t| preview_path(t).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handover::word_pdf_request;
+
+    #[test]
+    fn open_external_and_reveal_explorer_validate_paths_and_window() {
+        let valid_drive = r"D:\Docs\报告 2026.docx";
+        let valid_unc = r"\\fileserver\share\spec.pdf";
+        assert!(matches!(
+            read(Window::Helper, OPEN_EXTERNAL, Some(valid_drive)),
+            Some(Request::OpenExternal(p)) if p == Path::new(valid_drive)
+        ));
+        assert!(matches!(
+            read(Window::Helper, REVEAL_EXPLORER, Some(valid_unc)),
+            Some(Request::RevealExplorer(p)) if p == Path::new(valid_unc)
+        ));
+
+        // Wrong window refused.
+        assert!(read(Window::DecoderBroker, OPEN_EXTERNAL, Some(valid_drive)).is_none());
+        assert!(read(Window::DecoderBroker, REVEAL_EXPLORER, Some(valid_drive)).is_none());
+
+        // Missing or unsafe paths refused.
+        for bad in [
+            None,
+            Some(""),
+            Some("relative\\a.txt"),
+            Some("C:\\"),
+            Some(r"\\.\pipe\qview"),
+            Some(r"\\?\C:\a.txt"),
+            Some("C:\\a\0b.txt"),
+            Some("--flag"),
+        ] {
+            assert!(read(Window::Helper, OPEN_EXTERNAL, bad).is_none(), "OPEN_EXTERNAL accepted {bad:?}");
+            assert!(read(Window::Helper, REVEAL_EXPLORER, bad).is_none(), "REVEAL_EXPLORER accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn open_settings_only_on_helper() {
+        assert!(matches!(read(Window::Helper, OPEN_SETTINGS, None), Some(Request::OpenSettings)));
+        assert!(matches!(read(Window::Helper, OPEN_SETTINGS, Some("")), Some(Request::OpenSettings)));
+        assert!(read(Window::DecoderBroker, OPEN_SETTINGS, None).is_none());
+    }
+
+    #[test]
+    fn word_pdf_only_on_broker_and_refuses_bad_handles_or_paths() {
+        let path = Path::new(r"C:\Work\设计文档.docx");
+        let msg = word_pdf_request(4321, 0x0020_1000, path);
+        assert!(matches!(
+            read(Window::DecoderBroker, WORD_PDF_REQUEST, Some(&msg)),
+            Some(Request::WordPdf(req)) if req.pid == 4321 && req.hwnd == 0x0020_1000 && req.path == path
+        ));
+        assert!(read(Window::Helper, WORD_PDF_REQUEST, Some(&msg)).is_none());
+
+        for bad in [
+            None,
+            Some(""),
+            Some("0|100|C:\\a.docx"),
+            Some("12|0|C:\\a.docx"),
+            Some("12|100|relative.docx"),
+            Some(r"12|100|\\.\pipe\x"),
+            Some("12|100|C:\\a\0.docx"),
+            Some("abc|100|C:\\a.docx"),
+        ] {
+            assert!(read(Window::DecoderBroker, WORD_PDF_REQUEST, bad).is_none(), "WORD_PDF_REQUEST accepted {bad:?}");
+        }
+    }
 }

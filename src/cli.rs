@@ -33,6 +33,7 @@
 //!                                 short-lived "Copy to..." process: the folder dialog and the
 //!                                 copy, then it exits, so the shell dialog's memory goes with it
 //!                                 (see `copy_out_args`)
+//!   qlite.exe --word-worker       dedicated background worker for clean Word COM -> PDF conversion
 //!   --debug (either role)         log every event and metric to qlite-debug.log (see `qlite::debug`)
 
 use std::ffi::OsString;
@@ -63,6 +64,8 @@ pub enum Role {
         /// `--updated-from <version>`: the window of an update opens on the About tab.
         updated_from: Option<String>,
     },
+    /// Dedicated background worker for clean Word COM -> PDF conversion.
+    WordWorker,
 }
 
 /// What `--switch` and `--close` ask of the open Preview. With none open, both do nothing.
@@ -141,6 +144,7 @@ pub fn parse(args: Vec<String>) -> Role {
     let mut decode = None;
     let mut settings = false;
     let mut updated_from = None;
+    let mut word_worker = false;
     let (mut admin, mut rollback, mut admin_window, mut admin_settings, mut test_copy) = (false, false, false, false, false);
     let mut copy_out: Option<(Option<isize>, Option<usize>)> = None;
     let mut it = args.into_iter().peekable();
@@ -162,6 +166,7 @@ pub fn parse(args: Vec<String>) -> Role {
             "--copy-out" => copy_out = Some((it.next().and_then(|n| n.parse().ok()), it.next().and_then(|n| n.parse().ok()))),
             "--helper" => helper = true,
             "--settings" => settings = true,
+            "--word-worker" => word_worker = true,
             "--bench" => bench = true,
             "--bench-scroll" => bench_scroll = true,
             "--trace" => trace = true,
@@ -205,6 +210,9 @@ pub fn parse(args: Vec<String>) -> Role {
     // A malformed "Copy to..." start does nothing: never a Viewer or a second Helper.
     if copy_out.is_some() {
         return Role::Remote(Remote::Nothing);
+    }
+    if word_worker {
+        return Role::WordWorker;
     }
     if admin_settings {
         return Role::AdminSettings;
@@ -272,4 +280,20 @@ pub fn restart_pid(args: &[String]) -> Option<u32> {
     let args = flags(args);
     let at = args.iter().position(|a| a == "--restart")?;
     args.get(at + 1)?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn word_worker_role_parses_cleanly() {
+        assert_eq!(parse(args(&["--word-worker"])), Role::WordWorker);
+        assert_eq!(parse(args(&["--word-worker", "--debug"])), Role::WordWorker);
+        assert!(matches!(parse(args(&["--", "--word-worker"])), Role::Viewer(v) if v.file == PathBuf::from("--word-worker")));
+    }
 }

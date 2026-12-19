@@ -10,6 +10,8 @@
 //! Each job runs on a thread of its own and posts its result to the window as a custom message
 //! carrying a boxed value the window takes back (`Box::from_raw`).
 
+#![allow(dead_code)]
+
 use std::{
     ffi::c_void,
     path::{Path, PathBuf},

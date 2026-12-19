@@ -11,20 +11,29 @@
 use std::{
     ffi::OsStr,
     fs::File,
-    io,
-    os::windows::{ffi::OsStrExt, io::FromRawHandle},
-    path::Path,
+    io::{self, BufRead, BufReader, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::Mutex,
 };
 
 use qlite::{
-    handover::{DECODER_BROKER_CLASS, SPAWN_DECODER},
+    handover::{self, WordPdfRequest, DECODER_BROKER_CLASS, SPAWN_DECODER, WORD_PDF_READY, WORD_PDF_REQUEST},
     helper::intake::{self, Request},
     photo_pipe::{PhotoInput, Pipes, Process},
 };
 use windows::{
     core::PCWSTR,
     Win32::{
-        Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, HWND, LPARAM, LRESULT, WAIT_TIMEOUT, WPARAM},
+        Foundation::{
+            CloseHandle, DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS,
+            GENERIC_READ, HANDLE, HWND, LPARAM, LRESULT, WAIT_TIMEOUT, WPARAM,
+        },
         Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
         System::{
             DataExchange::COPYDATASTRUCT,
@@ -36,9 +45,9 @@ use windows::{
             },
         },
         UI::WindowsAndMessaging::{
-            ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW, RegisterClassW,
-            SendMessageTimeoutW, TranslateMessage, HWND_MESSAGE, MSG, MSGFLT_ALLOW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WINDOW_EX_STYLE, WINDOW_STYLE,
-            WM_COPYDATA, WNDCLASSW,
+            ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW,
+            GetWindowThreadProcessId, RegisterClassW, SendMessageTimeoutW, TranslateMessage, HWND_MESSAGE, MSG,
+            MSGFLT_ALLOW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASSW,
         },
     },
 };
@@ -91,6 +100,11 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             // Files for a Viewer in an AppContainer: on this thread too, so a slow share holds
             // up only the Viewer that asked (and decoders), never the keyboard hook.
             Some(Request::File(r)) => super::container::serve(&r),
+            // Clean Word COM -> PDF conversion: always non-blocking on a dedicated thread.
+            Some(Request::WordPdf(req)) => {
+                dispatch_word_pdf(req);
+                return LRESULT(1);
+            }
             _ => None,
         };
         return LRESULT(handle.unwrap_or(0));
@@ -212,6 +226,190 @@ unsafe fn serve(r: &qlite::handover::DecoderRequest) -> Option<isize> {
     })();
     let _ = CloseHandle(viewer);
     out
+}
+
+// ---- Word COM -> PDF background broker ----------------------------------------------------
+
+/// Persistent background `qview.exe --word-worker` process, respawned lazily if it exited
+/// after its 5-minute idle timeout.
+struct WordWorkerProc {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+static WORD_WORKER: Mutex<Option<WordWorkerProc>> = Mutex::new(None);
+
+fn spawn_word_worker() -> Result<WordWorkerProc, String> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
+    let _spawning = super::low_spawn::spawn_lock();
+    let mut child = Command::new(exe)
+        .arg("--word-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("无法启动 Word 转换进程: {e}"))?;
+    let stdin = child.stdin.take().ok_or_else(|| "无法连接转换进程输入管道".to_string())?;
+    let stdout = child.stdout.take().ok_or_else(|| "无法连接转换进程输出管道".to_string())?;
+    Ok(WordWorkerProc { child, stdin, stdout: BufReader::new(stdout) })
+}
+
+fn convert_via_worker(docx_path: &Path) -> Result<PathBuf, String> {
+    let mut guard = WORD_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    // Re-check cache after acquiring the worker lock in case a concurrent call populated it.
+    if let Some(pdf) = super::word_worker::cached_pdf_path(docx_path) {
+        return Ok(pdf);
+    }
+    for attempt in 0..2 {
+        let alive = guard.as_mut().is_some_and(|w| matches!(w.child.try_wait(), Ok(None)));
+        if !alive {
+            if let Some(mut old) = guard.take() {
+                let _ = old.child.wait();
+            }
+            *guard = Some(spawn_word_worker()?);
+        }
+        let worker = guard.as_mut().expect("worker spawned above");
+        let req_line = format!("{}\n", docx_path.display());
+        if worker.stdin.write_all(req_line.as_bytes()).is_err() || worker.stdin.flush().is_err() {
+            if let Some(mut dead) = guard.take() {
+                let _ = dead.child.kill();
+                let _ = dead.child.wait();
+            }
+            if attempt == 1 {
+                return Err("向 Word 转换进程发送请求失败".to_string());
+            }
+            continue;
+        }
+        let mut reply = String::new();
+        match worker.stdout.read_line(&mut reply) {
+            Ok(0) | Err(_) => {
+                if let Some(mut dead) = guard.take() {
+                    let _ = dead.child.wait();
+                }
+                if attempt == 1 {
+                    return Err("Word 转换进程意外退出".to_string());
+                }
+                continue;
+            }
+            Ok(_) => {
+                let line = reply.trim_matches(|c| c == '\r' || c == '\n');
+                if let Some(pdf) = line.strip_prefix("OK|") {
+                    let p = PathBuf::from(pdf.trim());
+                    if !p.as_os_str().is_empty() {
+                        return Ok(p);
+                    }
+                    return Err("Word 转换返回了空路径".to_string());
+                }
+                if let Some(reason) = line.strip_prefix("ERR|") {
+                    return Err(reason.trim().to_string());
+                }
+                return Err("Word 转换返回了无效响应".to_string());
+            }
+        }
+    }
+    Err("Word 转换失败".to_string())
+}
+
+fn hwnd_belongs_to(hwnd: HWND, pid: u32) -> bool {
+    let mut owner_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
+    owner_pid == pid
+}
+
+fn dispatch_word_pdf(req: WordPdfRequest) {
+    let _ = std::thread::Builder::new().name("word-pdf-broker".into()).spawn(move || unsafe {
+        let Ok(viewer) = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, false, req.pid) else {
+            return;
+        };
+        struct HandleGuard(HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+        let _viewer_guard = HandleGuard(viewer);
+        let target_hwnd = HWND(req.hwnd as *mut _);
+        if req.pid == GetCurrentProcessId()
+            || !super::instance::same_exe(viewer)
+            || !hwnd_belongs_to(target_hwnd, req.pid)
+        {
+            return;
+        }
+
+        // Fast cache hit (<5 ms): bypass Word COM worker completely.
+        let result = match super::word_worker::cached_pdf_path(&req.path) {
+            Some(pdf) => Ok(pdf),
+            None => convert_via_worker(&req.path),
+        };
+
+        if !hwnd_belongs_to(target_hwnd, req.pid) {
+            return;
+        }
+
+        match result {
+            Ok(pdf_path) => match File::open(&pdf_path) {
+                Ok(file) => {
+                    let mut dup = HANDLE::default();
+                    let duplicated = DuplicateHandle(
+                        GetCurrentProcess(),
+                        HANDLE(file.as_raw_handle()),
+                        viewer,
+                        &mut dup,
+                        GENERIC_READ.0,
+                        false,
+                        DUPLICATE_HANDLE_OPTIONS(0),
+                    );
+                    drop(file);
+                    match duplicated {
+                        Ok(()) => {
+                            let msg = handover::word_pdf_ready(dup.0 as isize, "ok", &req.path);
+                            if !super::instance::send(target_hwnd, WORD_PDF_READY, Some(Path::new(&msg))) {
+                                let mut none = HANDLE::default();
+                                let _ = DuplicateHandle(
+                                    viewer,
+                                    dup,
+                                    HANDLE::default(),
+                                    &mut none,
+                                    0,
+                                    false,
+                                    DUPLICATE_CLOSE_SOURCE,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let err = handover::word_pdf_ready(0, &format!("复制 PDF 句柄失败: {e}"), &req.path);
+                            let _ = super::instance::send(target_hwnd, WORD_PDF_READY, Some(Path::new(&err)));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let err = handover::word_pdf_ready(0, &format!("无法打开转换后的 PDF: {e}"), &req.path);
+                    let _ = super::instance::send(target_hwnd, WORD_PDF_READY, Some(Path::new(&err)));
+                }
+            },
+            Err(reason) => {
+                let err = handover::word_pdf_ready(0, &reason, &req.path);
+                let _ = super::instance::send(target_hwnd, WORD_PDF_READY, Some(Path::new(&err)));
+            }
+        }
+    });
+}
+
+/// Viewer -> Helper broker: request background clean Word COM -> PDF conversion for `path`.
+/// Non-blocking: the broker returns `1` immediately and delivers [`WORD_PDF_READY`] to `hwnd`.
+pub fn request_word_pdf(hwnd: HWND, path: &Path) -> bool {
+    let Some(broker) = window() else {
+        return false;
+    };
+    let msg = handover::word_pdf_request(unsafe { GetCurrentProcessId() }, hwnd.0 as isize, path);
+    ask(broker, WORD_PDF_REQUEST, &msg, 1500) == Some(1)
 }
 
 // ---- the Viewer's end ---------------------------------------------------------------------

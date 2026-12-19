@@ -24,7 +24,7 @@ pub mod runtime;
 
 /// What [`Event::PipeHeldElsewhere`] tells the user.
 pub const PIPE_ELSEWHERE_NOTICE: &str =
-    "Another account holds your QuickLook pipe, so RustyFiles, Arke and other apps that use it won't reach qlite.";
+    "另一个账户正在占用 QuickLook 管道，RustyFiles、Arke 等外部软件暂时无法联动 QView。";
 
 /// One Helper per user session. Named objects under `Local\` live in the
 /// session's own namespace, so each user on a Shared host gets their own Helper. The
@@ -312,12 +312,10 @@ pub const ISSUES_URL: &str = "https://github.com/davidmoffatt-web/qlite/issues";
 /// The notice when an experimental file manager support is on (see `[apps]` in the settings).
 pub fn experimental_notice(apps: &[&str]) -> String {
     format!(
-        "{} support is experimental and hasn't been tested with the real app yet. Debug mode is on, \
-         logging to %LOCALAPPDATA%\\qlite\\qlite-debug.log. If something goes wrong, please open an \
-         issue at {ISSUES_URL}.",
+        "{} 联动当前属于实验性功能，已自动开启调试日志（%LOCALAPPDATA%\\qlite\\qlite-debug.log）。如遇异常可反馈至 {ISSUES_URL}。",
         match apps {
             [one] => one.to_string(),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+            [rest @ .., last] => format!("{} 和 {last}", rest.join("、")),
             [] => String::new(),
         }
     )
@@ -328,16 +326,15 @@ pub fn elevated_notice(m: FileManager) -> String {
     let name = spec(m).name;
     let how = match m {
         FileManager::Everything => {
-            "Run Everything normally, not as administrator. To index your drives, install the Everything \
-             Service (Tools > Options > General)."
+            "请以普通权限运行 Everything（如需索引磁盘，请在「工具 -> 选项 -> 常规」中启用 Everything Service）。"
         }
-        _ => "Run it normally, not as administrator.",
+        _ => "请以普通权限运行该程序，不要使用管理员身份。",
     };
-    format!("{name} is running as administrator, so qlite can't preview from it. {how}")
+    format!("{name} 正在以管理员身份运行，QView 无法读取其选中文件。{how}")
 }
 
 /// The notice for a refused pin.
-pub const PIN_LIMIT_NOTICE: &str = "3 previews are already pinned. Close or unpin one to pin another.";
+pub const PIN_LIMIT_NOTICE: &str = "最多只能同时钉住 3 个预览窗口，请先关闭或取消钉住其中一个。";
 
 /// The tray menu's items.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -521,7 +518,7 @@ impl Helper {
                 self.settings = loaded.settings;
                 if !loaded.problems.is_empty() {
                     let text = format!(
-                        "Some qlite settings couldn't be read and use their defaults:\n{}",
+                        "部分 QView 配置项未能解析，已自动使用默认值：\n{}",
                         loaded.problems.join("\n")
                     );
                     actions.extend(self.notice_once(text));
@@ -549,7 +546,7 @@ impl Helper {
                 actions
             }
             Event::QuickLookRunning => self.notice_once(
-                "QuickLook is running too, so both will react to Space. Quit one of them.".to_string(),
+                "检测到 QuickLook 也在运行，两者都会响应空格键，建议先退出其中一个。".to_string(),
             ),
             Event::PreviewPinned => {
                 // The window keeps going as a pinned one: nothing to close, nothing to follow.

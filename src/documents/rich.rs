@@ -1,9 +1,12 @@
 //! Rich text layout: one paragraph of differently styled runs and inline boxes (pictures,
-//! placeholders) broken into lines no wider than a given width. Shared by docx paragraphs and
-//! pptx text boxes; plain single-style text uses [`wrap`](super::wrap) instead.
+//! placeholders) broken into lines no wider than a given width. Shared by docx paragraphs,
+//! markdown paragraphs and pptx text boxes; plain single-style text uses [`wrap`](super::wrap)
+//! instead.
 //!
-//! Lines break after whitespace, never inside a word, even one whose letters change style
-//! ("**bold**er"); a word wider than a whole line is broken between characters.
+//! Latin words break at whitespace (never inside a word, even across style changes like
+//! "**bold**er"); CJK characters break per character while respecting Chinese opening and
+//! closing punctuation prohibition rules (避头尾标点). Any single unit wider than a line is
+//! broken between characters.
 
 use std::ops::Range;
 
@@ -28,6 +31,10 @@ pub struct Line {
     pub pieces: Vec<Piece>,
     /// The line continues the one above, wrapped to fit (not after a forced break).
     pub wrapped: bool,
+    /// How this wrapped line joins the one above when copied (`Space` vs `Join`).
+    wrap_kind: Wrapped,
+    /// Source atom index for each piece (`usize::MAX` for boxes), used for inline styling hooks.
+    atoms: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,7 +55,7 @@ struct Part {
 }
 
 enum Unit {
-    /// Parts that must stay on one line (a word, possibly spanning style changes).
+    /// Parts that must stay on one line (a word or CJK cluster, possibly spanning style changes).
     Word(Vec<Part>),
     Box(usize),
     Break,
@@ -63,22 +70,29 @@ pub fn layout(atoms: &[Atom], width: i32, empty: &TextStyle, m: &dyn Measure) ->
     let mut lines = Vec::new();
     let mut cur: Vec<Unit> = Vec::new();
     let mut cur_w = 0; // including trailing whitespace of the last unit
-    // Whether the line being filled continues the one above after a wrap.
-    let mut wrap_next = false;
+    // How the line being filled continues the one above after a wrap.
+    let mut wrap_next = Wrapped::No;
     let mut i = 0;
     while i < units.len() {
         let (full, trim) = unit_width(&units[i], atoms);
         if matches!(units[i], Unit::Break) {
-            lines.push(Line { wrapped: wrap_next, ..finish(std::mem::take(&mut cur), atoms, empty, m) });
-            wrap_next = false;
+            let mut line = finish(std::mem::take(&mut cur), atoms, empty, m);
+            line.wrapped = wrap_next != Wrapped::No;
+            line.wrap_kind = wrap_next;
+            lines.push(line);
+            wrap_next = Wrapped::No;
             cur_w = 0;
             i += 1;
             continue;
         }
         if cur_w + trim > width && !cur.is_empty() {
-            lines.push(Line { wrapped: wrap_next, ..finish(std::mem::take(&mut cur), atoms, empty, m) });
+            let next_wrap = if ends_with_ws(&cur) { Wrapped::Space } else { Wrapped::Join };
+            let mut line = finish(std::mem::take(&mut cur), atoms, empty, m);
+            line.wrapped = wrap_next != Wrapped::No;
+            line.wrap_kind = wrap_next;
+            lines.push(line);
             cur_w = 0;
-            wrap_next = true;
+            wrap_next = next_wrap;
             continue;
         }
         if trim > width && cur.is_empty() {
@@ -94,7 +108,10 @@ pub fn layout(atoms: &[Atom], width: i32, empty: &TextStyle, m: &dyn Measure) ->
         i += 1;
     }
     if !cur.is_empty() || lines.is_empty() || ends_with_break {
-        lines.push(Line { wrapped: wrap_next, ..finish(cur, atoms, empty, m) });
+        let mut line = finish(cur, atoms, empty, m);
+        line.wrapped = wrap_next != Wrapped::No;
+        line.wrap_kind = wrap_next;
+        lines.push(line);
     }
     lines
 }
@@ -104,68 +121,311 @@ pub fn height(lines: &[Line]) -> i32 {
     lines.iter().map(|l| l.height).sum()
 }
 
+/// Effective advance height of `line` at `line_spacing_pct` (100 = default metrics,
+/// e.g. 175 = ~1.75x font size for comfortable CJK/Markdown reading).
+pub fn line_advance(line: &Line, line_spacing_pct: u16) -> i32 {
+    if line_spacing_pct <= 100 {
+        return line.height;
+    }
+    let max_text = line
+        .pieces
+        .iter()
+        .filter_map(|p| match p {
+            Piece::Text { style, .. } => Some(style.size),
+            Piece::Box { .. } => None,
+        })
+        .max()
+        .unwrap_or(0);
+    if max_text <= 0 {
+        return line.height;
+    }
+    let target = (max_text * i32::from(line_spacing_pct) + 50) / 100;
+    line.height.max(target)
+}
+
 /// Places `lines` with their top-left at (`x`, `y`) in a column `width` wide, aligned as asked:
 /// text becomes [`Item::Text`] in `out`, and `on_box` is called with each box's rect and id.
 /// Returns the y below the last line.
 pub fn emit(
     lines: &[Line],
     x: i32,
-    mut y: i32,
+    y: i32,
     width: i32,
     align: Align,
     out: &mut Vec<Item>,
+    on_box: impl FnMut(Rect, usize),
+) -> i32 {
+    emit_with(lines, x, y, width, align, 100, out, |_, _, _| {}, on_box)
+}
+
+/// Like [`emit`], with configurable `line_spacing_pct` (100 = normal) and an `on_text` hook
+/// invoked right before each [`Item::Text`] is pushed (with its placed rect and source atom
+/// index, e.g. to draw an inline background pill behind code runs).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_with(
+    lines: &[Line],
+    x: i32,
+    mut y: i32,
+    width: i32,
+    align: Align,
+    line_spacing_pct: u16,
+    out: &mut Vec<Item>,
+    mut on_text: impl FnMut(Rect, usize, &mut Vec<Item>),
     mut on_box: impl FnMut(Rect, usize),
 ) -> i32 {
     for line in lines {
+        let advance = line_advance(line, line_spacing_pct);
+        let lead = (advance - line.height) / 2;
         let dx = match align {
             Align::Left => 0,
             Align::Center => ((width - line.width) / 2).max(0),
             Align::Right => (width - line.width).max(0),
         };
-        for p in &line.pieces {
+        for (idx, p) in line.pieces.iter().enumerate() {
             match p {
                 Piece::Text { x: px, y: py, w, h, text, style } => {
-                    let style = if line.wrapped { TextStyle { wrapped: Wrapped::Space, ..*style } } else { *style };
-                    out.push(Item::Text { rect: Rect::new(x + dx + px, y + py, *w, *h), text: text.clone(), style })
+                    let style = if line.wrapped { TextStyle { wrapped: line.wrap_kind, ..*style } } else { *style };
+                    let rect = Rect::new(x + dx + px, y + lead + py, *w, *h);
+                    if let Some(&atom) = line.atoms.get(idx) {
+                        if atom != usize::MAX {
+                            on_text(rect, atom, out);
+                        }
+                    }
+                    out.push(Item::Text { rect, text: text.clone(), style });
                 }
-                Piece::Box { x: px, y: py, w, h, id } => on_box(Rect::new(x + dx + px, y + py, *w, *h), *id),
+                Piece::Box { x: px, y: py, w, h, id } => on_box(Rect::new(x + dx + px, y + lead + py, *w, *h), *id),
             }
         }
-        y += line.height;
+        y += advance;
     }
     y
+}
+
+/// CJK Unified Ideographs, CJK Compatibility, Hiragana, Katakana, Hangul, Fullwidth forms,
+/// and CJK symbols that may wrap per character.
+fn is_cjk_breakable(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF   // Hangul Jamo
+        | 0x2E80..=0x2FDF // CJK Radicals / Kangxi Radicals
+        | 0x3000..=0x303F // CJK Symbols and Punctuation
+        | 0x3040..=0x309F // Hiragana
+        | 0x30A0..=0x30FF // Katakana
+        | 0x3100..=0x312F // Bopomofo
+        | 0x3130..=0x318F // Hangul Compatibility Jamo
+        | 0x31A0..=0x31FF // Bopomofo Extended / Katakana Phonetic Extensions
+        | 0x3200..=0x33FF // Enclosed CJK / CJK Compatibility
+        | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xAC00..=0xD7AF // Hangul Syllables
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+        | 0xFE30..=0xFE6F // CJK Compatibility Forms / Small Form Variants
+        | 0xFF00..=0xFFEF // Halfwidth and Fullwidth Forms
+        | 0x20000..=0x2FA1F // CJK Extensions B..F & Compatibility Supplement
+        | 0x30000..=0x323AF // CJK Extensions G..H
+    )
+}
+
+/// Line-start-prohibited closing punctuation (避头标点): attaches to the preceding unit.
+fn is_no_start(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。'
+            | '！'
+            | '？'
+            | '；'
+            | '：'
+            | '、'
+            | '》'
+            | '」'
+            | '』'
+            | '）'
+            | '】'
+            | '”'
+            | '’'
+            | '…'
+            | '—'
+            | '〉'
+            | '〕'
+            | '〗'
+            | '〙'
+            | '〛'
+            | ','
+            | '.'
+            | '!'
+            | '?'
+            | ';'
+            | ':'
+            | ')'
+            | ']'
+            | '}'
+            | '%'
+    )
+}
+
+/// Line-end-prohibited opening punctuation (避尾标点): attaches to the following unit.
+fn is_no_end(c: char) -> bool {
+    matches!(
+        c,
+        '《' | '「' | '『' | '（' | '【' | '“' | '‘' | '〈' | '〔' | '〖' | '〘' | '〚' | '(' | '['
+    )
+}
+
+fn append_non_ws(parts: &mut Vec<Part>, atom: usize, text: &str, style: &TextStyle, range: Range<usize>, m: &dyn Measure) {
+    if let Some(last) = parts.last_mut() {
+        if last.atom == atom && last.range.end == range.start && last.full == last.trim {
+            last.range.end = range.end;
+            let w = m.text_width(&text[last.range.clone()], style);
+            last.full = w;
+            last.trim = w;
+            return;
+        }
+    }
+    let w = m.text_width(&text[range.clone()], style);
+    parts.push(Part { atom, range, full: w, trim: w });
+}
+
+fn append_ws(parts: &mut Vec<Part>, atom: usize, text: &str, style: &TextStyle, range: Range<usize>, m: &dyn Measure) {
+    let ws_w = m.text_width(&text[range.clone()], style);
+    if let Some(last) = parts.last_mut() {
+        if last.atom == atom && last.range.end == range.start {
+            last.range.end = range.end;
+            last.full += ws_w;
+            return;
+        }
+    }
+    parts.push(Part { atom, range, full: ws_w, trim: 0 });
 }
 
 fn split_units(atoms: &[Atom], m: &dyn Measure) -> Vec<Unit> {
     let mut units = Vec::new();
     let mut word: Vec<Part> = Vec::new();
+    let mut word_has_body = false;
+    let mut word_is_latin = false;
+    let mut prev_ended_ws = true;
+
     for (ai, atom) in atoms.iter().enumerate() {
         match atom {
             Atom::Text(text, style) => {
                 let mut at = 0;
                 while at < text.len() {
-                    let word_end = text[at..].find(char::is_whitespace).map_or(text.len(), |i| at + i);
-                    let end = text[word_end..].find(|c: char| !c.is_whitespace()).map_or(text.len(), |i| word_end + i);
-                    let trim = if word_end > at { m.text_width(&text[at..word_end], style) } else { 0 };
-                    let full = if end > word_end { trim + m.text_width(&text[word_end..end], style) } else { trim };
-                    word.push(Part { atom: ai, range: at..end, full, trim });
-                    if end > word_end {
+                    let c = text[at..].chars().next().expect("non-empty slice");
+                    if c.is_whitespace() {
+                        let end = text[at..].find(|ch: char| !ch.is_whitespace()).map_or(text.len(), |i| at + i);
+                        if !word.is_empty() {
+                            append_ws(&mut word, ai, text, style, at..end, m);
+                            units.push(Unit::Word(std::mem::take(&mut word)));
+                            word_has_body = false;
+                            word_is_latin = false;
+                        } else if !prev_ended_ws {
+                            if let Some(Unit::Word(prev)) = units.last_mut() {
+                                append_ws(prev, ai, text, style, at..end, m);
+                            } else {
+                                let mut ws = Vec::new();
+                                append_ws(&mut ws, ai, text, style, at..end, m);
+                                units.push(Unit::Word(ws));
+                            }
+                        } else {
+                            let mut ws = Vec::new();
+                            append_ws(&mut ws, ai, text, style, at..end, m);
+                            units.push(Unit::Word(ws));
+                        }
+                        prev_ended_ws = true;
+                        at = end;
+                    } else if is_no_start(c) {
+                        let end = at + c.len_utf8();
+                        if !word.is_empty() {
+                            append_non_ws(&mut word, ai, text, style, at..end, m);
+                            // Fullwidth/CJK closing punctuation completes the unit so a break can follow;
+                            // ASCII closing/dot punctuation stays attached to a Latin word (e.g. "v0.3.0").
+                            if !c.is_ascii() {
+                                units.push(Unit::Word(std::mem::take(&mut word)));
+                                word_has_body = false;
+                                word_is_latin = false;
+                                prev_ended_ws = false;
+                            } else {
+                                word_has_body = true;
+                            }
+                        } else if !prev_ended_ws {
+                            if let Some(Unit::Word(prev)) = units.last_mut() {
+                                append_non_ws(prev, ai, text, style, at..end, m);
+                            } else {
+                                append_non_ws(&mut word, ai, text, style, at..end, m);
+                                if !c.is_ascii() {
+                                    units.push(Unit::Word(std::mem::take(&mut word)));
+                                    prev_ended_ws = false;
+                                } else {
+                                    word_has_body = true;
+                                    word_is_latin = true;
+                                }
+                            }
+                        } else {
+                            append_non_ws(&mut word, ai, text, style, at..end, m);
+                            if !c.is_ascii() {
+                                units.push(Unit::Word(std::mem::take(&mut word)));
+                                prev_ended_ws = false;
+                            } else {
+                                word_has_body = true;
+                                word_is_latin = true;
+                            }
+                        }
+                        at = end;
+                    } else if is_no_end(c) {
+                        let end = at + c.len_utf8();
+                        if !word.is_empty() && word_has_body {
+                            if c.is_ascii() && word_is_latin {
+                                // Keep ASCII parens/brackets inside Latin identifiers like "foo(bar)".
+                                append_non_ws(&mut word, ai, text, style, at..end, m);
+                            } else {
+                                units.push(Unit::Word(std::mem::take(&mut word)));
+                                prev_ended_ws = false;
+                                append_non_ws(&mut word, ai, text, style, at..end, m);
+                                word_has_body = false;
+                                word_is_latin = false;
+                            }
+                        } else {
+                            append_non_ws(&mut word, ai, text, style, at..end, m);
+                        }
+                        at = end;
+                    } else if is_cjk_breakable(c) {
+                        let end = at + c.len_utf8();
+                        if !word.is_empty() && word_has_body {
+                            units.push(Unit::Word(std::mem::take(&mut word)));
+                        }
+                        append_non_ws(&mut word, ai, text, style, at..end, m);
                         units.push(Unit::Word(std::mem::take(&mut word)));
+                        word_has_body = false;
+                        word_is_latin = false;
+                        prev_ended_ws = false;
+                        at = end;
+                    } else {
+                        let end = text[at..]
+                            .find(|ch: char| ch.is_whitespace() || is_no_start(ch) || is_no_end(ch) || is_cjk_breakable(ch))
+                            .map_or(text.len(), |i| at + i);
+                        append_non_ws(&mut word, ai, text, style, at..end, m);
+                        word_has_body = true;
+                        word_is_latin = true;
+                        at = end;
                     }
-                    at = end;
                 }
             }
             Atom::Box { id, .. } => {
                 if !word.is_empty() {
                     units.push(Unit::Word(std::mem::take(&mut word)));
+                    word_has_body = false;
+                    word_is_latin = false;
                 }
                 units.push(Unit::Box(*id));
+                prev_ended_ws = false;
             }
             Atom::Break => {
                 if !word.is_empty() {
                     units.push(Unit::Word(std::mem::take(&mut word)));
+                    word_has_body = false;
+                    word_is_latin = false;
                 }
                 units.push(Unit::Break);
+                prev_ended_ws = true;
             }
         }
     }
@@ -173,6 +433,13 @@ fn split_units(atoms: &[Atom], m: &dyn Measure) -> Vec<Unit> {
         units.push(Unit::Word(word));
     }
     units
+}
+
+fn ends_with_ws(cur: &[Unit]) -> bool {
+    cur.last().is_some_and(|u| match u {
+        Unit::Word(parts) => parts.last().is_some_and(|p| p.full > p.trim),
+        _ => false,
+    })
 }
 
 /// (width with trailing whitespace, width without).
@@ -238,13 +505,19 @@ fn finish(units: Vec<Unit>, atoms: &[Atom], empty: &TextStyle, m: &dyn Measure) 
         }
     }
     // Trailing whitespace of the last text piece does not count.
-    if let Some(Seg::Text(a, r)) = segs.last_mut() {
+    while let Some(Seg::Text(a, r)) = segs.last_mut() {
         if let Atom::Text(text, _) = &atoms[*a] {
             r.end = r.start + text[r.clone()].trim_end().len();
+            if r.start == r.end {
+                segs.pop();
+                continue;
+            }
         }
+        break;
     }
 
     let mut pieces = Vec::new();
+    let mut piece_atoms = Vec::new();
     let mut x = 0;
     let mut height = 0;
     for s in segs {
@@ -257,6 +530,7 @@ fn finish(units: Vec<Unit>, atoms: &[Atom], empty: &TextStyle, m: &dyn Measure) 
                 height = height.max(h);
                 if !t.is_empty() {
                     pieces.push(Piece::Text { x, y: 0, w, h, text: t.to_string(), style: *style });
+                    piece_atoms.push(a);
                 }
                 x += w;
             }
@@ -264,6 +538,7 @@ fn finish(units: Vec<Unit>, atoms: &[Atom], empty: &TextStyle, m: &dyn Measure) 
                 let (w, h) = box_of(atoms, id).unwrap_or((0, 0));
                 height = height.max(h);
                 pieces.push(Piece::Box { x, y: 0, w, h, id });
+                piece_atoms.push(usize::MAX);
                 x += w;
             }
         }
@@ -277,7 +552,7 @@ fn finish(units: Vec<Unit>, atoms: &[Atom], empty: &TextStyle, m: &dyn Measure) 
             Piece::Text { y, h, .. } | Piece::Box { y, h, .. } => *y = height - *h,
         }
     }
-    Line { width: x, height, pieces, wrapped: false }
+    Line { width: x, height, pieces, wrapped: false, wrap_kind: Wrapped::No, atoms: piece_atoms }
 }
 
 #[cfg(test)]
@@ -299,6 +574,10 @@ mod tests {
             .collect()
     }
 
+    fn joined_lines(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(|l| line_texts(l).concat()).collect()
+    }
+
     #[test]
     fn runs_wrap_at_spaces_and_merge_per_line() {
         // size 20: 11 px per char. 100 px fits 9 chars.
@@ -306,6 +585,7 @@ mod tests {
         let lines = layout(&atoms, 100, &TextStyle::default(), &FixedMeasure);
         let got: Vec<Vec<&str>> = lines.iter().map(line_texts).collect();
         assert_eq!(got, vec![vec!["one two"], vec!["three"], vec!["four"]]);
+        assert_eq!(lines[1].wrap_kind, Wrapped::Space);
     }
 
     #[test]
@@ -333,5 +613,67 @@ mod tests {
         assert!(matches!(lines[0].pieces[1], Piece::Box { x: 11, y: 0, w: 60, h: 40, id: 7 }));
         let Piece::Text { y, .. } = lines[0].pieces[0] else { panic!() };
         assert_eq!(y, 40 - 25, "text sits on the line's bottom");
+    }
+
+    #[test]
+    fn cjk_wraps_per_character_without_spurious_spaces() {
+        // size 20: 11 px per char. 44 px fits 4 chars.
+        let lines = layout(&[t("中文排版测试效果", 20)], 44, &TextStyle::default(), &FixedMeasure);
+        assert_eq!(joined_lines(&lines), vec!["中文排版", "测试效果"]);
+        assert!(lines[1].wrapped);
+        assert_eq!(lines[1].wrap_kind, Wrapped::Join);
+    }
+
+    #[test]
+    fn cjk_closing_punctuation_never_starts_a_line() {
+        // 44 px fits 4 chars; "气，" must stay together and move to line 2 rather than orphan "，".
+        let lines = layout(&[t("今天天气，真好！", 20)], 44, &TextStyle::default(), &FixedMeasure);
+        let got = joined_lines(&lines);
+        assert_eq!(got, vec!["今天天", "气，真", "好！"]);
+        for l in &got {
+            let first = l.chars().next().unwrap();
+            assert!(!is_no_start(first), "line started with prohibited closing punct: {got:?}");
+        }
+    }
+
+    #[test]
+    fn cjk_opening_punctuation_never_ends_a_line() {
+        // 33 px fits 3 chars; "《红" must move together so "《" is never stranded at end of line 1.
+        let lines = layout(&[t("请看《红楼梦》", 20)], 33, &TextStyle::default(), &FixedMeasure);
+        let got = joined_lines(&lines);
+        assert_eq!(got, vec!["请看", "《红楼", "梦》"]);
+        for l in &got {
+            let last = l.chars().last().unwrap();
+            assert!(!is_no_end(last), "line ended with prohibited opening punct: {got:?}");
+            let first = l.chars().next().unwrap();
+            assert!(!is_no_start(first), "line started with prohibited closing punct: {got:?}");
+        }
+    }
+
+    #[test]
+    fn mixed_cjk_and_english_keeps_latin_words_intact() {
+        // 55 px fits 5 chars: "使用" (2) + "Rust" (4) = 6 > 5, so "Rust" moves intact to line 2.
+        let lines = layout(&[t("使用Rust开发v0.3.0版", 20)], 55, &TextStyle::default(), &FixedMeasure);
+        let got = joined_lines(&lines);
+        assert_eq!(got, vec!["使用", "Rust开", "发", "v0.3.", "0版"]);
+        assert!(got[1].starts_with("Rust"));
+        // 66 px fits 6 chars: keeps "v0.3.0" intact as one Latin word.
+        let wide = layout(&[t("使用Rust开发v0.3.0版", 20)], 66, &TextStyle::default(), &FixedMeasure);
+        assert_eq!(joined_lines(&wide), vec!["使用Rust", "开发", "v0.3.0", "版"]);
+    }
+
+    #[test]
+    fn punctuation_attaches_across_style_boundaries() {
+        let bold = Atom::Text("重点".into(), TextStyle { bold: true, ..TextStyle::sized(20) });
+        let atoms = [t("请看《", 20), bold, t("》，结束", 20)];
+        // 33 px fits 3 chars: "请看" | "《重点" (actually 3 chars: 《, 重, 点 -> 33px fits!) | Wait:
+        // "重" attaches to "《" => "《重" (22), "点》，" attaches across atoms => "点》，" (33)!
+        let lines = layout(&atoms, 44, &TextStyle::default(), &FixedMeasure);
+        let got = joined_lines(&lines);
+        assert_eq!(got, vec!["请看《重", "点》，结", "束"]);
+        for l in &got {
+            assert!(!is_no_end(l.chars().last().unwrap()), "{got:?}");
+            assert!(!is_no_start(l.chars().next().unwrap()), "{got:?}");
+        }
     }
 }

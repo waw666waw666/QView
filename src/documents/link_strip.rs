@@ -384,6 +384,58 @@ impl Document for LinkStrip {
         }
         true
     }
+
+    fn outline(&self) -> Vec<super::outline::OutlineItem> {
+        self.inner.outline()
+    }
+
+    fn outline_scroll(&self, vp: &Viewport, item: &super::outline::OutlineItem) -> i32 {
+        self.inner.outline_scroll(&self.above(vp), item)
+    }
+
+    fn active_outline(&self, vp: &Viewport) -> Option<usize> {
+        self.inner.active_outline(&self.above(vp))
+    }
+
+    fn docx_exact_mode(&self) -> Option<bool> {
+        self.inner.docx_exact_mode()
+    }
+
+    fn docx_upgrading(&self) -> bool {
+        self.inner.docx_upgrading()
+    }
+
+    fn toggle_docx_mode(&mut self) -> bool {
+        self.inner.toggle_docx_mode()
+    }
+
+    fn apply_word_pdf(&mut self, pdf: Box<dyn Document>) -> bool {
+        self.inner.apply_word_pdf(pdf)
+    }
+
+    fn word_pdf_failed(&mut self) {
+        self.inner.word_pdf_failed();
+    }
+
+    fn md_filter_ai(&self) -> Option<bool> {
+        self.inner.md_filter_ai()
+    }
+
+    fn set_md_filter_ai(&mut self, on: bool) -> bool {
+        self.inner.set_md_filter_ai(on)
+    }
+
+    fn rotate_image_cw(&mut self) -> bool {
+        self.inner.rotate_image_cw()
+    }
+
+    fn toggle_image_checker(&mut self) -> bool {
+        self.inner.toggle_image_checker()
+    }
+
+    fn image_checker(&self) -> bool {
+        self.inner.image_checker()
+    }
 }
 
 #[cfg(test)]

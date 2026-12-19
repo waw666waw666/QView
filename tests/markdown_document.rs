@@ -67,10 +67,15 @@ fn code_blocks_keep_their_lines_in_a_shaded_box() {
     let dir = TempDir::new("md");
     let mut doc = open(&dir, "Before\n\n```rust\nfn main() {\n    let x = 1;\n}\n```\n\nAfter\n");
     let f = view(&mut doc);
-    let (a, b) = (find(&f, "fn main").0, find(&f, "let x").0);
-    assert!(b.y > a.y && b.x == a.x, "lines kept: {a:?} {b:?}");
-    assert_eq!(find(&f, "let x").1, "    let x = 1;", "indent kept");
-    assert_eq!(find(&f, "fn main").2.family, Family::Mono);
+    let (a, _, a_st) = find(&f, "fn");
+    let (b, _, _) = find(&f, "let");
+    assert!(b.y > a.y, "lines kept: {a:?} {b:?}");
+    let line_of = |y: i32| -> String {
+        texts(&f).into_iter().filter(|(r, _, _)| r.y == y).map(|(_, t, _)| t).collect()
+    };
+    assert_eq!(line_of(a.y), "fn main() {", "first line preserved across syntax tokens");
+    assert_eq!(line_of(b.y), "    let x = 1;", "indent preserved across syntax tokens");
+    assert_eq!(a_st.family, Family::Mono);
     assert!(f.items.iter().any(|i| matches!(i, Item::Fill { rect, .. } if rect.y < a.y && rect.bottom() > b.bottom())));
 }
 
@@ -182,6 +187,7 @@ fn off_or_too_big_shows_plain_text() {
     let mut doc = open_with(&dir, "# Title\n", &off);
     assert_eq!(doc.kind(), "text");
     assert_eq!(view(&mut doc).texts(), vec!["# Title"]);
+    drop(doc);
     let big = "word ".repeat(markdown::MAX_BYTES as usize / 5 + 10);
     assert_eq!(open(&dir, &big).kind(), "text");
 }

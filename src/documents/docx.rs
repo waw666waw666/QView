@@ -9,12 +9,18 @@
 //! view. Package reading, run styles, line layout and placeholders are shared with pptx
 //! ([`ooxml`](super::ooxml), [`rich`](super::rich)).
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
+use super::flow::{budget, family_for, hex_color, labels, Budget, FlowDocument, RunStyle, DEFAULT_PT};
 use super::flow::{Block, Cell, Inline, Para, Table};
-use super::flow::{budget, family_for, hex_color, labels, Budget, FlowDocument, RunStyle};
+use super::media;
 use super::ooxml::{emu_px, on_off, Node, Package, Rel};
-use super::{Align, Color, Document, Format, OpenContext};
+use super::outline::OutlineItem;
+use super::show_all;
+use super::{Align, Color, Document, Format, Frame, Host, Item, Measure, OpenContext, Selectable, Viewport};
 
 pub const EXTENSIONS: &[&str] = &["docx", "docm", "dotx", "dotm"];
 
@@ -24,6 +30,12 @@ pub const FORMAT: Format = Format { name: "docx", extensions: EXTENSIONS, folder
 const DEFAULT_AFTER: i32 = 120;
 /// Size of a placeholder whose part gives none, at 96 dpi.
 const DEFAULT_BOX: (i32, i32) = (240, 140);
+/// Cap on extracted DOCX outline headings.
+const MAX_OUTLINE_ITEMS: usize = 200;
+/// Cap on displayed heading title characters.
+const MAX_HEADING_CHARS: usize = 120;
+/// Initial Y offset matching FlowDocument's top margin (at 96 dpi, zoom 1).
+const FLOW_MARGIN_Y: i32 = 20;
 
 fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     let mut pkg = Package::open(path)?;
@@ -37,15 +49,382 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     let by_kind = |k: &str| rels.values().find(|r| r.kind == k && !r.external).map(|r| r.target.clone());
     let styles = by_kind("styles").and_then(|p| pkg.xml(&p)).map(|n| Styles::parse(&n)).unwrap_or_default();
     let numbering = by_kind("numbering").and_then(|p| pkg.xml(&p)).map(|n| Numbering::parse(&n)).unwrap_or_default();
-    let mut parser = Parser { styles: &styles, numbering, rels: &rels, budget: Budget::for_all(ctx.show_all) };
-    let blocks = parser.blocks(body);
+    let mut parser = Parser {
+        styles: &styles,
+        numbering,
+        rels: &rels,
+        budget: Budget::for_all(ctx.show_all),
+        headings: Vec::new(),
+        est_y: FLOW_MARGIN_Y,
+        prev_after: 0,
+    };
+    let blocks = parser.blocks(body, true);
     let used = parser.budget.used();
+    let est_total_h = (parser.est_y + FLOW_MARGIN_Y).max(1);
+    let headings = std::mem::take(&mut parser.headings);
     let mut flowed = parser.budget.finish(blocks);
     if flowed.capped && !ctx.show_all {
         flowed.offer = Some(budget::cost(used, Some(body.text_chars().saturating_sub(used) as u64), budget::CHAR_BYTES));
     }
     drop(root);
-    Ok(FlowDocument::boxed("docx", flowed, pkg, ctx.host))
+    let fast = FlowDocument::boxed("docx", flowed, pkg, ctx.host);
+
+    let mut upgrading = false;
+    let mut use_exact = false;
+    if ctx.docx_exact_mode && (ctx.host.platform.request_word_pdf)(path) {
+        upgrading = true;
+        use_exact = true;
+    }
+
+    let docx_outline: Vec<OutlineItem> = headings
+        .iter()
+        .map(|h| OutlineItem { level: h.level, title: h.title.clone(), target_y: h.est_y, page: None })
+        .collect();
+    let heading_est_y: Vec<i32> = headings.iter().map(|h| h.est_y).collect();
+    let heading_calibrated = vec![false; docx_outline.len()];
+
+    Ok(Box::new(WordHybridDoc {
+        fast,
+        pdf: None,
+        use_exact,
+        upgrading,
+        path: path.to_path_buf(),
+        docx_outline,
+        host: ctx.host,
+        pending_scroll_ratio: None,
+        heading_est_y,
+        heading_calibrated,
+        est_total_h,
+        last_extent_h: est_total_h,
+        last_scroll_y: 0,
+        last_vp_key: (0, 0),
+    }))
+}
+
+/// Hybrid DOCX document: opens immediately in fast native flow (~30 ms) and seamlessly
+/// hot-swaps to a clean background Word-exported PDFium print view when ready.
+pub struct WordHybridDoc {
+    fast: Box<dyn Document>,
+    pdf: Option<Box<dyn Document>>,
+    use_exact: bool,
+    upgrading: bool,
+    path: PathBuf,
+    docx_outline: Vec<OutlineItem>,
+    host: Host,
+    pending_scroll_ratio: Option<f64>,
+    heading_est_y: Vec<i32>,
+    heading_calibrated: Vec<bool>,
+    est_total_h: i32,
+    last_extent_h: i32,
+    last_scroll_y: i32,
+    last_vp_key: (i32, u32),
+}
+
+impl WordHybridDoc {
+    /// Returns and clears the scroll ratio captured just before hot-swapping to exact PDF mode.
+    pub fn take_pending_scroll_ratio(&mut self) -> Option<f64> {
+        self.pending_scroll_ratio.take()
+    }
+
+    /// Source `.docx` path associated with this document.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn using_pdf(&self) -> bool {
+        self.use_exact && self.pdf.is_some()
+    }
+
+    fn active(&self) -> &dyn Document {
+        if self.use_exact {
+            if let Some(pdf) = &self.pdf {
+                return pdf.as_ref();
+            }
+        }
+        self.fast.as_ref()
+    }
+
+    fn active_mut(&mut self) -> &mut dyn Document {
+        if self.use_exact {
+            if let Some(pdf) = &mut self.pdf {
+                return pdf.as_mut();
+            }
+        }
+        self.fast.as_mut()
+    }
+
+    /// Scales estimated heading Y offsets to the current laid-out extent and snaps visible
+    /// headings in fast flow mode to their exact rendered Y coordinates.
+    fn update_flow_outline_targets(&mut self, vp: &Viewport, frame: &Frame, is_pdf: bool) {
+        if self.docx_outline.is_empty() || frame.extent.height <= 0 {
+            return;
+        }
+        let extent_h = frame.extent.height;
+        if is_pdf {
+            for (item, &est_y) in self.docx_outline.iter_mut().zip(&self.heading_est_y) {
+                item.target_y = scale_y(est_y, self.est_total_h, extent_h);
+            }
+            return;
+        }
+        let vp_key = (vp.width, vp.factor().to_bits());
+        if vp_key != self.last_vp_key {
+            self.last_vp_key = vp_key;
+            self.heading_calibrated.fill(false);
+        }
+        for ((item, &est_y), &cal) in self
+            .docx_outline
+            .iter_mut()
+            .zip(&self.heading_est_y)
+            .zip(&self.heading_calibrated)
+        {
+            if !cal {
+                item.target_y = scale_y(est_y, self.est_total_h, extent_h);
+            }
+        }
+        // Snap uncalibrated headings whose text appeared in this frame to exact content Y.
+        let mut search_from = 0usize;
+        for item in &frame.items {
+            let Item::Text { rect, text, .. } = item else { continue };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let content_y = (rect.y + vp.scroll_y).max(0);
+            for i in search_from..self.docx_outline.len() {
+                if self.heading_calibrated[i] {
+                    continue;
+                }
+                let title = self.docx_outline[i].title.as_str();
+                let matches = title == trimmed
+                    || (trimmed.chars().count() >= 4 && title.starts_with(trimmed))
+                    || (title.chars().count() >= 4 && trimmed.starts_with(title));
+                if matches {
+                    self.docx_outline[i].target_y = content_y;
+                    self.heading_calibrated[i] = true;
+                    search_from = i + 1;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn scale_y(est_y: i32, est_total: i32, extent_h: i32) -> i32 {
+    if est_total <= 0 || extent_h <= 0 {
+        return est_y.max(0);
+    }
+    ((est_y as i64 * extent_h as i64) / est_total as i64).clamp(0, extent_h as i64) as i32
+}
+
+fn is_generic_page_outline(items: &[OutlineItem]) -> bool {
+    !items.is_empty()
+        && items.iter().enumerate().all(|(i, it)| {
+            it.level == 1 && it.page == Some(i) && it.title == format!("第 {} 页", i + 1)
+        })
+}
+
+impl Document for WordHybridDoc {
+    fn kind(&self) -> &'static str {
+        "docx"
+    }
+
+    fn view(&mut self, vp: &Viewport, measure: &dyn Measure) -> Frame {
+        let is_pdf = self.using_pdf();
+        if is_pdf {
+            self.pending_scroll_ratio = None;
+        }
+        let frame = self.active_mut().view(vp, measure);
+        if !vp.text_only {
+            self.last_extent_h = frame.extent.height;
+            self.last_scroll_y = vp.scroll_y;
+            self.update_flow_outline_targets(vp, &frame, is_pdf);
+        }
+        frame
+    }
+
+    fn tabs(&self) -> Vec<String> {
+        self.active().tabs()
+    }
+
+    fn active_tab(&self) -> usize {
+        self.active().active_tab()
+    }
+
+    fn select_tab(&mut self, index: usize) -> bool {
+        self.active_mut().select_tab(index)
+    }
+
+    fn click(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
+        self.active_mut().click(vp, measure, x, y)
+    }
+
+    fn click_with(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
+        self.active_mut().click_with(vp, measure, x, y, ctrl, shift)
+    }
+
+    fn clickable_at(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.active_mut().clickable_at(vp, measure, x, y)
+    }
+
+    fn selectable(&mut self) -> Selectable<'_> {
+        self.active_mut().selectable()
+    }
+
+    fn busy(&self) -> bool {
+        self.active().busy()
+    }
+
+    fn capped(&self) -> bool {
+        self.active().capped()
+    }
+
+    fn show_all(&self) -> Option<show_all::AllCost> {
+        self.active().show_all()
+    }
+
+    fn view_key(&self) -> Option<&'static str> {
+        self.active().view_key()
+    }
+
+    fn stop_before_exit(&self) -> bool {
+        self.active().stop_before_exit()
+    }
+
+    fn page_at(&self, vp: &Viewport) -> Option<usize> {
+        self.active().page_at(vp)
+    }
+
+    fn page_scroll(&self, vp: &Viewport, page: usize) -> Option<i32> {
+        self.active().page_scroll(vp, page)
+    }
+
+    fn media_key(&mut self, key: media::PlayKey) -> bool {
+        self.active_mut().media_key(key)
+    }
+
+    fn drag(&mut self, vp: &Viewport, x: i32, y: i32) -> bool {
+        self.active_mut().drag(vp, x, y)
+    }
+
+    fn take_volume(&mut self) -> Option<u8> {
+        self.active_mut().take_volume()
+    }
+
+    fn repaint_after(&self) -> Option<u32> {
+        self.active().repaint_after()
+    }
+
+    fn servers_answered(&mut self, ask: u32, yes: bool) -> bool {
+        self.active_mut().servers_answered(ask, yes)
+    }
+
+    fn outline(&self) -> Vec<OutlineItem> {
+        if self.use_exact {
+            if let Some(pdf) = &self.pdf {
+                let pdf_items = pdf.outline();
+                if pdf_items.len() >= 2 && !is_generic_page_outline(&pdf_items) {
+                    return pdf_items;
+                }
+                if !self.docx_outline.is_empty() {
+                    return self.docx_outline.clone();
+                }
+                return pdf_items;
+            }
+        }
+        let fast_items = self.fast.outline();
+        if !fast_items.is_empty() {
+            if fast_items.len() >= self.docx_outline.len() {
+                return fast_items;
+            }
+            let mut merged = self.docx_outline.clone();
+            for (dst, src) in merged.iter_mut().zip(fast_items.iter()) {
+                if dst.title == src.title && dst.level == src.level {
+                    dst.target_y = src.target_y;
+                }
+            }
+            return merged;
+        }
+        self.docx_outline.clone()
+    }
+
+    fn outline_scroll(&self, vp: &Viewport, item: &OutlineItem) -> i32 {
+        if let Some(page) = item.page {
+            if let Some(y) = self.page_scroll(vp, page) {
+                return y;
+            }
+        }
+        item.target_y
+    }
+
+    fn active_outline(&self, vp: &Viewport) -> Option<usize> {
+        let items = self.outline();
+        if items.is_empty() {
+            return None;
+        }
+        if let Some(cur_page) = self.page_at(vp) {
+            if items.iter().any(|it| it.page.is_some()) {
+                let mut active = 0;
+                for (i, it) in items.iter().enumerate() {
+                    if it.page.is_some_and(|p| p <= cur_page) {
+                        active = i;
+                    }
+                }
+                return Some(active);
+            }
+        }
+        let y = vp.scroll_y + 48;
+        let mut active = 0;
+        for (i, it) in items.iter().enumerate() {
+            if it.target_y <= y {
+                active = i;
+            }
+        }
+        Some(active)
+    }
+
+    fn docx_exact_mode(&self) -> Option<bool> {
+        Some(self.use_exact && self.pdf.is_some())
+    }
+
+    fn docx_upgrading(&self) -> bool {
+        self.upgrading
+    }
+
+    fn toggle_docx_mode(&mut self) -> bool {
+        if self.pdf.is_some() {
+            self.use_exact = !self.use_exact;
+            return true;
+        }
+        if !self.upgrading && (self.host.platform.request_word_pdf)(&self.path) {
+            self.upgrading = true;
+            self.use_exact = true;
+            return true;
+        }
+        false
+    }
+
+    fn apply_word_pdf(&mut self, pdf: Box<dyn Document>) -> bool {
+        if self.last_extent_h > 0 && self.last_scroll_y > 0 {
+            self.pending_scroll_ratio = Some((self.last_scroll_y as f64 / self.last_extent_h as f64).clamp(0.0, 1.0));
+        }
+        self.pdf = Some(pdf);
+        self.upgrading = false;
+        self.use_exact = true;
+        true
+    }
+
+    fn word_pdf_failed(&mut self) {
+        self.upgrading = false;
+        if self.pdf.is_none() {
+            self.use_exact = false;
+        }
+    }
+}
+
+struct HeadingEntry {
+    level: u8,
+    title: String,
+    est_y: i32,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -63,6 +442,8 @@ struct ParaProps {
     after: Option<i32>,
     /// numId and level; numId "0" switches numbering off.
     num: Option<(u32, usize)>,
+    /// Word outline level (`w:outlineLvl`, 0 = Heading 1 .. 8 = Heading 9, 9 = body text).
+    outline_lvl: Option<u8>,
 }
 
 impl ParaProps {
@@ -74,6 +455,7 @@ impl ParaProps {
             before: self.before.or(base.before),
             after: self.after.or(base.after),
             num: self.num.or(base.num),
+            outline_lvl: self.outline_lvl.or(base.outline_lvl),
         }
     }
 
@@ -99,6 +481,9 @@ impl ParaProps {
             let lvl = num.child("ilvl").and_then(|n| n.int("val")).unwrap_or(0).clamp(0, 8) as usize;
             p.num = Some((id, lvl));
         }
+        if let Some(lvl) = ppr.child("outlineLvl").and_then(|n| n.int("val")) {
+            p.outline_lvl = Some(lvl.clamp(0, 9) as u8);
+        }
         p
     }
 }
@@ -110,9 +495,11 @@ fn run_style(rpr: &Node) -> RunStyle {
         bold: toggle("b"),
         italic: toggle("i"),
         underline: rpr.child("u").map(|n| on_off(n.attr("val"))),
+        strike: toggle("strike"),
         size_pt: rpr.child("sz").and_then(|n| n.int("val")).map(|half| half as f32 / 2.0),
         color: rpr.child("color").and_then(|n| n.attr("val")).and_then(hex_color),
         family: rpr.child("rFonts").and_then(|n| n.attr("ascii").or_else(|| n.attr("hAnsi"))).map(family_for),
+        ..RunStyle::default()
     }
 }
 
@@ -190,6 +577,44 @@ impl Styles {
         let after = ParaProps { after: Some(DEFAULT_AFTER), before: Some(0), ..ParaProps::default() };
         (p.over(self.para_defaults).over(after), r.over(self.run_defaults))
     }
+
+    /// Outline heading level (1..=3) for a paragraph, from direct `w:outlineLvl` or its style chain.
+    fn heading_level(&self, style_id: Option<&str>, direct_outline_lvl: Option<u8>) -> Option<u8> {
+        if let Some(v) = direct_outline_lvl {
+            return (v <= 2).then_some(v + 1);
+        }
+        let mut cur = style_id.map(str::to_string);
+        for _ in 0..16 {
+            let Some(c) = cur else { break };
+            if let Some(lvl) = heading_level_from_name(&c) {
+                return Some(lvl);
+            }
+            let Some(def) = self.defs.get(&c) else { break };
+            if let Some(v) = def.para.outline_lvl {
+                return (v <= 2).then_some(v + 1);
+            }
+            if let Some(lvl) = heading_level_from_name(&def.name) {
+                return Some(lvl);
+            }
+            cur = def.based_on.clone();
+        }
+        None
+    }
+}
+
+/// Maps English and Chinese Word heading/title style ids and names to outline level 1..=3.
+fn heading_level_from_name(name: &str) -> Option<u8> {
+    let compact: String = name.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return None;
+    }
+    let lower = compact.to_ascii_lowercase();
+    match lower.as_str() {
+        "title" | "heading1" | "1" | "标题" | "标题1" => Some(1),
+        "heading2" | "2" | "标题2" => Some(2),
+        "heading3" | "3" | "标题3" => Some(3),
+        _ => None,
+    }
 }
 
 /// Word's built-in Title and Heading looks, for documents whose styles part leaves them out.
@@ -204,14 +629,14 @@ fn builtin(name: &str) -> (ParaProps, RunStyle) {
         )
     };
     match n.as_str() {
-        "title" => (ParaProps { after: Some(160), ..ParaProps::default() }, RunStyle { size_pt: Some(26.0), ..RunStyle::default() }),
+        "title" | "标题" => (ParaProps { after: Some(160), ..ParaProps::default() }, RunStyle { size_pt: Some(26.0), ..RunStyle::default() }),
         "subtitle" => (
             ParaProps { after: Some(160), ..ParaProps::default() },
             RunStyle { size_pt: Some(15.0), color: Some(Color::hex(0x5A5A5A)), ..RunStyle::default() },
         ),
-        "heading1" => head(16.0, 240, false),
-        "heading2" => head(13.0, 160, false),
-        "heading3" => head(12.0, 160, false),
+        "heading1" | "标题1" => head(16.0, 240, false),
+        "heading2" | "标题2" => head(13.0, 160, false),
+        "heading3" | "标题3" => head(12.0, 160, false),
         "heading4" | "heading5" | "heading6" | "heading7" | "heading8" | "heading9" => head(11.0, 120, true),
         _ => Default::default(),
     }
@@ -319,26 +744,56 @@ struct Parser<'a> {
     numbering: Numbering,
     rels: &'a HashMap<String, Rel>,
     budget: Budget,
+    headings: Vec<HeadingEntry>,
+    /// Running logical-pixel Y estimate across top-level blocks (96 dpi, zoom 1).
+    est_y: i32,
+    prev_after: i32,
 }
 
 impl Parser<'_> {
-    fn blocks(&mut self, parent: &Node) -> Vec<Block> {
+    fn blocks(&mut self, parent: &Node, top_level: bool) -> Vec<Block> {
         let mut out = Vec::new();
         for n in parent.elems() {
             if self.budget.spent() {
                 break;
             }
             match n.name.as_str() {
-                "p" => out.push(Block::Para(self.para(n))),
-                "tbl" => out.push(Block::Table(self.table(n))),
+                "p" => {
+                    let (para, heading_lvl) = self.para(n, top_level);
+                    if top_level {
+                        let before = (para.before / 15).max(0);
+                        self.est_y = self.est_y.saturating_add(before.max(self.prev_after) - self.prev_after);
+                        if let Some(level) = heading_lvl {
+                            if self.headings.len() < MAX_OUTLINE_ITEMS {
+                                let title = extract_para_title(&para);
+                                if !title.is_empty() {
+                                    self.headings.push(HeadingEntry { level, title, est_y: self.est_y });
+                                }
+                            }
+                        }
+                        let after = (para.after / 15).max(0);
+                        self.est_y = self.est_y.saturating_add(estimate_para_height(&para)).saturating_add(after);
+                        self.prev_after = after;
+                    }
+                    out.push(Block::Para(para));
+                }
+                "tbl" => {
+                    let tbl = self.table(n);
+                    if top_level {
+                        let est = (tbl.rows.len() as i32 * 28 + 6).max(24);
+                        self.est_y = self.est_y.saturating_add(est);
+                        self.prev_after = 0;
+                    }
+                    out.push(Block::Table(tbl));
+                }
                 "sdt" => {
                     if let Some(c) = n.child("sdtContent") {
-                        out.extend(self.blocks(c));
+                        out.extend(self.blocks(c, top_level));
                     }
                 }
                 "AlternateContent" => {
                     if let Some(c) = n.child("Choice") {
-                        out.extend(self.blocks(c));
+                        out.extend(self.blocks(c, top_level));
                     }
                 }
                 _ => {}
@@ -347,11 +802,17 @@ impl Parser<'_> {
         out
     }
 
-    fn para(&mut self, p: &Node) -> Para {
+    fn para(&mut self, p: &Node, top_level: bool) -> (Para, Option<u8>) {
         let ppr = p.child("pPr");
         let style_id = ppr.and_then(|n| n.child("pStyle")).and_then(|n| n.attr("val"));
         let (style_para, style_run) = self.styles.paragraph(style_id);
-        let props = ppr.map(ParaProps::parse).unwrap_or_default().over(style_para);
+        let direct_props = ppr.map(ParaProps::parse).unwrap_or_default();
+        let heading_lvl = if top_level {
+            self.styles.heading_level(style_id, direct_props.outline_lvl)
+        } else {
+            None
+        };
+        let props = direct_props.over(style_para);
         let mark = ppr.and_then(|n| n.child("rPr")).map(run_style).unwrap_or_default().over(style_run);
 
         let mut indent = props.indent;
@@ -367,7 +828,11 @@ impl Parser<'_> {
 
         let mut inlines = Vec::new();
         self.inlines(p, style_run, &mut inlines);
-        Para {
+        let heading = heading_lvl.and_then(|lvl| {
+            let title = extract_inlines_title(&inlines);
+            (!title.is_empty()).then_some((lvl, title))
+        });
+        let para = Para {
             inlines,
             align: props.align.unwrap_or_default(),
             indent: indent.unwrap_or(0).max(0),
@@ -376,7 +841,10 @@ impl Parser<'_> {
             after: props.after.unwrap_or(0),
             label,
             mark,
-        }
+            heading,
+            ..Para::default()
+        };
+        (para, heading_lvl)
     }
 
     /// Runs and what sits between them (hyperlinks, fields, content controls, insertions).
@@ -498,12 +966,60 @@ impl Parser<'_> {
                 let pr = tc.child("tcPr");
                 let span = pr.and_then(|p| p.child("gridSpan")).and_then(|g| g.int("val")).unwrap_or(1).clamp(1, 64) as usize;
                 let shade = pr.and_then(|p| p.child("shd")).and_then(|s| s.attr("fill")).and_then(hex_color);
-                cells.push(Cell { span, shade, blocks: self.blocks(tc) });
+                cells.push(Cell { span, shade, blocks: self.blocks(tc, false) });
             }
             rows.push(cells);
         }
-        Table { grid, rows, borders: true }
+        Table { grid, rows, borders: true, ..Table::default() }
     }
+}
+
+/// Concatenates text runs of a heading paragraph into a clean single-line outline title.
+fn extract_para_title(para: &Para) -> String {
+    extract_inlines_title(&para.inlines)
+}
+
+fn extract_inlines_title(inlines: &[Inline]) -> String {
+    let mut raw = String::new();
+    for inl in inlines {
+        match inl {
+            Inline::Text(t, _) => raw.push_str(t),
+            Inline::Break => raw.push(' '),
+            _ => {}
+        }
+    }
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let clipped: String = chars.by_ref().take(MAX_HEADING_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{clipped}...")
+    } else {
+        clipped
+    }
+}
+
+/// Rough height of a paragraph in 96-dpi pixels (zoom 1) for initial outline Y estimates.
+fn estimate_para_height(para: &Para) -> i32 {
+    let mut chars = 0usize;
+    let mut max_pt = para.mark.size_pt.unwrap_or(DEFAULT_PT);
+    let mut extra_h = 0i32;
+    for inl in &para.inlines {
+        match inl {
+            Inline::Text(t, st) => {
+                chars += t.chars().count();
+                if let Some(pt) = st.size_pt {
+                    max_pt = max_pt.max(pt);
+                }
+            }
+            Inline::Break => chars += 48,
+            Inline::Picture { h, .. } | Inline::Placeholder { h, .. } => {
+                extra_h = extra_h.max(*h);
+            }
+        }
+    }
+    let line_h = ((max_pt * 1.35 * 96.0 / 72.0).round() as i32).max(16);
+    let lines = ((chars / 48) + 1) as i32;
+    (lines * line_h).max(extra_h)
 }
 
 /// "width:120pt;height:1in" in a VML style, as 96-dpi pixels.
@@ -522,5 +1038,169 @@ fn vml_size(style: &str) -> Option<(i32, i32)> {
         }
     }
     Some((w? as i32, h? as i32)).filter(|(w, h)| *w > 0 && *h > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::{platform::Platform, FixedMeasure, Size, Steps};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeDoc {
+        kind: &'static str,
+        outline: Vec<OutlineItem>,
+        pages: usize,
+        extent_h: i32,
+    }
+
+    impl Document for FakeDoc {
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn view(&mut self, vp: &Viewport, _m: &dyn Measure) -> Frame {
+            Frame::new(Color::WHITE, Size { width: vp.width, height: self.extent_h }, Steps::for_viewport(vp))
+        }
+        fn view_key(&self) -> Option<&'static str> {
+            (self.pages > 0).then_some("pdf")
+        }
+        fn page_at(&self, vp: &Viewport) -> Option<usize> {
+            (self.pages > 0).then(|| (vp.scroll_y.max(0) as usize / 800).min(self.pages - 1))
+        }
+        fn page_scroll(&self, _vp: &Viewport, page: usize) -> Option<i32> {
+            (page < self.pages).then_some(page as i32 * 800)
+        }
+        fn outline(&self) -> Vec<OutlineItem> {
+            self.outline.clone()
+        }
+    }
+
+    fn make_hybrid(docx_outline: Vec<OutlineItem>, host: Host) -> WordHybridDoc {
+        let heading_est_y = docx_outline.iter().map(|i| i.target_y).collect();
+        let heading_calibrated = vec![false; docx_outline.len()];
+        WordHybridDoc {
+            fast: Box::new(FakeDoc { kind: "docx", outline: Vec::new(), pages: 0, extent_h: 2000 }),
+            pdf: None,
+            use_exact: false,
+            upgrading: false,
+            path: PathBuf::from("demo.docx"),
+            docx_outline,
+            host,
+            pending_scroll_ratio: None,
+            heading_est_y,
+            heading_calibrated,
+            est_total_h: 2000,
+            last_extent_h: 2000,
+            last_scroll_y: 0,
+            last_vp_key: (0, 0),
+        }
+    }
+
+    #[test]
+    fn heading_names_cover_english_and_chinese_word_styles() {
+        assert_eq!(heading_level_from_name("Title"), Some(1));
+        assert_eq!(heading_level_from_name("Heading1"), Some(1));
+        assert_eq!(heading_level_from_name("heading 2"), Some(2));
+        assert_eq!(heading_level_from_name("Heading3"), Some(3));
+        assert_eq!(heading_level_from_name("标题 1"), Some(1));
+        assert_eq!(heading_level_from_name("标题 2"), Some(2));
+        assert_eq!(heading_level_from_name("标题 3"), Some(3));
+        assert_eq!(heading_level_from_name("1"), Some(1));
+        assert_eq!(heading_level_from_name("2"), Some(2));
+        assert_eq!(heading_level_from_name("3"), Some(3));
+        assert_eq!(heading_level_from_name("Normal"), None);
+        assert_eq!(heading_level_from_name("Heading4"), None);
+    }
+
+    #[test]
+    fn hybrid_doc_transitions_and_outline_preference() {
+        static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+        fn fake_request(_p: &Path) -> bool {
+            REQUESTS.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        static TEST_PLATFORM: Platform = Platform {
+            request_word_pdf: fake_request,
+            ..crate::documents::platform::PORTABLE
+        };
+        let host = Host { platform: &TEST_PLATFORM, ..Host::INLINE };
+        let headings = vec![
+            OutlineItem { level: 1, title: "第一章 概述".into(), target_y: 20, page: None },
+            OutlineItem { level: 2, title: "1.1 背景".into(), target_y: 600, page: None },
+        ];
+        let mut doc = make_hybrid(headings.clone(), host);
+        assert_eq!(doc.kind(), "docx");
+        assert_eq!(doc.docx_exact_mode(), Some(false));
+        assert!(!doc.docx_upgrading());
+        assert_eq!(doc.outline(), headings);
+
+        // Request exact conversion via toggle when no PDF is loaded yet.
+        assert!(doc.toggle_docx_mode());
+        assert!(doc.docx_upgrading());
+        assert_eq!(doc.docx_exact_mode(), Some(false));
+        assert!(REQUESTS.load(Ordering::Relaxed) >= 1);
+
+        // Failure resets upgrading and stays in fast flow.
+        doc.word_pdf_failed();
+        assert!(!doc.docx_upgrading());
+        assert_eq!(doc.docx_exact_mode(), Some(false));
+
+        // Scroll partway down in fast mode, then apply PDF with real Word bookmarks.
+        let vp = Viewport::new(800, 600).scrolled(0, 500);
+        let _ = doc.view(&vp, &FixedMeasure);
+        let pdf_bookmarks = vec![
+            OutlineItem { level: 1, title: "第一章 概述".into(), target_y: 0, page: Some(0) },
+            OutlineItem { level: 2, title: "1.1 背景".into(), target_y: 0, page: Some(2) },
+        ];
+        assert!(doc.apply_word_pdf(Box::new(FakeDoc {
+            kind: "pdf",
+            outline: pdf_bookmarks.clone(),
+            pages: 4,
+            extent_h: 3200,
+        })));
+        assert_eq!(doc.docx_exact_mode(), Some(true));
+        assert!(!doc.docx_upgrading());
+        assert_eq!(doc.view_key(), Some("pdf"));
+        assert_eq!(doc.outline(), pdf_bookmarks);
+        assert_eq!(doc.outline_scroll(&vp, &pdf_bookmarks[1]), 1600);
+        assert!((doc.take_pending_scroll_ratio().unwrap() - 0.25).abs() < 1e-6);
+
+        // Toggle back to fast flow and then back to exact PDF.
+        assert!(doc.toggle_docx_mode());
+        assert_eq!(doc.docx_exact_mode(), Some(false));
+        assert_eq!(doc.view_key(), None);
+        assert_eq!(doc.outline(), headings);
+        assert!(doc.toggle_docx_mode());
+        assert_eq!(doc.docx_exact_mode(), Some(true));
+    }
+
+    #[test]
+    fn hybrid_doc_prefers_real_docx_headings_over_generic_pdf_pages() {
+        let headings = vec![
+            OutlineItem { level: 1, title: "项目方案".into(), target_y: 20, page: None },
+            OutlineItem { level: 2, title: "架构设计".into(), target_y: 400, page: None },
+        ];
+        let mut doc = make_hybrid(headings.clone(), Host::INLINE);
+        let generic_pages = vec![
+            OutlineItem { level: 1, title: "第 1 页".into(), target_y: 0, page: Some(0) },
+            OutlineItem { level: 1, title: "第 2 页".into(), target_y: 0, page: Some(1) },
+        ];
+        assert!(doc.apply_word_pdf(Box::new(FakeDoc {
+            kind: "pdf",
+            outline: generic_pages.clone(),
+            pages: 2,
+            extent_h: 1600,
+        })));
+        assert_eq!(doc.outline(), headings);
+
+        // When DOCX has no headings, generic page outline from PDF is shown.
+        let mut plain = make_hybrid(Vec::new(), Host::INLINE);
+        assert!(plain.apply_word_pdf(Box::new(FakeDoc {
+            kind: "pdf",
+            outline: generic_pages.clone(),
+            pages: 2,
+            extent_h: 1600,
+        })));
+        assert_eq!(plain.outline(), generic_pages);
+    }
 }
 

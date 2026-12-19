@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::documents::ViewMode;
-use crate::settings::{Change, WindowRect, VIEWS};
+use crate::settings::{Change, WindowRect, TOC_WIDTH_MAX, TOC_WIDTH_MIN, VIEWS};
 
 /// Named objects under `Local\` live in the session's own namespace, so each user on a
 /// Shared host gets their own Viewer and never blocks anyone else's.
@@ -472,6 +472,138 @@ pub fn parse_file_request(data: &str) -> Option<FileRequest> {
 /// could write the clipboard before, so this lets it do nothing new.
 pub const COPY_TEXT: usize = 0x716c_6374; // "qlct"
 
+/// Viewer -> Helper: open this file with its default Windows application (UTF-16 path).
+/// Needed because an AppContainer Viewer cannot call `ShellExecuteW` directly.
+pub const OPEN_EXTERNAL: usize = 0x7176_6f65; // "qvoe"
+
+/// Viewer -> Helper: open Explorer and select this file (UTF-16 path).
+pub const REVEAL_EXPLORER: usize = 0x7176_7276; // "qvrv"
+
+/// Viewer -> Helper: launch the QView settings window (no payload).
+pub const OPEN_SETTINGS: usize = 0x7176_6f73; // "qvos"
+
+/// Helper -> every Preview: UI settings changed; payload is the UTF-16 text of `settings.toml`
+/// so AppContainer Viewers can re-parse and repaint live without disk access.
+pub const UI_SETTINGS_CHANGED: usize = 0x7176_7569; // "qvui"
+
+/// Viewer -> Helper: request background clean Word COM -> PDF conversion for an Office document.
+/// Payload is [`word_pdf_request`]: `pid|hwnd|path`.
+pub const WORD_PDF_REQUEST: usize = 0x7176_7772; // "qvwr"
+
+/// Helper -> Viewer: result of a [`WORD_PDF_REQUEST`] conversion.
+/// Payload is [`word_pdf_ready`]: `handle|status|path` (`handle = 0` on error, `status = "ok"` on success).
+pub const WORD_PDF_READY: usize = 0x7176_7779; // "qvwy"
+
+/// Viewer -> Helper: ask for the friendly display name of the default Windows app for an extension.
+/// Payload is [`query_default_app`]: `hwnd|ext`.
+pub const QUERY_DEFAULT_APP: usize = 0x7176_616e; // "qvan"
+
+/// Helper -> Viewer: reply to [`QUERY_DEFAULT_APP`].
+/// Payload is [`default_app_reply`]: `ext|app_name`.
+pub const DEFAULT_APP_REPLY: usize = 0x7176_6172; // "qvar"
+
+/// What a [`WORD_PDF_REQUEST`] message asks for: the Viewer's process id, its window handle
+/// (to receive [`WORD_PDF_READY`]), and the document path to convert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordPdfRequest {
+    pub pid: u32,
+    pub hwnd: isize,
+    pub path: PathBuf,
+}
+
+/// Encodes a [`WORD_PDF_REQUEST`] payload: `pid|hwnd|path`. A Windows path can't hold `|`.
+pub fn word_pdf_request(pid: u32, hwnd: isize, path: &Path) -> String {
+    format!("{pid}|{hwnd}|{}", path.to_string_lossy())
+}
+
+/// Parses a [`WORD_PDF_REQUEST`] payload, rejecting malformed values or non-preview paths.
+pub fn parse_word_pdf_request(data: &str) -> Option<WordPdfRequest> {
+    let mut parts = data.splitn(3, '|');
+    let pid: u32 = parts.next()?.parse().ok().filter(|&p| p != 0)?;
+    let hwnd: isize = parts.next()?.parse().ok().filter(|&h| h != 0)?;
+    let path = crate::helper::intake::preview_path(parts.next()?)?;
+    Some(WordPdfRequest { pid, hwnd, path })
+}
+
+/// What a [`WORD_PDF_READY`] message delivers from the Helper back to the Viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordPdfReady {
+    /// Duplicated read-only PDF file handle in the Viewer process, or `0` on failure.
+    pub handle: isize,
+    /// `"ok"` when `handle != 0`, otherwise an error description.
+    pub status: String,
+    /// Original source document path (prevents applying a stale conversion after switching files).
+    pub path: PathBuf,
+}
+
+/// Encodes a [`WORD_PDF_READY`] payload: `handle|status|path`.
+pub fn word_pdf_ready(handle: isize, status: &str, path: &Path) -> String {
+    let clean_status: String = status
+        .chars()
+        .map(|c| if c == '|' || c == '\r' || c == '\n' { ' ' } else { c })
+        .take(500)
+        .collect();
+    format!("{handle}|{}|{}", clean_status.trim(), path.to_string_lossy())
+}
+
+/// Parses a [`WORD_PDF_READY`] payload.
+/// On success (`handle != 0`), requires a real handle value (positive multiple of 4) and `status == "ok"`.
+/// On failure (`handle == 0`), requires a non-empty error description.
+pub fn parse_word_pdf_ready(data: &str) -> Option<WordPdfReady> {
+    let mut parts = data.splitn(3, '|');
+    let handle: isize = parts.next()?.parse().ok()?;
+    let status = parts.next()?.trim();
+    let path = crate::helper::intake::preview_path(parts.next()?)?;
+    if handle == 0 {
+        if status.is_empty() {
+            return None;
+        }
+    } else if handle < 0 || handle % 4 != 0 || status != "ok" {
+        return None;
+    }
+    let status = status.chars().take(500).collect();
+    Some(WordPdfReady { handle, status, path })
+}
+
+fn valid_ext(ext: &str) -> bool {
+    !ext.is_empty() && ext.len() <= 32 && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Encodes a [`QUERY_DEFAULT_APP`] payload: `hwnd|ext`.
+pub fn query_default_app(hwnd: isize, ext: &str) -> String {
+    let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    format!("{hwnd}|{clean}")
+}
+
+/// Parses a [`QUERY_DEFAULT_APP`] payload (`hwnd|ext`).
+pub fn parse_query_default_app(data: &str) -> Option<(isize, String)> {
+    let (hwnd, ext) = data.split_once('|')?;
+    let hwnd: isize = hwnd.parse().ok().filter(|&h| h != 0)?;
+    let ext = ext.trim().trim_start_matches('.');
+    valid_ext(ext).then(|| (hwnd, ext.to_ascii_lowercase()))
+}
+
+/// Encodes a [`DEFAULT_APP_REPLY`] payload: `ext|app_name`.
+pub fn default_app_reply(ext: &str, app_name: &str) -> String {
+    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let clean_name: String = app_name
+        .chars()
+        .map(|c| if c == '|' || c == '\r' || c == '\n' { ' ' } else { c })
+        .take(128)
+        .collect();
+    format!("{clean_ext}|{}", clean_name.trim())
+}
+
+/// Parses a [`DEFAULT_APP_REPLY`] payload (`ext|app_name`).
+pub fn parse_default_app_reply(data: &str) -> Option<(String, String)> {
+    let (ext, name) = data.split_once('|')?;
+    let ext = ext.trim().trim_start_matches('.');
+    if !valid_ext(ext) || name.contains('\0') {
+        return None;
+    }
+    Some((ext.to_ascii_lowercase(), name.trim().chars().take(128).collect()))
+}
+
 /// The data of a [`SAVE_SETTING`] message, or `None` for a change a Viewer never asks for
 /// (the theme is the tray's).
 pub fn save_message(change: &Change) -> Option<String> {
@@ -479,20 +611,31 @@ pub fn save_message(change: &Change) -> Option<String> {
         Change::Window(r) => Some(format!("window:{},{},{},{}", r.x, r.y, r.width, r.height)),
         Change::View(key, mode) => Some(format!("view:{key}={}", mode.name())),
         Change::Volume(v) => Some(format!("volume:{v}")),
+        Change::TocWidth(w) => Some(format!("toc_width:{}", w.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX))),
+        Change::TocVisible(v) => Some(format!("toc_visible:{v}")),
         Change::Theme(_) => None,
     }
 }
 
 /// The change a [`SAVE_SETTING`] message asks for. The sender is a process that reads files
-/// nobody vouches for, so anything but a sensible placement, a known Fill/Fit choice or a
-/// volume from 0 to 100 is refused.
+/// nobody vouches for, so anything outside the whitelisted shapes is refused.
 pub fn parse_save(data: &str) -> Option<Change> {
     match data.split_once(':')? {
         ("window", rect) => parse_window(rect).map(Change::Window),
         ("view", view) => parse_view(view).map(|(key, mode)| Change::View(key, mode)),
         ("volume", v) => crate::settings::parse_volume(v).map(Change::Volume),
+        ("toc_width", w) => parse_toc_width_strict(w).map(Change::TocWidth),
+        ("toc_visible", "true") => Some(Change::TocVisible(true)),
+        ("toc_visible", "false") => Some(Change::TocVisible(false)),
         _ => None,
     }
+}
+
+fn parse_toc_width_strict(v: &str) -> Option<i32> {
+    (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| v.parse::<i32>().ok())
+        .flatten()
+        .filter(|&n| (TOC_WIDTH_MIN..=TOC_WIDTH_MAX).contains(&n))
 }
 
 /// Farthest from the origin, and largest, a saved placement may be: far beyond any desktop.
@@ -592,5 +735,78 @@ mod given_path_tests {
         assert_eq!(parse_given_path(r"s|8|\\.\pipe\x"), None);
         assert_eq!(parse_given_path("x|8|C:\\a.txt"), None);
         assert_eq!(parse_given_path("s|8"), None);
+    }
+}
+
+#[cfg(test)]
+mod qview_ipc_tests {
+    use super::*;
+
+    #[test]
+    fn word_pdf_request_round_trips_and_validates() {
+        let path = Path::new(r"D:\Docs\报告 2026.docx");
+        let msg = word_pdf_request(1234, 0x0010_0420, path);
+        assert_eq!(
+            parse_word_pdf_request(&msg),
+            Some(WordPdfRequest { pid: 1234, hwnd: 0x0010_0420, path: path.to_path_buf() })
+        );
+        for bad in ["", "0|100|C:\\a.docx", "10|0|C:\\a.docx", "10|100|relative.docx", r"10|100|\\.\pipe\x", "x|100|C:\\a.docx"] {
+            assert_eq!(parse_word_pdf_request(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn word_pdf_ready_round_trips_success_and_error() {
+        let path = Path::new(r"C:\Work\spec.docx");
+        let ok = word_pdf_ready(0x1a4, "ok", path);
+        assert_eq!(
+            parse_word_pdf_ready(&ok),
+            Some(WordPdfReady { handle: 0x1a4, status: "ok".into(), path: path.to_path_buf() })
+        );
+        let err = word_pdf_ready(0, "Word not installed", path);
+        assert_eq!(
+            parse_word_pdf_ready(&err),
+            Some(WordPdfReady { handle: 0, status: "Word not installed".into(), path: path.to_path_buf() })
+        );
+        // Refuses invalid handles, empty error status, mismatched status on handle, and bad paths.
+        for bad in [
+            "",
+            "0||C:\\a.docx",
+            "-4|ok|C:\\a.docx",
+            "6|ok|C:\\a.docx",
+            "8|failed|C:\\a.docx",
+            "8|ok|relative.docx",
+            r"8|ok|\\.\pipe\x",
+        ] {
+            assert_eq!(parse_word_pdf_ready(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn default_app_query_and_reply_round_trip() {
+        let q = query_default_app(0x1234, ".DOCX");
+        assert_eq!(parse_query_default_app(&q), Some((0x1234, "docx".into())));
+        assert_eq!(parse_query_default_app("0|docx"), None);
+        assert_eq!(parse_query_default_app("12|"), None);
+        assert_eq!(parse_query_default_app("12|bad ext"), None);
+
+        let r = default_app_reply(".md", "Typora");
+        assert_eq!(parse_default_app_reply(&r), Some(("md".into(), "Typora".into())));
+        let empty_name = default_app_reply("xyz", "");
+        assert_eq!(parse_default_app_reply(&empty_name), Some(("xyz".into(), String::new())));
+        assert_eq!(parse_default_app_reply("|Typora"), None);
+        assert_eq!(parse_default_app_reply("bad ext|App"), None);
+    }
+
+    #[test]
+    fn toc_save_messages_round_trip_and_reject_out_of_range() {
+        assert_eq!(parse_save(&save_message(&Change::TocWidth(220)).unwrap()), Some(Change::TocWidth(220)));
+        assert_eq!(parse_save(&save_message(&Change::TocWidth(50)).unwrap()), Some(Change::TocWidth(TOC_WIDTH_MIN)));
+        assert_eq!(parse_save(&save_message(&Change::TocWidth(999)).unwrap()), Some(Change::TocWidth(TOC_WIDTH_MAX)));
+        assert_eq!(parse_save(&save_message(&Change::TocVisible(true)).unwrap()), Some(Change::TocVisible(true)));
+        assert_eq!(parse_save(&save_message(&Change::TocVisible(false)).unwrap()), Some(Change::TocVisible(false)));
+        for bad in ["toc_width:", "toc_width:155", "toc_width:301", "toc_width:-10", "toc_width: 200", "toc_visible:yes", "toc_visible:1"] {
+            assert_eq!(parse_save(bad), None, "{bad}");
+        }
     }
 }

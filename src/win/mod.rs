@@ -4,6 +4,7 @@ pub mod debug;
 mod admin_update;
 mod admin_watch;
 mod admin_window;
+mod chrome;
 mod container;
 mod copy_out;
 mod copy_path;
@@ -38,6 +39,7 @@ mod update;
 mod viewer;
 mod watch;
 mod wic;
+pub mod word_worker;
 
 use std::{
     io::Write,
@@ -72,6 +74,11 @@ pub fn run(role: Role) {
     // `--switch` and `--close` only pass a message to the open Preview: no settings, window or log.
     if let Role::Remote(remote) = &role {
         instance::remote(remote);
+        return;
+    }
+    // Background clean Word COM -> PDF worker: runs unsandboxed before Viewer/DPI setup.
+    if matches!(role, Role::WordWorker) {
+        word_worker::run();
         return;
     }
     let job = if let Role::Viewer(args) = &role {
@@ -151,7 +158,12 @@ pub fn run(role: Role) {
         }
         Role::Settings { updated_from } => settings_window::run(updated_from.as_deref()),
         Role::AdminSettings => settings_window::run_admin(),
-        Role::DecodePhoto(_) | Role::AdminUpdate(_) | Role::AdminWindow | Role::Remote(_) | Role::CopyOut(_) => {}
+        Role::DecodePhoto(_)
+        | Role::AdminUpdate(_)
+        | Role::AdminWindow
+        | Role::Remote(_)
+        | Role::CopyOut(_)
+        | Role::WordWorker => {}
     }
 }
 

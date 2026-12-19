@@ -306,11 +306,11 @@ mod tray {
         let mut h = Helper::new();
         let actions = h.handle(Event::ElevatedApp(FileManager::Everything));
         let [Action::Notice(text)] = actions.as_slice() else { panic!("{actions:?}") };
-        assert!(text.contains("Everything is running as administrator") && text.contains("Everything Service"), "{text}");
+        assert!(text.contains("Everything") && text.contains("管理员") && text.contains("Everything Service"), "{text}");
         assert_eq!(h.handle(Event::ElevatedApp(FileManager::Everything)), vec![], "once per Helper run");
         let actions = h.handle(Event::ElevatedApp(FileManager::FilePilot));
         let [Action::Notice(text)] = actions.as_slice() else { panic!("{actions:?}") };
-        assert!(text.starts_with("File Pilot is running as administrator"), "{text}");
+        assert!(text.starts_with("File Pilot") && text.contains("管理员"), "{text}");
     }
 
     #[test]
@@ -318,7 +318,7 @@ mod tray {
         let mut h = Helper::new();
         let actions = h.handle(Event::QuickLookRunning);
         let [Action::Notice(text)] = actions.as_slice() else { panic!("{actions:?}") };
-        assert!(text.contains("QuickLook") && text.contains("Space"), "{text}");
+        assert!(text.contains("QuickLook") && text.contains("空格"), "{text}");
         assert_eq!(h.handle(Event::QuickLookRunning), vec![]);
         // Space still previews as usual: the notice is the only reaction.
         assert_eq!(space(&mut h, Selection::One(file("a.pdf"))), vec![Action::Show(file("a.pdf"))]);
@@ -329,7 +329,7 @@ mod tray {
         let mut h = Helper::new();
         let actions = h.handle(Event::PipeHeldElsewhere);
         let [Action::Notice(text)] = actions.as_slice() else { panic!("{actions:?}") };
-        assert!(text.contains("Another account"), "{text}");
+        assert!(text.contains("另一个账户"), "{text}");
         assert_eq!(h.handle(Event::PipeHeldElsewhere), vec![]);
     }
 }
@@ -565,7 +565,7 @@ fn an_experimental_file_manager_says_so_once_with_where_to_report() {
     let notices: Vec<_> = actions.into_iter().filter(|a| matches!(a, Action::Notice(_))).collect();
     match notices.as_slice() {
         [Action::Notice(text)] => {
-            assert!(text.contains("Everything") && text.contains("experimental") && text.contains(ISSUES_URL), "{text}");
+            assert!(text.contains("Everything") && text.contains("实验性") && text.contains(ISSUES_URL), "{text}");
             assert!(!text.contains("File Pilot"));
         }
         other => panic!("{other:?}"),

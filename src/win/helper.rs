@@ -13,7 +13,7 @@
 //!   unpinned, pin refused) and posts them to the same inbox.
 
 use std::{
-    os::windows::io::IntoRawHandle,
+    os::windows::{ffi::OsStrExt, io::IntoRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -29,7 +29,9 @@ use qlite::documents::theme::Choice;
 use qlite::handover::{How, SHOW_PATH};
 use super::container::Delivered;
 use qlite::launch::{self, Kind, Launch, Plan, Reason, Security};
-use qlite::handover::{ViewerExit, HELPER_WINDOW_CLASS, PREVIEW_KEY_CHANGED, RAISE_IF_SHOWING, THEME, VIEW, VIEWER_MUTEX};
+use qlite::handover::{
+    ViewerExit, HELPER_WINDOW_CLASS, PREVIEW_KEY_CHANGED, RAISE_IF_SHOWING, THEME, UI_SETTINGS_CHANGED, VIEW, VIEWER_MUTEX,
+};
 use qlite::helper::intake::{self, Request};
 use qlite::helper::runtime::{Apply, Clock, Delivery, Inbox, Log, Logged, Runtime, Shell, Tray, ViewerProcess, Wake};
 use qlite::file_managers::{spec, FileManager, Read};
@@ -84,13 +86,20 @@ fn apply_hook_settings(k: &qlite::settings::HookKeys) {
 
 /// The settings window saved: read the file again, off the hook thread (a slow profile
 /// folder must never hold up a key press). The worker then applies what changed (see
-/// `qlite::helper`'s `SettingsLoaded`); each Preview reads the rest when it opens.
+/// `qlite::helper`'s `SettingsLoaded`), and every open Preview receives the fresh
+/// `settings.toml` text so live/pinned Viewers update UI layout and theme immediately.
 fn reload_settings() {
     std::thread::spawn(|| {
         let loaded = super::load_settings();
         set_sandbox(loaded.settings.sandbox, loaded.settings.container);
         super::container::set_trusted(loaded.settings.trusted_servers.clone());
         post(Event::SettingsLoaded(loaded));
+        if let Some(text) = qlite::settings::default_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+            let payload = Path::new(&text);
+            for hwnd in open_previews() {
+                win_instance::send(hwnd, UI_SETTINGS_CHANGED, Some(payload));
+            }
+        }
     });
 }
 
@@ -137,6 +146,52 @@ fn look_up(url: String) -> bool {
     }
     // ShellExecute needs more than the usual small stack.
     std::thread::Builder::new().name("look-up".into()).stack_size(256 << 10).spawn(move || super::update::open_url(&url)).is_ok()
+}
+
+/// Opens `path` in its default Windows application on a background thread so the keyboard
+/// hook thread never blocks.
+fn open_external(path: PathBuf) -> bool {
+    std::thread::Builder::new()
+        .name("open-external".into())
+        .stack_size(256 << 10)
+        .spawn(move || {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe {
+                let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                let _ = ShellExecuteW(
+                    None,
+                    windows::core::w!("open"),
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    windows::core::PCWSTR::null(),
+                    windows::core::PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+                if com_ok {
+                    CoUninitialize();
+                }
+            }
+        })
+        .is_ok()
+}
+
+/// Opens Windows Explorer selecting `path` using the full `%SystemRoot%\explorer.exe` path
+/// on a background thread so the hook thread stays non-blocking.
+fn reveal_explorer(path: PathBuf) -> bool {
+    std::thread::Builder::new()
+        .name("reveal-explorer".into())
+        .spawn(move || {
+            let text = path.to_string_lossy();
+            if text.contains('"') {
+                return;
+            }
+            let windir = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            let explorer = Path::new(&windir).join("explorer.exe");
+            let _spawning = super::low_spawn::spawn_lock();
+            let mut cmd = Command::new(explorer);
+            cmd.raw_arg(format!("/select,\"{text}\""));
+            let _ = cmd.spawn();
+        })
+        .is_ok()
 }
 
 /// Posts an event to the worker thread. Cheap enough for the hook: a channel send and one
@@ -405,7 +460,15 @@ extern "system" fn pin_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             // Copy text from a Viewer in an AppContainer.
             Some(Request::CopyText(text)) => super::viewer::clipboard(hwnd, &text),
-            Some(Request::SpawnDecoder(_) | Request::File(_)) | None => false,
+            // Open file in default application or reveal in Explorer (off the hook thread).
+            Some(Request::OpenExternal(path)) => open_external(path),
+            Some(Request::RevealExplorer(path)) => reveal_explorer(path),
+            // Open QView Settings & Layout Customizer window via worker's open_settings().
+            Some(Request::OpenSettings) => {
+                post(Event::Tray(TrayCommand::OpenSettings));
+                true
+            }
+            Some(Request::SpawnDecoder(_) | Request::File(_) | Request::WordPdf(_)) | None => false,
         };
         return LRESULT(handled as isize);
     }
@@ -873,6 +936,16 @@ impl Tray for Win32 {
         tray::set_startup(command);
     }
     fn open_settings(&mut self) {
+        // Bring an already-open Settings window forward instead of spawning a duplicate.
+        unsafe {
+            if let Ok(open) = FindWindowW(windows::core::w!("qlite_settings"), windows::core::PCWSTR::null()) {
+                if !open.0.is_null() {
+                    let _ = ShowWindow(open, SW_RESTORE);
+                    let _ = SetForegroundWindow(open);
+                    return;
+                }
+            }
+        }
         // The settings window is a process of its own, so the Helper's memory doesn't grow
         // for it. Should it fail to start, the file opens in Notepad as before.
         let started = std::env::current_exe().and_then(|exe| {

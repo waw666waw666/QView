@@ -1,0 +1,1714 @@
+//! QView modern Win32 UI chrome: 44px custom borderless-caption topbar, configurable
+//! toolbar placements (`TopLeft`, `TopRight`, `LeftRail`, `BottomCenter`), resizable
+//! left/right outline sidebar, 6px transparent-track rounded scrollbar, corner settings
+//! trigger, `···` overflow menu, 220ms themed tooltip, top-center toast pill, and 2px
+//! DOCX conversion progress bar.
+//!
+//! Pure display-list builder (`Frame`) painted through `paint::paint_composite` with zero
+//! retained backbuffers and zero WebView2/Direct2D dependencies.
+
+use std::sync::Arc;
+
+use qlite::{
+    documents::{
+        file_icons::{self, FileIconKind},
+        outline::OutlineItem,
+        theme::{self, UiColors},
+        ui_icons::{self, UiIcon},
+        Align, Color, Dash, Frame, Measure, Pen, Rect, Seg, Size, Steps, TextStyle, Vector, ViewMode,
+    },
+    host_frame::mix,
+    settings::{SettingsPos, TocSide, ToolbarPos, UiSettings, TOC_WIDTH_MAX, TOC_WIDTH_MIN},
+};
+
+/// Mouse cursor requested by the chrome layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorKind {
+    Default,
+    Pointer,
+    ResizeEW,
+}
+
+/// Interactive region tracked for hover highlighting and tooltips.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HitZone {
+    SysBtn(usize),
+    Brick(String),
+    MoreBtn,
+    SettingsBtn,
+    MoreItem(usize),
+    TocItem(usize),
+    TocResizer,
+    Scrollbar,
+}
+
+/// Action returned by `ChromeState` mouse interactions for `viewer.rs` to execute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChromeAction {
+    Minimize,
+    ToggleMaximize,
+    Close,
+    Brick(String),
+    OpenSettings,
+    JumpOutline(usize),
+    ResizeToc(i32),
+    ScrollToY(i32),
+    ToggleMoreMenu,
+    None,
+}
+
+/// Read-only snapshot of document and window state passed into [`ChromeState::build`].
+pub struct ChromeContext<'a> {
+    pub client_w: i32,
+    pub client_h: i32,
+    pub scale: f32,
+    pub ui_cfg: &'a UiSettings,
+    pub title: &'a str,
+    pub meta: &'a str,
+    pub file_icon: FileIconKind,
+    pub doc_kind: &'a str,
+    pub view_key: Option<&'static str>,
+    pub view_mode: ViewMode,
+    pub pinned: bool,
+    pub maximized: bool,
+    pub extent: Size,
+    pub scroll_y: i32,
+    pub outline: &'a [OutlineItem],
+    pub active_outline: Option<usize>,
+    pub page_info: Option<(usize, usize)>,
+    pub docx_exact_mode: Option<bool>,
+    pub docx_upgrading: bool,
+    pub md_filter_ai: Option<bool>,
+    pub image_checker: bool,
+    pub default_app: Option<&'a str>,
+    pub now_ticks: u32,
+}
+
+struct BrickSpec {
+    id: String,
+    icon: UiIcon,
+    label: String,
+    tip_title: String,
+    tip_key: String,
+    active: bool,
+}
+
+/// Persistent interactive state and cached hit rectangles for the QView window chrome.
+pub struct ChromeState {
+    hover_hit: Option<HitZone>,
+    more_open: bool,
+    toc_width: i32,
+    toc_scroll: i32,
+    toc_max_scroll: i32,
+    toc_resizing: bool,
+    toc_resize_start_x: i32,
+    toc_resize_start_w: i32,
+    toc_side: TocSide,
+    scroll_dragging: bool,
+    scroll_drag_offset: i32,
+    hover_top: bool,
+    hover_bottom: bool,
+    img_auto_hide: bool,
+    scale: f32,
+    client_w: i32,
+    client_h: i32,
+    tooltip: Option<(String, String, Rect)>,
+    tooltip_ready: bool,
+    toast: Option<String>,
+    flash_until_ticks: u32,
+    // Cached hit rectangles refreshed on every `build(...)` pass.
+    doc_rect: Rect,
+    topbar_rect: Rect,
+    rail_rect: Option<Rect>,
+    dock_rect: Option<Rect>,
+    toc_rect: Rect,
+    toc_resizer_rect: Rect,
+    scrollbar_track: Rect,
+    scrollbar_thumb: Rect,
+    buttons: Vec<(Rect, HitZone, String, String)>,
+    more_items: Vec<(Rect, ChromeAction)>,
+    toc_items: Vec<(Rect, usize)>,
+    sys_btns: [(Rect, ChromeAction); 3],
+    settings_rect: Option<Rect>,
+    more_popup_rect: Option<Rect>,
+}
+
+impl ChromeState {
+    pub fn new(toc_width: i32) -> Self {
+        ChromeState {
+            hover_hit: None,
+            more_open: false,
+            toc_width: toc_width.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX),
+            toc_scroll: 0,
+            toc_max_scroll: 0,
+            toc_resizing: false,
+            toc_resize_start_x: 0,
+            toc_resize_start_w: toc_width.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX),
+            toc_side: TocSide::Left,
+            scroll_dragging: false,
+            scroll_drag_offset: 0,
+            hover_top: false,
+            hover_bottom: false,
+            img_auto_hide: false,
+            scale: 1.0,
+            client_w: 0,
+            client_h: 0,
+            tooltip: None,
+            tooltip_ready: false,
+            toast: None,
+            flash_until_ticks: 0,
+            doc_rect: Rect::default(),
+            topbar_rect: Rect::default(),
+            rail_rect: None,
+            dock_rect: None,
+            toc_rect: Rect::default(),
+            toc_resizer_rect: Rect::default(),
+            scrollbar_track: Rect::default(),
+            scrollbar_thumb: Rect::default(),
+            buttons: Vec::new(),
+            more_items: Vec::new(),
+            toc_items: Vec::new(),
+            sys_btns: [
+                (Rect::default(), ChromeAction::Minimize),
+                (Rect::default(), ChromeAction::ToggleMaximize),
+                (Rect::default(), ChromeAction::Close),
+            ],
+            settings_rect: None,
+            more_popup_rect: None,
+        }
+    }
+
+    pub fn set_toc_width(&mut self, width: i32) {
+        self.toc_width = width.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX);
+    }
+
+    pub fn doc_rect(&self) -> Rect {
+        self.doc_rect
+    }
+
+    pub fn is_more_open(&self) -> bool {
+        self.more_open
+    }
+
+    pub fn close_more_menu(&mut self) -> bool {
+        if self.more_open {
+            self.more_open = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_chrome_dragging(&self) -> bool {
+        self.toc_resizing || self.scroll_dragging
+    }
+
+    pub fn has_pending_tooltip(&self) -> bool {
+        self.tooltip.is_some() && !self.tooltip_ready && !self.more_open
+    }
+
+    pub fn show_tooltip(&mut self) -> bool {
+        if self.tooltip.is_some() && !self.more_open && !self.is_chrome_dragging() {
+            if !self.tooltip_ready {
+                self.tooltip_ready = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some(msg.into());
+    }
+
+    pub fn clear_toast(&mut self) -> bool {
+        self.toast.take().is_some()
+    }
+
+    pub fn trigger_flash(&mut self, now_ticks: u32) {
+        self.flash_until_ticks = now_ticks.wrapping_add(550);
+    }
+
+    pub fn clear_flash(&mut self) -> bool {
+        if self.flash_until_ticks != 0 {
+            self.flash_until_ticks = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reset_for_document(&mut self) {
+        self.toc_scroll = 0;
+        self.more_open = false;
+        self.tooltip = None;
+        self.tooltip_ready = false;
+        self.flash_until_ticks = 0;
+    }
+
+    /// Updates `hover_top` during `WM_NCHITTEST` so hovering near the top reveals an
+    /// auto-hidden image topbar even before `WM_MOUSEMOVE` arrives.
+    pub fn note_hover_top(&mut self, client_y: i32) -> bool {
+        if !self.img_auto_hide {
+            return false;
+        }
+        let near = client_y >= 0 && client_y < scale_px(54, self.scale);
+        let next = near || self.more_open;
+        if next != self.hover_top {
+            self.hover_top = next;
+            return true;
+        }
+        false
+    }
+
+    /// Computes the document viewport rectangle before `Preview::paint` runs.
+    pub fn compute_doc_rect(
+        &mut self,
+        client_w: i32,
+        client_h: i32,
+        scale: f32,
+        ui_cfg: &UiSettings,
+        has_outline: bool,
+        is_image: bool,
+    ) -> Rect {
+        let px = |v: i32| scale_px(v, scale);
+        self.scale = scale.max(0.5);
+        self.client_w = client_w.max(0);
+        self.client_h = client_h.max(0);
+        self.toc_side = ui_cfg.toc_side;
+        self.img_auto_hide = is_image && ui_cfg.img_auto_hide_bar;
+
+        let topbar_h = px(44);
+        let top_inset = if self.img_auto_hide { 0 } else { topbar_h.min(client_h.max(0)) };
+        let rail_inset = if !self.img_auto_hide && ui_cfg.toolbar_pos == ToolbarPos::LeftRail {
+            px(48).min(client_w.max(0))
+        } else {
+            0
+        };
+
+        let toc_shown = has_outline && ui_cfg.toc_visible;
+        let drawer_bp = if ui_cfg.toolbar_pos == ToolbarPos::LeftRail { px(786) } else { px(740) };
+        let toc_is_overlay = client_w < drawer_bp;
+        let toc_w_px = px(self.toc_width.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX))
+            .min((client_w - rail_inset - px(80)).max(0));
+
+        let mut x = rail_inset;
+        let y = top_inset;
+        let mut w = (client_w - rail_inset).max(0);
+        let h = (client_h - top_inset).max(0);
+
+        if toc_shown && !toc_is_overlay && toc_w_px > 0 {
+            match ui_cfg.toc_side {
+                TocSide::Left => {
+                    x += toc_w_px;
+                    w = (w - toc_w_px).max(0);
+                }
+                TocSide::Right => {
+                    w = (w - toc_w_px).max(0);
+                }
+            }
+        }
+
+        let r = Rect::new(x, y, w, h);
+        self.doc_rect = r;
+        r
+    }
+
+    /// Builds the chrome overlay [`Frame`] and updates all cached hit-test rectangles.
+    pub fn build(&mut self, ctx: &ChromeContext<'_>, m: &dyn Measure) -> Frame {
+        let ui = theme::ui_colors();
+        let scale = ctx.scale.max(0.5);
+        let px = |v: i32| scale_px(v, scale);
+        let has_outline = ctx.outline.len() >= 2;
+        let is_image = ctx.view_key == Some("image");
+
+        let doc_rect = self.compute_doc_rect(ctx.client_w, ctx.client_h, scale, ctx.ui_cfg, has_outline, is_image);
+
+        // Clear cached interactive rects before rebuilding.
+        self.buttons.clear();
+        self.more_items.clear();
+        self.toc_items.clear();
+        self.topbar_rect = Rect::default();
+        self.rail_rect = None;
+        self.dock_rect = None;
+        self.toc_rect = Rect::default();
+        self.toc_resizer_rect = Rect::default();
+        self.scrollbar_track = Rect::default();
+        self.scrollbar_thumb = Rect::default();
+        self.settings_rect = None;
+        self.more_popup_rect = None;
+        self.sys_btns = [
+            (Rect::default(), ChromeAction::Minimize),
+            (Rect::default(), ChromeAction::ToggleMaximize),
+            (Rect::default(), ChromeAction::Close),
+        ];
+
+        let mut frame = Frame::new(
+            ui.win_bg,
+            Size { width: ctx.client_w, height: ctx.client_h },
+            Steps { line_x: 1, line_y: 1, page_y: 1, wheel_y: 1 },
+        );
+        if ctx.client_w <= 0 || ctx.client_h <= 0 {
+            return frame;
+        }
+
+        let topbar_h = px(44);
+        let bar_visible = !self.img_auto_hide || self.hover_top || self.more_open;
+        let dock_visible = !self.img_auto_hide || self.hover_top || self.hover_bottom || self.more_open;
+        let outer_bricks = collect_bricks(&ctx.ui_cfg.toolbar_outer, ctx, &ui);
+        let overflow_bricks = collect_bricks(&ctx.ui_cfg.toolbar_overflow, ctx, &ui);
+        let show_labels = ctx.ui_cfg.show_labels && ctx.ui_cfg.toolbar_pos != ToolbarPos::LeftRail;
+
+        // 1. Subtle 2px DOCX conversion progress bar or outline jump flash at top of doc_rect.
+        if ctx.docx_upgrading && doc_rect.w > 0 && doc_rect.h > 0 {
+            let bar_h = px(2).max(2);
+            frame.fill(Rect::new(doc_rect.x, doc_rect.y, doc_rect.w, bar_h), ui.accent_soft);
+            let seg_w = (doc_rect.w / 3).max(px(64)).min(doc_rect.w);
+            let span = doc_rect.w + seg_w;
+            let phase = ((ctx.now_ticks / 12) as i32) % span.max(1);
+            let seg_x0 = (doc_rect.x + phase - seg_w).max(doc_rect.x);
+            let seg_x1 = (doc_rect.x + phase).min(doc_rect.right());
+            if seg_x1 > seg_x0 {
+                frame.fill(Rect::new(seg_x0, doc_rect.y, seg_x1 - seg_x0, bar_h), ui.accent);
+            }
+        } else if self.flash_until_ticks != 0 {
+            let remaining = self.flash_until_ticks.wrapping_sub(ctx.now_ticks) as i32;
+            if remaining > 0 && doc_rect.w > 0 && doc_rect.h > 0 {
+                let flash_h = px(3).max(2);
+                frame.fill(Rect::new(doc_rect.x, doc_rect.y, doc_rect.w, flash_h), ui.accent);
+            } else {
+                self.flash_until_ticks = 0;
+            }
+        }
+
+        // 2. 6px transparent-track rounded scrollbar along right edge of doc_rect.
+        if ctx.extent.height > doc_rect.h && doc_rect.h > px(28) && doc_rect.w > px(20) {
+            let pad_v = px(4);
+            let track_h = (doc_rect.h - pad_v * 2).max(1);
+            let track_y = doc_rect.y + pad_v;
+            let hit_w = px(12);
+            self.scrollbar_track = Rect::new(doc_rect.right() - hit_w, track_y, hit_w, track_h);
+
+            let max_scroll = (ctx.extent.height - doc_rect.h).max(1);
+            let thumb_h = ((doc_rect.h as f64 / ctx.extent.height as f64) * track_h as f64)
+                .round()
+                .clamp(px(28) as f64, track_h as f64) as i32;
+            let travel = (track_h - thumb_h).max(0);
+            let ratio = (ctx.scroll_y as f64 / max_scroll as f64).clamp(0.0, 1.0);
+            let thumb_y = track_y + (ratio * travel as f64).round() as i32;
+
+            let active = self.scroll_dragging || self.hover_hit == Some(HitZone::Scrollbar);
+            let bar_w = if active { px(7) } else { px(6) }.max(4);
+            let thumb_x = doc_rect.right() - bar_w - px(3);
+            let thumb_rect = Rect::new(thumb_x, thumb_y, bar_w, thumb_h);
+            self.scrollbar_thumb = thumb_rect;
+
+            let thumb_col = if active { ui.scroll_thumb_hover } else { ui.scroll_thumb };
+            ui_icons::rounded_box(&mut frame, thumb_rect, bar_w as f32 * 0.5, Some(thumb_col), None);
+        }
+
+        // 3. Subtle bottom-right page pill (`第 X / Y 页`) for paged docs.
+        if let Some((cur, total)) = ctx.page_info {
+            if total > 0 && doc_rect.w > px(120) && doc_rect.h > px(80) {
+                let text = format!("第 {cur} / {total} 页");
+                let st = TextStyle::sized(px(11)).colored(ui.text_2);
+                let tw = m.text_width(&text, &st);
+                let lh = m.line_height(&st);
+                let pill_w = tw + px(18);
+                let pill_h = (lh + px(8)).max(px(24));
+                let right_x = doc_rect.right() - px(16);
+                let bottom_y = if ctx.ui_cfg.settings_pos == SettingsPos::BottomRight {
+                    doc_rect.bottom() - px(52)
+                } else {
+                    doc_rect.bottom() - px(14)
+                };
+                let pill = Rect::new(right_x - pill_w, bottom_y - pill_h, pill_w, pill_h);
+                if pill.x >= doc_rect.x + px(8) && pill.y >= doc_rect.y + px(8) {
+                    ui_icons::rounded_box(
+                        &mut frame,
+                        pill,
+                        (pill_h as f32 * 0.5).min(px(12) as f32),
+                        Some(ui.popover_bg),
+                        Some((ui.border_strong, 1.0, Dash::Solid)),
+                    );
+                    let ty = pill.y + (pill.h - lh) / 2;
+                    frame.text(Rect::new(pill.x, ty, pill.w, lh), text, TextStyle { align: Align::Center, ..st });
+                }
+            }
+        }
+
+        // 4. LeftRail vertical bar (drawn before TOC so narrow-window overlay TOC layers cleanly above it).
+        let top_y_below_bar = if self.img_auto_hide {
+            if bar_visible { topbar_h } else { 0 }
+        } else {
+            topbar_h
+        };
+        let rail_w = px(48);
+        let rail_offset = if !self.img_auto_hide && ctx.ui_cfg.toolbar_pos == ToolbarPos::LeftRail {
+            rail_w
+        } else {
+            0
+        };
+        let mut more_anchor = Rect::default();
+        if ctx.ui_cfg.toolbar_pos == ToolbarPos::LeftRail && bar_visible {
+            let rail_h = (ctx.client_h - top_y_below_bar).max(0);
+            let rail = Rect::new(0, top_y_below_bar, rail_w, rail_h);
+            self.rail_rect = Some(rail);
+            frame.fill(rail, ui.bar_bg);
+            frame.fill(Rect::new(rail.right() - 1, rail.y, 1, rail.h), ui.border);
+
+            let btn_s = px(34);
+            let bx = rail.x + (rail.w - btn_s) / 2;
+            let mut by = rail.y + px(8);
+            let max_y = rail.bottom() - px(48);
+            for b in &outer_bricks {
+                if by + btn_s > max_y {
+                    break;
+                }
+                let r = Rect::new(bx, by, btn_s, btn_s);
+                self.draw_toolbar_button(&mut frame, r, b, false, &ui, m);
+                by += btn_s + px(4);
+            }
+            // Thin horizontal separator + `···` overflow button.
+            if by + px(8) + btn_s <= rail.bottom() - px(8) {
+                frame.fill(Rect::new(rail.x + px(12), by + px(2), rail.w - px(24), 1), ui.border_strong);
+                by += px(8);
+                let mr = Rect::new(bx, by, btn_s, btn_s);
+                more_anchor = mr;
+                self.draw_more_button(&mut frame, mr, &ui);
+            }
+        }
+
+        // 5. Resizable Left/Right Outline Sidebar.
+        if has_outline && ctx.ui_cfg.toc_visible {
+            let drawer_bp = if ctx.ui_cfg.toolbar_pos == ToolbarPos::LeftRail { px(786) } else { px(740) };
+            let is_overlay = ctx.client_w < drawer_bp;
+            let toc_w = px(self.toc_width.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX))
+                .min((ctx.client_w - rail_offset - px(60)).max(0));
+            let toc_h = (ctx.client_h - top_y_below_bar).max(0);
+            if toc_w > px(40) && toc_h > px(40) {
+                let toc_x = match ctx.ui_cfg.toc_side {
+                    TocSide::Left => rail_offset,
+                    TocSide::Right => (ctx.client_w - toc_w).max(rail_offset),
+                };
+                let toc_rect = Rect::new(toc_x, top_y_below_bar, toc_w, toc_h);
+                self.toc_rect = toc_rect;
+                self.draw_toc(&mut frame, toc_rect, is_overlay, ctx, &ui, m);
+            }
+        }
+
+        // 6. Floating BottomCenter dock (when `ToolbarPos::BottomCenter`).
+        if ctx.ui_cfg.toolbar_pos == ToolbarPos::BottomCenter && dock_visible && doc_rect.w > px(100) && doc_rect.h > px(70) {
+            let btn_h = px(34);
+            let gap = px(3);
+            let pad_x = px(8);
+            let sep_w = px(9);
+            let widths: Vec<i32> = outer_bricks.iter().map(|b| self.brick_width(b, show_labels, m)).collect();
+            let bricks_total: i32 = widths.iter().sum::<i32>() + gap * widths.len().saturating_sub(1) as i32;
+            let dock_w = (pad_x * 2 + bricks_total + sep_w + btn_h).min((doc_rect.w - px(24)).max(btn_h + pad_x * 2));
+            let dock_h = px(44);
+            let dock_x = (doc_rect.x + (doc_rect.w - dock_w) / 2).max(doc_rect.x + px(8));
+            let dock_y = (doc_rect.bottom() - dock_h - px(14)).max(doc_rect.y + px(8));
+            let dock = Rect::new(dock_x, dock_y, dock_w, dock_h);
+            self.dock_rect = Some(dock);
+
+            // Soft shadow + popover capsule.
+            let shadow = Rect::new(dock.x + 1, dock.y + px(2), dock.w, dock.h);
+            ui_icons::rounded_box(&mut frame, shadow, px(12) as f32, Some(ui.paper_shadow), None);
+            ui_icons::rounded_box(
+                &mut frame,
+                dock,
+                px(12) as f32,
+                Some(ui.popover_bg),
+                Some((ui.border_strong, 1.0, Dash::Solid)),
+            );
+
+            let mut bx = dock.x + pad_x;
+            let by = dock.y + (dock.h - btn_h) / 2;
+            let limit_x = dock.right() - pad_x - btn_h - sep_w;
+            for (b, bw) in outer_bricks.iter().zip(widths.iter()) {
+                if bx + *bw > limit_x + 2 {
+                    break;
+                }
+                let r = Rect::new(bx, by, *bw, btn_h);
+                self.draw_toolbar_button(&mut frame, r, b, show_labels, &ui, m);
+                bx += *bw + gap;
+            }
+            let sep_x = bx + px(3);
+            frame.fill(Rect::new(sep_x, dock.y + px(13), 1, px(18)), ui.border_strong);
+            let mr = Rect::new(sep_x + px(5), by, btn_h, btn_h);
+            more_anchor = mr;
+            self.draw_more_button(&mut frame, mr, &ui);
+        }
+
+        // 7. 44px Custom Topbar (always visible unless `img_auto_hide_bar` hides it).
+        if bar_visible {
+            let tb = Rect::new(0, 0, ctx.client_w, topbar_h);
+            self.topbar_rect = tb;
+            frame.fill(tb, ui.bar_bg);
+            frame.fill(Rect::new(0, topbar_h - 1, ctx.client_w, 1), ui.border);
+
+            // Rightmost 3 Win11 system buttons (44*scale wide each).
+            let sys_w = px(44);
+            let sys_h = (topbar_h - 1).max(1);
+            let close_r = Rect::new(ctx.client_w - sys_w, 0, sys_w, sys_h);
+            let max_r = Rect::new(close_r.x - sys_w, 0, sys_w, sys_h);
+            let min_r = Rect::new(max_r.x - sys_w, 0, sys_w, sys_h);
+            self.sys_btns = [
+                (min_r, ChromeAction::Minimize),
+                (max_r, ChromeAction::ToggleMaximize),
+                (close_r, ChromeAction::Close),
+            ];
+            self.draw_sys_buttons(&mut frame, ctx.maximized, &ui);
+
+            let mut right_cursor = min_r.x - px(4);
+
+            // Optional TopRight settings gear button inside topbar.
+            if ctx.ui_cfg.settings_pos == SettingsPos::TopRight {
+                let sbtn = px(34);
+                let sr = Rect::new(right_cursor - sbtn, (topbar_h - sbtn) / 2, sbtn, sbtn);
+                right_cursor = sr.x - px(4);
+                self.draw_settings_button(&mut frame, sr, false, &ui);
+            }
+
+            let btn_h = px(34);
+            let btn_y = (topbar_h - btn_h) / 2;
+            let gap = px(3);
+
+            match ctx.ui_cfg.toolbar_pos {
+                ToolbarPos::TopLeft => {
+                    let mut x = px(8);
+                    let max_tb_x = (right_cursor - px(140)).max(x + btn_h + px(16));
+                    for b in &outer_bricks {
+                        let bw = self.brick_width(b, show_labels, m);
+                        if x + bw + px(48) > max_tb_x {
+                            break;
+                        }
+                        let r = Rect::new(x, btn_y, bw, btn_h);
+                        self.draw_toolbar_button(&mut frame, r, b, show_labels, &ui, m);
+                        x += bw + gap;
+                    }
+                    // Thin divider + `···` overflow button.
+                    frame.fill(Rect::new(x + px(2), (topbar_h - px(18)) / 2, 1, px(18)), ui.border_strong);
+                    x += px(7);
+                    let mr = Rect::new(x, btn_y, btn_h, btn_h);
+                    more_anchor = mr;
+                    self.draw_more_button(&mut frame, mr, &ui);
+                    x = mr.right() + px(8);
+                    frame.fill(Rect::new(x, (topbar_h - px(16)) / 2, 1, px(16)), ui.border_strong);
+                    x += px(10);
+
+                    self.draw_topbar_title(&mut frame, x, right_cursor - px(8), topbar_h, ctx, &ui, m);
+                }
+                ToolbarPos::TopRight => {
+                    // Place `···` + divider + outer buttons right-aligned before `right_cursor`.
+                    let mr = Rect::new(right_cursor - btn_h, btn_y, btn_h, btn_h);
+                    more_anchor = mr;
+                    self.draw_more_button(&mut frame, mr, &ui);
+                    let sep_x = mr.x - px(6);
+                    frame.fill(Rect::new(sep_x, (topbar_h - px(18)) / 2, 1, px(18)), ui.border_strong);
+                    let mut rx = sep_x - px(5);
+                    let min_title_room = px(180);
+                    for b in outer_bricks.iter().rev() {
+                        let bw = self.brick_width(b, show_labels, m);
+                        if rx - bw < min_title_room {
+                            break;
+                        }
+                        let r = Rect::new(rx - bw, btn_y, bw, btn_h);
+                        self.draw_toolbar_button(&mut frame, r, b, show_labels, &ui, m);
+                        rx = r.x - gap;
+                    }
+                    self.draw_topbar_title(&mut frame, px(12), rx - px(10), topbar_h, ctx, &ui, m);
+                }
+                ToolbarPos::LeftRail | ToolbarPos::BottomCenter => {
+                    self.draw_topbar_title(&mut frame, px(12), right_cursor - px(8), topbar_h, ctx, &ui, m);
+                }
+            }
+        }
+
+        // 8. Corner Settings gear button (`BottomLeft` or `BottomRight`).
+        match ctx.ui_cfg.settings_pos {
+            SettingsPos::BottomLeft => {
+                let sbtn = if self.rail_rect.is_some() { px(34) } else { px(32) };
+                let (sx, sy, floating) = if let Some(rail) = self.rail_rect {
+                    (rail.x + (rail.w - sbtn) / 2, ctx.client_h - sbtn - px(8), false)
+                } else if self.toc_rect.w > 0 && ctx.ui_cfg.toc_side == TocSide::Left {
+                    (self.toc_rect.x + px(10), ctx.client_h - sbtn - px(10), true)
+                } else {
+                    (doc_rect.x + px(12), doc_rect.bottom() - sbtn - px(12), true)
+                };
+                if sx >= 0 && sy >= topbar_h {
+                    self.draw_settings_button(&mut frame, Rect::new(sx, sy, sbtn, sbtn), floating, &ui);
+                }
+            }
+            SettingsPos::BottomRight => {
+                let sbtn = px(32);
+                let sx = doc_rect.right() - sbtn - px(16);
+                let sy = doc_rect.bottom() - sbtn - px(12);
+                if sx >= doc_rect.x && sy >= doc_rect.y {
+                    self.draw_settings_button(&mut frame, Rect::new(sx, sy, sbtn, sbtn), true, &ui);
+                }
+            }
+            SettingsPos::TopRight => {}
+        }
+
+        // 9. `···` Overflow Popup Menu (drawn above everything except tooltip/toast).
+        if self.more_open && more_anchor.w > 0 {
+            self.draw_more_popup(&mut frame, more_anchor, &overflow_bricks, is_image, ctx, &ui, m);
+        }
+
+        // 10. Top-center Toast pill.
+        if let Some(msg) = &self.toast {
+            self.draw_toast(&mut frame, msg, doc_rect, top_y_below_bar, &ui, m);
+        }
+
+        // 11. 220ms Custom Themed Tooltip (clamped strictly inside window bounds).
+        if self.tooltip_ready && !self.more_open && !self.is_chrome_dragging() {
+            if let Some((title, key, anchor)) = &self.tooltip {
+                self.draw_tooltip(&mut frame, title, key, *anchor, &ui, m);
+            }
+        }
+
+        // 12. Subtle 1px outer frame edge when not maximized so light windows pop cleanly.
+        if !ctx.maximized {
+            frame.fill(Rect::new(0, 0, ctx.client_w, 1), ui.border_strong);
+            frame.fill(Rect::new(0, ctx.client_h - 1, ctx.client_w, 1), ui.border_strong);
+            frame.fill(Rect::new(0, 0, 1, ctx.client_h), ui.border_strong);
+            frame.fill(Rect::new(ctx.client_w - 1, 0, 1, ctx.client_h), ui.border_strong);
+        }
+
+        frame
+    }
+
+    /// True ONLY on empty topbar space (not over buttons, sys buttons, settings gear, or open popup),
+    /// enabling native Win11 titlebar dragging, Aero Snap, and double-click maximize.
+    pub fn is_caption_drag(&self, x: i32, y: i32) -> bool {
+        if self.more_open || !contains(self.topbar_rect, x, y) {
+            return false;
+        }
+        if self.sys_btns.iter().any(|(r, _)| contains(*r, x, y)) {
+            return false;
+        }
+        if self.buttons.iter().any(|(r, _, _, _)| contains(*r, x, y)) {
+            return false;
+        }
+        if self.settings_rect.is_some_and(|r| contains(r, x, y)) {
+            return false;
+        }
+        true
+    }
+
+    /// True if client point `(x, y)` lies over any chrome surface or interactive widget
+    /// (preventing clicks from passing through to the underlying document).
+    pub fn hit_chrome(&self, x: i32, y: i32) -> bool {
+        if self.more_open {
+            return true;
+        }
+        if contains(self.toc_resizer_rect, x, y) {
+            return true;
+        }
+        if self.settings_rect.is_some_and(|r| contains(r, x, y)) {
+            return true;
+        }
+        if self.dock_rect.is_some_and(|r| contains(r, x, y)) {
+            return true;
+        }
+        if self.rail_rect.is_some_and(|r| contains(r, x, y)) {
+            return true;
+        }
+        if contains(self.topbar_rect, x, y) {
+            return true;
+        }
+        if contains(self.toc_rect, x, y) {
+            return true;
+        }
+        if self.scrollbar_thumb.h > 0 && contains(self.scrollbar_track, x, y) {
+            return true;
+        }
+        false
+    }
+
+    /// Returns the cursor override for chrome regions, or `None` when the pointer is over
+    /// the document viewport so `Preview::pointer` decides.
+    pub fn cursor_at(&self, x: i32, y: i32) -> Option<CursorKind> {
+        if self.toc_resizing || contains(self.toc_resizer_rect, x, y) {
+            return Some(CursorKind::ResizeEW);
+        }
+        if self.scroll_dragging {
+            return Some(CursorKind::Pointer);
+        }
+        if self.more_open {
+            if self.more_items.iter().any(|(r, _)| contains(*r, x, y)) {
+                return Some(CursorKind::Pointer);
+            }
+            return Some(CursorKind::Default);
+        }
+        if self.sys_btns.iter().any(|(r, _)| contains(*r, x, y))
+            || self.buttons.iter().any(|(r, _, _, _)| contains(*r, x, y))
+            || self.toc_items.iter().any(|(r, _)| contains(*r, x, y))
+            || (self.scrollbar_thumb.h > 0 && contains(self.scrollbar_track, x, y))
+        {
+            return Some(CursorKind::Pointer);
+        }
+        if self.hit_chrome(x, y) {
+            return Some(CursorKind::Default);
+        }
+        None
+    }
+
+    /// Processes pointer hover movement. Returns `(needs_repaint, start_tooltip_timer, cursor)`.
+    pub fn on_mouse_move(&mut self, x: i32, y: i32) -> (bool, bool, CursorKind) {
+        let mut repaint = false;
+        let mut start_tip = false;
+
+        if self.img_auto_hide {
+            let near_top = y >= 0 && y < scale_px(54, self.scale);
+            let next_top = near_top || self.more_open;
+            if next_top != self.hover_top {
+                self.hover_top = next_top;
+                repaint = true;
+            }
+            let near_bot = y >= (self.client_h - scale_px(76, self.scale)) && y <= self.client_h;
+            let next_bot = near_bot || self.more_open;
+            if next_bot != self.hover_bottom {
+                self.hover_bottom = next_bot;
+                repaint = true;
+            }
+        }
+
+        let (new_hit, new_tip, cursor) = self.hit_test_hover(x, y);
+        if new_hit != self.hover_hit {
+            self.hover_hit = new_hit;
+            self.tooltip_ready = false;
+            self.tooltip = new_tip;
+            start_tip = self.tooltip.is_some() && !self.more_open;
+            repaint = true;
+        }
+
+        (repaint, start_tip, cursor)
+    }
+
+    /// Clears hover highlights and tooltip state when the pointer leaves the window.
+    pub fn on_mouse_leave(&mut self) -> bool {
+        let mut repaint = false;
+        if self.hover_hit.take().is_some() {
+            repaint = true;
+        }
+        if self.tooltip.take().is_some() || self.tooltip_ready {
+            self.tooltip_ready = false;
+            repaint = true;
+        }
+        if self.img_auto_hide && !self.more_open {
+            if self.hover_top || self.hover_bottom {
+                self.hover_top = false;
+                self.hover_bottom = false;
+                repaint = true;
+            }
+        }
+        repaint
+    }
+
+    /// Handles left mouse press on chrome widgets. Strictly locked against dragging toolbar
+    /// buttons; only the 6px TOC resizer edge and 6px scrollbar initiate drags.
+    pub fn on_mouse_down(&mut self, x: i32, y: i32, extent_h: i32, _cur_scroll_y: i32) -> ChromeAction {
+        self.tooltip_ready = false;
+        self.tooltip = None;
+
+        // 1. Overflow popup takes absolute priority while open.
+        if self.more_open {
+            for (r, act) in &self.more_items {
+                if contains(*r, x, y) {
+                    let chosen = act.clone();
+                    self.more_open = false;
+                    return chosen;
+                }
+            }
+            if self.more_popup_rect.is_some_and(|r| contains(r, x, y)) {
+                return ChromeAction::None;
+            }
+            self.more_open = false;
+            return ChromeAction::None;
+        }
+
+        // 2. 6px TOC resizer edge.
+        if contains(self.toc_resizer_rect, x, y) {
+            self.toc_resizing = true;
+            self.toc_resize_start_x = x;
+            self.toc_resize_start_w = self.toc_width;
+            return ChromeAction::None;
+        }
+
+        // 3. Win11 system buttons.
+        for (r, act) in &self.sys_btns {
+            if contains(*r, x, y) {
+                return act.clone();
+            }
+        }
+
+        // 4. Toolbar bricks, `···` overflow button, and Settings gear.
+        for (r, zone, _, _) in &self.buttons {
+            if contains(*r, x, y) {
+                return match zone {
+                    HitZone::Brick(id) => ChromeAction::Brick(id.clone()),
+                    HitZone::MoreBtn => {
+                        self.more_open = !self.more_open;
+                        ChromeAction::ToggleMoreMenu
+                    }
+                    HitZone::SettingsBtn => ChromeAction::OpenSettings,
+                    _ => ChromeAction::None,
+                };
+            }
+        }
+
+        // 5. 6px transparent-track scrollbar.
+        if self.scrollbar_thumb.h > 0 && contains(self.scrollbar_track, x, y) {
+            self.scroll_dragging = true;
+            if contains(self.scrollbar_thumb, x, y) {
+                self.scroll_drag_offset = y - self.scrollbar_thumb.y;
+                return ChromeAction::None;
+            }
+            self.scroll_drag_offset = self.scrollbar_thumb.h / 2;
+            if let Some(target_y) = self.scrollbar_y_for(y, extent_h) {
+                return ChromeAction::ScrollToY(target_y);
+            }
+            return ChromeAction::None;
+        }
+
+        // 6. Outline items.
+        for (r, idx) in &self.toc_items {
+            if contains(*r, x, y) {
+                return ChromeAction::JumpOutline(*idx);
+            }
+        }
+
+        ChromeAction::None
+    }
+
+    /// Handles mouse dragging ONLY for TOC width resizer and 6px scrollbar thumb.
+    pub fn on_mouse_drag(&mut self, x: i32, y: i32, extent_h: i32) -> Option<ChromeAction> {
+        if self.toc_resizing {
+            let dx = match self.toc_side {
+                TocSide::Left => x - self.toc_resize_start_x,
+                TocSide::Right => self.toc_resize_start_x - x,
+            };
+            let delta_logical = (dx as f32 / self.scale.max(0.5)).round() as i32;
+            let next_w = (self.toc_resize_start_w + delta_logical).clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX);
+            if next_w != self.toc_width {
+                self.toc_width = next_w;
+                return Some(ChromeAction::ResizeToc(next_w));
+            }
+            return None;
+        }
+        if self.scroll_dragging {
+            return self.scrollbar_y_for(y, extent_h).map(ChromeAction::ScrollToY);
+        }
+        None
+    }
+
+    /// Ends an active TOC resize or scrollbar drag. Returns final logical `toc_width` if a
+    /// TOC resize just finished so the Viewer can persist `Change::TocWidth`.
+    pub fn on_mouse_up(&mut self) -> Option<i32> {
+        self.scroll_dragging = false;
+        if self.toc_resizing {
+            self.toc_resizing = false;
+            return Some(self.toc_width.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX));
+        }
+        None
+    }
+
+    /// Scrolls the outline sidebar independently when the mouse wheel turns over it.
+    pub fn on_toc_wheel(&mut self, x: i32, y: i32, notches: i32) -> bool {
+        if !contains(self.toc_rect, x, y) {
+            return false;
+        }
+        if self.toc_max_scroll > 0 {
+            let step = scale_px(42, self.scale).max(16);
+            self.toc_scroll = (self.toc_scroll - notches * step).clamp(0, self.toc_max_scroll);
+        }
+        true
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Internal layout and drawing helpers.
+
+    fn scrollbar_y_for(&self, mouse_y: i32, extent_h: i32) -> Option<i32> {
+        let max_scroll = (extent_h - self.doc_rect.h).max(0);
+        if max_scroll <= 0 {
+            return Some(0);
+        }
+        let travel = (self.scrollbar_track.h - self.scrollbar_thumb.h).max(1);
+        let top = (mouse_y - self.scroll_drag_offset - self.scrollbar_track.y).clamp(0, travel);
+        Some(((top as f64 / travel as f64) * max_scroll as f64).round() as i32)
+    }
+
+    fn hit_test_hover(&self, x: i32, y: i32) -> (Option<HitZone>, Option<(String, String, Rect)>, CursorKind) {
+        if self.more_open {
+            for (i, (r, _)) in self.more_items.iter().enumerate() {
+                if contains(*r, x, y) {
+                    return (Some(HitZone::MoreItem(i)), None, CursorKind::Pointer);
+                }
+            }
+            return (None, None, CursorKind::Default);
+        }
+        if contains(self.toc_resizer_rect, x, y) {
+            return (Some(HitZone::TocResizer), None, CursorKind::ResizeEW);
+        }
+        for (i, (r, _)) in self.sys_btns.iter().enumerate() {
+            if contains(*r, x, y) {
+                return (Some(HitZone::SysBtn(i)), None, CursorKind::Pointer);
+            }
+        }
+        for (r, zone, tip_title, tip_key) in &self.buttons {
+            if contains(*r, x, y) {
+                let tip = (!tip_title.is_empty()).then(|| (tip_title.clone(), tip_key.clone(), *r));
+                return (Some(zone.clone()), tip, CursorKind::Pointer);
+            }
+        }
+        if self.scrollbar_thumb.h > 0 && contains(self.scrollbar_track, x, y) {
+            return (Some(HitZone::Scrollbar), None, CursorKind::Pointer);
+        }
+        for (r, idx) in &self.toc_items {
+            if contains(*r, x, y) {
+                return (Some(HitZone::TocItem(*idx)), None, CursorKind::Pointer);
+            }
+        }
+        (None, None, CursorKind::Default)
+    }
+
+    fn brick_width(&self, b: &BrickSpec, show_labels: bool, m: &dyn Measure) -> i32 {
+        let px = |v: i32| scale_px(v, self.scale);
+        let base = px(34);
+        if !show_labels {
+            return base;
+        }
+        let st = TextStyle::sized(px(12));
+        let tw = m.text_width(&b.label, &st);
+        (px(10) + px(16) + px(5) + tw + px(10)).max(base)
+    }
+
+    fn draw_toolbar_button(
+        &mut self,
+        frame: &mut Frame,
+        rect: Rect,
+        b: &BrickSpec,
+        show_labels: bool,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) {
+        let px = |v: i32| scale_px(v, self.scale);
+        let zone = HitZone::Brick(b.id.clone());
+        let hovered = self.hover_hit.as_ref() == Some(&zone);
+
+        let fill = if b.active {
+            Some(if hovered { ui.surface_press } else { ui.accent_soft })
+        } else if hovered {
+            Some(ui.surface_hover)
+        } else {
+            None
+        };
+        let border = b.active.then(|| (mix(ui.accent, ui.border, 0.72), 1.0, Dash::Solid));
+        if fill.is_some() || border.is_some() {
+            ui_icons::rounded_box(frame, rect, px(6) as f32, fill, border);
+        }
+
+        let fg = if b.active {
+            ui.accent
+        } else if hovered {
+            ui.text
+        } else {
+            ui.text_2
+        };
+
+        let icon_s = px(16);
+        let stroke = (1.45 * self.scale).max(1.2);
+        if show_labels {
+            let ir = Rect::new(rect.x + px(9), rect.y + (rect.h - icon_s) / 2, icon_s, icon_s);
+            ui_icons::draw(frame, ir, b.icon, fg, stroke);
+            let st = TextStyle { bold: b.active, ..TextStyle::sized(px(12)).colored(fg) };
+            let lh = m.line_height(&st);
+            let tx = ir.right() + px(5);
+            let ty = rect.y + (rect.h - lh) / 2;
+            frame.text(Rect::new(tx, ty, (rect.right() - tx - px(6)).max(0), lh), b.label.clone(), st);
+        } else {
+            let ir = Rect::new(rect.x + (rect.w - icon_s) / 2, rect.y + (rect.h - icon_s) / 2, icon_s, icon_s);
+            ui_icons::draw(frame, ir, b.icon, fg, stroke);
+        }
+
+        self.buttons.push((rect, zone, b.tip_title.clone(), b.tip_key.clone()));
+    }
+
+    fn draw_more_button(&mut self, frame: &mut Frame, rect: Rect, ui: &UiColors) {
+        let px = |v: i32| scale_px(v, self.scale);
+        let hovered = self.hover_hit == Some(HitZone::MoreBtn);
+        let fill = if self.more_open {
+            Some(ui.accent_soft)
+        } else if hovered {
+            Some(ui.surface_hover)
+        } else {
+            None
+        };
+        if fill.is_some() {
+            ui_icons::rounded_box(frame, rect, px(6) as f32, fill, None);
+        }
+        let fg = if self.more_open {
+            ui.accent
+        } else if hovered {
+            ui.text
+        } else {
+            ui.text_2
+        };
+        let icon_s = px(16);
+        let ir = Rect::new(rect.x + (rect.w - icon_s) / 2, rect.y + (rect.h - icon_s) / 2, icon_s, icon_s);
+        ui_icons::draw(frame, ir, UiIcon::More, fg, (1.45 * self.scale).max(1.2));
+        self.buttons.push((rect, HitZone::MoreBtn, "更多操作".into(), String::new()));
+    }
+
+    fn draw_settings_button(&mut self, frame: &mut Frame, rect: Rect, floating: bool, ui: &UiColors) {
+        let px = |v: i32| scale_px(v, self.scale);
+        let hovered = self.hover_hit == Some(HitZone::SettingsBtn);
+        if floating {
+            let shadow = Rect::new(rect.x, rect.y + px(1), rect.w, rect.h);
+            ui_icons::rounded_box(frame, shadow, px(8) as f32, Some(ui.paper_shadow), None);
+            let fill = if hovered { ui.surface_hover } else { ui.popover_bg };
+            ui_icons::rounded_box(frame, rect, px(8) as f32, Some(fill), Some((ui.border_strong, 1.0, Dash::Solid)));
+        } else if hovered {
+            ui_icons::rounded_box(frame, rect, px(6) as f32, Some(ui.surface_hover), None);
+        }
+        let fg = if hovered { ui.text } else { ui.text_2 };
+        let icon_s = px(16);
+        let ir = Rect::new(rect.x + (rect.w - icon_s) / 2, rect.y + (rect.h - icon_s) / 2, icon_s, icon_s);
+        ui_icons::draw(frame, ir, UiIcon::Gear, fg, (1.4 * self.scale).max(1.2));
+        self.settings_rect = Some(rect);
+        self.buttons.push((rect, HitZone::SettingsBtn, "界面布局与偏好设置".into(), "Ctrl+,".into()));
+    }
+
+    fn draw_sys_buttons(&self, frame: &mut Frame, maximized: bool, ui: &UiColors) {
+        let px = |v: i32| scale_px(v, self.scale);
+        let icon_s = px(12);
+        let stroke = (1.25 * self.scale).max(1.1);
+        for (i, (r, _)) in self.sys_btns.iter().enumerate() {
+            let hovered = self.hover_hit == Some(HitZone::SysBtn(i));
+            let fg = if i == 2 && hovered {
+                frame.fill(*r, Color::hex(0xC42B1C));
+                Color::WHITE
+            } else {
+                if hovered {
+                    frame.fill(*r, ui.surface_hover);
+                }
+                if hovered { ui.text } else { ui.text_2 }
+            };
+            let ir = Rect::new(r.x + (r.w - icon_s) / 2, r.y + (r.h - icon_s) / 2, icon_s, icon_s);
+            match i {
+                0 => ui_icons::draw(frame, ir, UiIcon::Minimize, fg, stroke),
+                1 if maximized => draw_restore_icon(frame, ir, fg, stroke),
+                1 => ui_icons::draw(frame, ir, UiIcon::Maximize, fg, stroke),
+                _ => ui_icons::draw(frame, ir, UiIcon::Close, fg, stroke),
+            }
+        }
+    }
+
+    fn draw_topbar_title(
+        &self,
+        frame: &mut Frame,
+        left_x: i32,
+        right_x: i32,
+        topbar_h: i32,
+        ctx: &ChromeContext<'_>,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) {
+        let px = |v: i32| scale_px(v, self.scale);
+        let avail = right_x - left_x;
+        if avail < px(32) {
+            return;
+        }
+        let icon_s = px(18);
+        let icon_r = Rect::new(left_x, (topbar_h - icon_s) / 2, icon_s, icon_s);
+        file_icons::draw(frame, icon_r, ctx.file_icon, ui.dark);
+
+        let text_x = icon_r.right() + px(8);
+        let text_avail = (right_x - text_x).max(0);
+        if text_avail <= 0 {
+            return;
+        }
+
+        let title_style = TextStyle { bold: true, ..TextStyle::sized(px(13)).colored(ui.text) };
+        let meta_style = TextStyle::sized(px(11)).colored(ui.text_muted);
+
+        let meta_gap = px(10);
+        let meta_w = if ctx.meta.is_empty() { 0 } else { m.text_width(ctx.meta, &meta_style) };
+        let full_title_w = m.text_width(ctx.title, &title_style);
+
+        let show_meta = !ctx.meta.is_empty() && text_avail > px(150);
+        let title_max_w = if show_meta {
+            if full_title_w + meta_gap + meta_w <= text_avail {
+                full_title_w
+            } else {
+                let reserve = (meta_w + meta_gap).min(text_avail / 2);
+                (text_avail - reserve).max(px(64))
+            }
+        } else {
+            text_avail
+        };
+
+        let shown_title = truncate_text(ctx.title, title_max_w, &title_style, m);
+        let shown_title_w = m.text_width(&shown_title, &title_style).min(title_max_w);
+        let title_lh = m.line_height(&title_style);
+        let title_y = (topbar_h - title_lh) / 2;
+        frame.text(Rect::new(text_x, title_y, shown_title_w + px(2), title_lh), shown_title, title_style);
+
+        if show_meta {
+            let mx = text_x + shown_title_w + meta_gap;
+            let meta_avail = (right_x - mx).max(0);
+            if meta_avail > px(36) {
+                let shown_meta = truncate_text(ctx.meta, meta_avail, &meta_style, m);
+                let meta_lh = m.line_height(&meta_style);
+                let meta_y = (topbar_h - meta_lh) / 2;
+                frame.text(Rect::new(mx, meta_y, meta_avail, meta_lh), shown_meta, meta_style);
+            }
+        }
+    }
+
+    fn draw_toc(
+        &mut self,
+        frame: &mut Frame,
+        toc_rect: Rect,
+        is_overlay: bool,
+        ctx: &ChromeContext<'_>,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) {
+        let px = |v: i32| scale_px(v, self.scale);
+
+        // Elevated drawer edge shadow when narrow window overlays TOC over document.
+        if is_overlay {
+            let sh_w = px(4).max(3);
+            let sh_x = match ctx.ui_cfg.toc_side {
+                TocSide::Left => toc_rect.right(),
+                TocSide::Right => toc_rect.x - sh_w,
+            };
+            frame.fill(Rect::new(sh_x, toc_rect.y, sh_w, toc_rect.h), ui.paper_shadow);
+        }
+
+        frame.fill(toc_rect, ui.toc_bg);
+
+        // Inner edge divider and 6px drag resizer hitbox.
+        let (border_x, resizer_x) = match ctx.ui_cfg.toc_side {
+            TocSide::Left => (toc_rect.right() - 1, toc_rect.right() - px(3)),
+            TocSide::Right => (toc_rect.x, toc_rect.x - px(3)),
+        };
+        let resizer_active = self.toc_resizing || self.hover_hit == Some(HitZone::TocResizer);
+        if resizer_active {
+            frame.fill(Rect::new(border_x, toc_rect.y, px(2).max(2), toc_rect.h), ui.accent);
+        } else {
+            frame.fill(Rect::new(border_x, toc_rect.y, 1, toc_rect.h), ui.border);
+        }
+        self.toc_resizer_rect = Rect::new(resizer_x, toc_rect.y, px(6).max(6), toc_rect.h);
+
+        // 34px header row.
+        let hdr_h = px(34);
+        frame.fill(Rect::new(toc_rect.x, toc_rect.y + hdr_h - 1, toc_rect.w, 1), ui.border);
+        let hdr_title = match ctx.doc_kind {
+            "markdown" => "Markdown 大纲",
+            "pdf" => "PDF 书签",
+            _ => "文档目录",
+        };
+        let hdr_style = TextStyle { bold: true, ..TextStyle::sized(px(12)).colored(ui.text_2) };
+        let hdr_lh = m.line_height(&hdr_style);
+        let hdr_y = toc_rect.y + (hdr_h - hdr_lh) / 2;
+        frame.text(Rect::new(toc_rect.x + px(12), hdr_y, (toc_rect.w - px(80)).max(px(40)), hdr_lh), hdr_title, hdr_style);
+
+        let key_style = TextStyle { align: Align::Right, ..TextStyle::sized(px(10)).colored(ui.text_muted) };
+        let key_lh = m.line_height(&key_style);
+        let key_y = toc_rect.y + (hdr_h - key_lh) / 2;
+        if toc_rect.w >= px(165) {
+            frame.text(Rect::new(toc_rect.x + px(8), key_y, toc_rect.w - px(18), key_lh), "Ctrl+Shift+L", key_style);
+        }
+
+        // Scrollable outline body.
+        let body_top = toc_rect.y + hdr_h;
+        let bottom_pad = if ctx.ui_cfg.settings_pos == SettingsPos::BottomLeft
+            && ctx.ui_cfg.toc_side == TocSide::Left
+            && self.rail_rect.is_none()
+        {
+            px(48)
+        } else {
+            px(8)
+        };
+        let body_bottom = (toc_rect.bottom() - bottom_pad).max(body_top);
+        let body_h = (body_bottom - body_top).max(0);
+
+        let row_h = px(28);
+        let row_gap = px(2);
+        let step = row_h + row_gap;
+        let top_pad = px(6);
+        let content_h = top_pad + ctx.outline.len() as i32 * step + px(6);
+        self.toc_max_scroll = (content_h - body_h).max(0);
+        self.toc_scroll = self.toc_scroll.clamp(0, self.toc_max_scroll);
+
+        for (idx, item) in ctx.outline.iter().enumerate() {
+            let y = body_top + top_pad + idx as i32 * step - self.toc_scroll;
+            if y + row_h <= body_top {
+                continue;
+            }
+            if y >= body_bottom {
+                break;
+            }
+            // Clip pill vertically to the scroll viewport so rows never bleed into the header.
+            let vis_top = y.max(body_top);
+            let vis_bot = (y + row_h).min(body_bottom);
+            if vis_bot - vis_top < px(10) {
+                continue;
+            }
+            let pill = Rect::new(toc_rect.x + px(6), y, (toc_rect.w - px(12)).max(0), row_h);
+            let hit_rect = Rect::new(pill.x, vis_top, pill.w, vis_bot - vis_top);
+
+            let is_active = ctx.active_outline == Some(idx);
+            let is_hovered = self.hover_hit == Some(HitZone::TocItem(idx));
+            if is_active {
+                ui_icons::rounded_box(frame, hit_rect, px(5) as f32, Some(ui.accent_soft), None);
+                let stripe_h = (hit_rect.h - px(10)).max(px(6));
+                let stripe = Rect::new(hit_rect.x + px(3), hit_rect.y + (hit_rect.h - stripe_h) / 2, px(3).max(2), stripe_h);
+                ui_icons::rounded_box(frame, stripe, 1.5, Some(ui.accent), None);
+            } else if is_hovered {
+                ui_icons::rounded_box(frame, hit_rect, px(5) as f32, Some(ui.surface_hover), None);
+            }
+
+            let indent = (item.level.saturating_sub(1).min(3) as i32) * px(12);
+            let tx = pill.x + px(12) + indent;
+            let tw = (pill.right() - tx - px(8)).max(0);
+            if tw > px(12) {
+                let col = if is_active {
+                    ui.accent
+                } else if is_hovered || item.level <= 1 {
+                    ui.text
+                } else {
+                    ui.text_2
+                };
+                let st = TextStyle { bold: is_active, ..TextStyle::sized(px(12)).colored(col) };
+                let lh = m.line_height(&st);
+                let ty = y + (row_h - lh) / 2;
+                let text_top = ty.max(body_top);
+                let text_h = (ty + lh).min(body_bottom) - text_top;
+                if text_h > 0 {
+                    let label = truncate_text(&item.title, tw, &st, m);
+                    frame.text(Rect::new(tx, text_top, tw, text_h), label, st);
+                }
+            }
+
+            self.toc_items.push((hit_rect, idx));
+        }
+    }
+
+    fn draw_more_popup(
+        &mut self,
+        frame: &mut Frame,
+        anchor: Rect,
+        overflow_bricks: &[BrickSpec],
+        is_image: bool,
+        ctx: &ChromeContext<'_>,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) {
+        let px = |v: i32| scale_px(v, self.scale);
+
+        enum MenuRow {
+            Item { icon: UiIcon, title: String, key: String, active: bool, action: ChromeAction },
+            Sep,
+        }
+
+        let mut rows: Vec<MenuRow> = Vec::new();
+        for b in overflow_bricks {
+            rows.push(MenuRow::Item {
+                icon: b.icon,
+                title: b.tip_title.clone(),
+                key: b.tip_key.clone(),
+                active: b.active,
+                action: ChromeAction::Brick(b.id.clone()),
+            });
+        }
+        if is_image {
+            if !rows.is_empty() {
+                rows.push(MenuRow::Sep);
+            }
+            rows.push(MenuRow::Item {
+                icon: UiIcon::Rotate,
+                title: "顺时针旋转 90°".into(),
+                key: "R".into(),
+                active: false,
+                action: ChromeAction::Brick("img_rotate".into()),
+            });
+            rows.push(MenuRow::Item {
+                icon: UiIcon::Fit,
+                title: "透明棋盘格".into(),
+                key: "B".into(),
+                active: ctx.image_checker,
+                action: ChromeAction::Brick("img_checker".into()),
+            });
+        }
+        if !rows.is_empty() {
+            rows.push(MenuRow::Sep);
+        }
+        rows.push(MenuRow::Item {
+            icon: UiIcon::Layout,
+            title: "进入自定义布局...".into(),
+            key: "Ctrl+,".into(),
+            active: false,
+            action: ChromeAction::OpenSettings,
+        });
+
+        let row_h = px(32);
+        let sep_h = px(9);
+        let pad_v = px(6);
+        let popup_w = px(228).min((ctx.client_w - px(16)).max(px(150)));
+        let popup_h: i32 = pad_v * 2
+            + rows
+                .iter()
+                .map(|r| match r {
+                    MenuRow::Item { .. } => row_h,
+                    MenuRow::Sep => sep_h,
+                })
+                .sum::<i32>();
+
+        let (raw_x, raw_y) = match ctx.ui_cfg.toolbar_pos {
+            ToolbarPos::BottomCenter => (anchor.right() - popup_w, anchor.y - popup_h - px(6)),
+            ToolbarPos::LeftRail => (anchor.right() + px(8), anchor.y),
+            ToolbarPos::TopRight => (anchor.right() - popup_w, anchor.bottom() + px(4)),
+            ToolbarPos::TopLeft => (anchor.x, anchor.bottom() + px(4)),
+        };
+        let popup_x = raw_x.clamp(px(8), (ctx.client_w - popup_w - px(8)).max(px(8)));
+        let popup_y = raw_y.clamp(px(8), (ctx.client_h - popup_h - px(8)).max(px(8)));
+        let popup = Rect::new(popup_x, popup_y, popup_w, popup_h);
+        self.more_popup_rect = Some(popup);
+
+        // Soft shadow + rounded menu container.
+        let shadow = Rect::new(popup.x + 1, popup.y + px(2), popup.w, popup.h);
+        ui_icons::rounded_box(frame, shadow, px(8) as f32, Some(ui.paper_shadow), None);
+        ui_icons::rounded_box(
+            frame,
+            popup,
+            px(8) as f32,
+            Some(ui.popover_bg),
+            Some((ui.border_strong, 1.0, Dash::Solid)),
+        );
+
+        let mut y = popup.y + pad_v;
+        let icon_s = px(15);
+        let stroke = (1.35 * self.scale).max(1.15);
+        let mut item_idx = 0usize;
+        for row in rows {
+            match row {
+                MenuRow::Sep => {
+                    frame.fill(Rect::new(popup.x + px(10), y + sep_h / 2, popup.w - px(20), 1), ui.border);
+                    y += sep_h;
+                }
+                MenuRow::Item { icon, title, key, active, action } => {
+                    let r = Rect::new(popup.x + px(5), y, popup.w - px(10), row_h);
+                    let hovered = self.hover_hit == Some(HitZone::MoreItem(item_idx));
+                    if hovered {
+                        ui_icons::rounded_box(frame, r, px(5) as f32, Some(ui.surface_hover), None);
+                    } else if active {
+                        ui_icons::rounded_box(frame, r, px(5) as f32, Some(ui.accent_soft), None);
+                    }
+
+                    let fg = if active { ui.accent } else { ui.text };
+                    let ir = Rect::new(r.x + px(9), r.y + (r.h - icon_s) / 2, icon_s, icon_s);
+                    ui_icons::draw(frame, ir, icon, if active { ui.accent } else { ui.text_2 }, stroke);
+
+                    let key_style = TextStyle { align: Align::Right, ..TextStyle::sized(px(11)).colored(ui.text_muted) };
+                    let key_w = if key.is_empty() { 0 } else { m.text_width(&key, &key_style) + px(10) };
+
+                    let title_style = TextStyle { bold: active, ..TextStyle::sized(px(12)).colored(fg) };
+                    let lh = m.line_height(&title_style);
+                    let tx = ir.right() + px(9);
+                    let tw = (r.right() - tx - key_w - px(8)).max(px(20));
+                    let shown = truncate_text(&title, tw, &title_style, m);
+                    frame.text(Rect::new(tx, r.y + (r.h - lh) / 2, tw, lh), shown, title_style);
+
+                    if !key.is_empty() {
+                        let klh = m.line_height(&key_style);
+                        frame.text(
+                            Rect::new(r.right() - key_w - px(8), r.y + (r.h - klh) / 2, key_w, klh),
+                            key,
+                            key_style,
+                        );
+                    }
+
+                    self.more_items.push((r, action));
+                    item_idx += 1;
+                    y += row_h;
+                }
+            }
+        }
+    }
+
+    fn draw_toast(
+        &self,
+        frame: &mut Frame,
+        msg: &str,
+        doc_rect: Rect,
+        top_y: i32,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) {
+        let px = |v: i32| scale_px(v, self.scale);
+        let st = TextStyle { align: Align::Center, ..TextStyle::sized(px(12)).colored(ui.tip_text) };
+        let lh = m.line_height(&st);
+        let max_w = (self.client_w - px(40)).max(px(80));
+        let shown = truncate_text(msg, max_w - px(28), &st, m);
+        let tw = m.text_width(&shown, &st);
+        let pill_w = (tw + px(28)).min(max_w);
+        let pill_h = (lh + px(12)).max(px(28));
+        let center_x = if doc_rect.w > px(120) {
+            doc_rect.x + doc_rect.w / 2
+        } else {
+            self.client_w / 2
+        };
+        let x = (center_x - pill_w / 2).clamp(px(8), (self.client_w - pill_w - px(8)).max(px(8)));
+        let y = (top_y + px(14)).clamp(px(8), (self.client_h - pill_h - px(8)).max(px(8)));
+        let pill = Rect::new(x, y, pill_w, pill_h);
+        ui_icons::rounded_box(frame, pill, (pill_h as f32 * 0.5).min(px(15) as f32), Some(ui.tip_bg), None);
+        frame.text(Rect::new(pill.x, pill.y + (pill.h - lh) / 2, pill.w, lh), shown, st);
+    }
+
+    fn draw_tooltip(
+        &self,
+        frame: &mut Frame,
+        title: &str,
+        key: &str,
+        anchor: Rect,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) {
+        let px = |v: i32| scale_px(v, self.scale);
+        let title_st = TextStyle::sized(px(11)).colored(ui.tip_text);
+        let key_st = TextStyle { align: Align::Center, ..TextStyle::sized(px(10)).colored(ui.tip_text) };
+        let title_w = m.text_width(title, &title_st);
+        let title_lh = m.line_height(&title_st);
+
+        let has_key = !key.is_empty();
+        let key_badge_w = if has_key { m.text_width(key, &key_st) + px(10) } else { 0 };
+        let gap = if has_key { px(7) } else { 0 };
+        let pad_x = px(9);
+        let tip_w = (pad_x * 2 + title_w + gap + key_badge_w).min((self.client_w - px(16)).max(px(60)));
+        let tip_h = (title_lh + px(10)).max(px(26));
+
+        let in_left_rail = self.rail_rect.is_some_and(|r| contains(r, anchor.x + 2, anchor.y + 2));
+        let (raw_x, raw_y) = if in_left_rail {
+            (anchor.right() + px(8), anchor.y + (anchor.h - tip_h) / 2)
+        } else if anchor.bottom() + px(6) + tip_h > self.client_h - px(8) {
+            (anchor.x + (anchor.w - tip_w) / 2, anchor.y - tip_h - px(6))
+        } else {
+            (anchor.x + (anchor.w - tip_w) / 2, anchor.bottom() + px(6))
+        };
+
+        let tx = raw_x.clamp(px(8), (self.client_w - tip_w - px(8)).max(px(8)));
+        let ty = raw_y.clamp(px(8), (self.client_h - tip_h - px(8)).max(px(8)));
+        let box_r = Rect::new(tx, ty, tip_w, tip_h);
+
+        ui_icons::rounded_box(frame, box_r, px(6) as f32, Some(ui.tip_bg), None);
+        let title_avail = (tip_w - pad_x * 2 - gap - key_badge_w).max(px(16));
+        let shown_title = truncate_text(title, title_avail, &title_st, m);
+        frame.text(
+            Rect::new(box_r.x + pad_x, box_r.y + (box_r.h - title_lh) / 2, title_avail, title_lh),
+            shown_title,
+            title_st,
+        );
+
+        if has_key {
+            let klh = m.line_height(&key_st);
+            let badge_h = (klh + px(4)).min(box_r.h - px(6));
+            let badge = Rect::new(box_r.right() - pad_x - key_badge_w, box_r.y + (box_r.h - badge_h) / 2, key_badge_w, badge_h);
+            let badge_bg = mix(ui.tip_bg, ui.tip_text, 0.16);
+            ui_icons::rounded_box(frame, badge, px(4) as f32, Some(badge_bg), None);
+            frame.text(Rect::new(badge.x, badge.y + (badge.h - klh) / 2, badge.w, klh), key, key_st);
+        }
+    }
+}
+
+fn collect_bricks(ids: &[String], ctx: &ChromeContext<'_>, ui: &UiColors) -> Vec<BrickSpec> {
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(spec) = build_brick(id, ctx, ui) {
+            out.push(spec);
+        }
+    }
+    out
+}
+
+fn build_brick(id: &str, ctx: &ChromeContext<'_>, ui: &UiColors) -> Option<BrickSpec> {
+    match id {
+        "toc" => {
+            if ctx.outline.len() < 2 {
+                return None;
+            }
+            Some(BrickSpec {
+                id: "toc".into(),
+                icon: UiIcon::Toc,
+                label: "目录".into(),
+                tip_title: if ctx.ui_cfg.toc_visible { "收起目录" } else { "展开目录" }.into(),
+                tip_key: "Ctrl+Shift+L".into(),
+                active: ctx.ui_cfg.toc_visible,
+            })
+        }
+        "pin" => Some(BrickSpec {
+            id: "pin".into(),
+            icon: if ctx.pinned { UiIcon::PinOn } else { UiIcon::Pin },
+            label: if ctx.pinned { "已钉" } else { "钉住" }.into(),
+            tip_title: if ctx.pinned { "取消钉住窗口" } else { "钉住独立窗口" }.into(),
+            tip_key: "P".into(),
+            active: ctx.pinned,
+        }),
+        "open" => {
+            let tip = match ctx.default_app.filter(|s| !s.is_empty()) {
+                Some(app) => format!("用 {app} 打开"),
+                None => "用默认应用打开".into(),
+            };
+            Some(BrickSpec {
+                id: "open".into(),
+                icon: UiIcon::OpenDoc,
+                label: "打开".into(),
+                tip_title: tip,
+                tip_key: "Enter".into(),
+                active: false,
+            })
+        }
+        "context" => {
+            if let Some(exact) = ctx.docx_exact_mode {
+                let label = if ctx.docx_upgrading {
+                    "转换中"
+                } else if exact {
+                    "精确页"
+                } else {
+                    "流式"
+                };
+                let tip = if ctx.docx_upgrading {
+                    "正在转换 Word 精确打印页"
+                } else if exact {
+                    "切换为极速流式排版"
+                } else {
+                    "切换为 Word 精确打印页"
+                };
+                return Some(BrickSpec {
+                    id: "context".into(),
+                    icon: UiIcon::DocMode,
+                    label: label.into(),
+                    tip_title: tip.into(),
+                    tip_key: "M".into(),
+                    active: exact || ctx.docx_upgrading,
+                });
+            }
+            if ctx.view_key.is_some() {
+                let is_fit = ctx.view_mode == ViewMode::Fit;
+                return Some(BrickSpec {
+                    id: "context".into(),
+                    icon: UiIcon::Fit,
+                    label: if is_fit { "整页" } else { "铺满" }.into(),
+                    tip_title: if is_fit { "切换为铺满宽度" } else { "切换为适应整页" }.into(),
+                    tip_key: "F".into(),
+                    active: !is_fit,
+                });
+            }
+            None
+        }
+        "clean" => {
+            let on = ctx.md_filter_ai?;
+            Some(BrickSpec {
+                id: "clean".into(),
+                icon: UiIcon::Clean,
+                label: "过滤".into(),
+                tip_title: if on { "已折叠 AI 思考块（点击展开）" } else { "折叠 AI 思考块" }.into(),
+                tip_key: "C".into(),
+                active: on,
+            })
+        }
+        "folder" => Some(BrickSpec {
+            id: "folder".into(),
+            icon: UiIcon::Folder,
+            label: "位置".into(),
+            tip_title: "在资源管理器中定位".into(),
+            tip_key: "Ctrl+L".into(),
+            active: false,
+        }),
+        "copy" => Some(BrickSpec {
+            id: "copy".into(),
+            icon: UiIcon::Copy,
+            label: "复制".into(),
+            tip_title: "复制选中内容或文件路径".into(),
+            tip_key: "Ctrl+C".into(),
+            active: false,
+        }),
+        "reload" => Some(BrickSpec {
+            id: "reload".into(),
+            icon: UiIcon::Reload,
+            label: "刷新".into(),
+            tip_title: "重新加载文件".into(),
+            tip_key: "F5".into(),
+            active: false,
+        }),
+        "theme" => Some(BrickSpec {
+            id: "theme".into(),
+            icon: UiIcon::Theme,
+            label: "主题".into(),
+            tip_title: if ui.dark { "切换至浅色主题" } else { "切换至深色主题" }.into(),
+            tip_key: "T".into(),
+            active: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Crisp Win11 overlapping double-square Restore icon when maximized.
+fn draw_restore_icon(frame: &mut Frame, rect: Rect, color: Color, stroke_px: f32) {
+    let side = rect.w.min(rect.h).max(8) as f32;
+    let s = side / 18.0;
+    let ox = (rect.w as f32 - side) * 0.5;
+    let oy = (rect.h as f32 - side) * 0.5;
+    let px = |x: f32| ox + x * s;
+    let py = |y: f32| oy + y * s;
+    let pen = Pen { color, width: stroke_px.max(1.1), dash: Dash::Solid };
+    let mut segs = file_icons::rounded_rect_segs(px(3.2), py(5.8), 9.0 * s, 9.0 * s, 1.4 * s);
+    segs.extend([
+        Seg::Move(px(6.0), py(5.8)),
+        Seg::Line(px(6.0), py(3.6)),
+        Seg::Line(px(14.8), py(3.6)),
+        Seg::Line(px(14.8), py(12.2)),
+        Seg::Line(px(12.2), py(12.2)),
+    ]);
+    frame.shape(rect, Arc::new(Vector { segs, fill: None, pen: Some(pen) }));
+}
+
+/// Truncates `text` cleanly on Unicode character boundaries with trailing `…` to fit `max_w`.
+fn truncate_text(text: &str, max_w: i32, style: &TextStyle, m: &dyn Measure) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if m.text_width(text, style) <= max_w {
+        return text.to_string();
+    }
+    let ell_w = m.text_width("…", style);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let (mut lo, mut hi) = (0usize, bounds.len());
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let end = bounds.get(mid).copied().unwrap_or(text.len());
+        if m.text_width(&text[..end], style) + ell_w <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let end = bounds.get(lo).copied().unwrap_or(0);
+    format!("{}…", &text[..end])
+}
+
+fn contains(r: Rect, x: i32, y: i32) -> bool {
+    r.w > 0 && r.h > 0 && x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
+fn scale_px(logical: i32, scale: f32) -> i32 {
+    (logical as f32 * scale).round() as i32
+}

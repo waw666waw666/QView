@@ -1013,7 +1013,7 @@ impl<'a> Builder<'a> {
             self.blocks.extend(cell.blocks);
             return;
         }
-        self.blocks.push(Block::Table(Table { grid, rows, borders: t.borders }));
+        self.blocks.push(Block::Table(Table { grid, rows, borders: t.borders, ..Table::default() }));
     }
 
     fn end(&mut self, name: &str, void: bool) {
@@ -1176,6 +1176,8 @@ mod tests {
                     }
                 }
                 Block::Rule => out.push("---".to_string()),
+                Block::CodeBox { raw, .. } => out.push(raw.clone()),
+                Block::ThinkBox { body, .. } => out.extend(texts(body)),
             }
         }
         out
