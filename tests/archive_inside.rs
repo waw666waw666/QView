@@ -8,7 +8,7 @@ use std::io::Write;
 use qlite::documents::{self, Document, FixedMeasure, Item, OpenContext, Viewport};
 use support::TempDir;
 
-const BACK: &str = "\u{2039}  Back to the archive";
+const BACK: &str = "\u{2039}  返回列表";
 
 fn open(p: &std::path::Path) -> Box<dyn Document> {
     documents::open(p, &OpenContext { host: documents::Host::INLINE, ..OpenContext::default() })
@@ -59,12 +59,17 @@ fn opens_and_comes_back(doc: &mut Box<dyn Document>, kind: &str, inner: &str, sh
     assert_eq!(doc.kind(), kind);
     assert!(click(doc, inner).is_some(), "a click on a file repaints");
     assert_eq!(doc.kind(), "text", "{:?}", texts(doc));
+    assert!(doc.in_subview());
+    assert_eq!(doc.subview_trail(), vec![inner.to_string()]);
+    assert_eq!(doc.subview_path(), None, "archive entries have no real disk path");
     let t = texts(doc);
     assert!(t.iter().any(|s| s.contains(shows)), "{t:?}");
     assert!(t.iter().any(|s| s == BACK), "{t:?}");
     assert_eq!(copies(inner), 1, "copied out once");
     assert!(click(doc, BACK).is_some());
     assert_eq!(doc.kind(), kind, "back in the listing");
+    assert!(!doc.in_subview());
+    assert!(doc.subview_trail().is_empty());
     assert!(texts(doc).iter().any(|s| s == inner));
     assert_eq!(copies(inner), 0, "the copy is deleted on Back");
 }
@@ -174,7 +179,7 @@ fn a_file_too_large_to_copy_out_says_so() {
     let mut doc = open(&p);
     click(&mut doc, "huge-file.txt");
     let t = texts(&mut doc);
-    assert!(t.iter().any(|s| s.contains("Too large to preview from inside the archive")), "{t:?}");
+    assert!(t.iter().any(|s| s.contains("文件过大，无法在压缩包内直接预览")), "{t:?}");
     assert_eq!(copies("huge-file.txt"), 0);
 }
 
@@ -272,7 +277,7 @@ fn rows_that_open_or_fold_on_a_click_say_so_for_the_mouse() {
         let (x, y) = spot(&mut doc, name);
         assert!(doc.clickable_at(&vp(), &FixedMeasure, x, y), "{name}");
     }
-    let (x, y) = spot(&mut doc, "1 file in 1 folder, 1 byte");
+    let (x, y) = spot(&mut doc, "1 个文件，1 个文件夹，1 byte");
     assert!(!doc.clickable_at(&vp(), &FixedMeasure, x, y), "the summary line");
     click(&mut doc, "pointer-note.txt");
     let (x, y) = spot(&mut doc, BACK);

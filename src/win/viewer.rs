@@ -133,10 +133,52 @@ unsafe fn key_action(vk: VIRTUAL_KEY) -> Option<qlite::hotkey::Action> {
 }
 
 fn qview_title(shown: &ShownFile) -> String {
-    if shown.pinned() {
-        format!("已钉住: {} - QView", shown.title())
+    let trail = shown.preview().document().subview_trail();
+    let name = if trail.is_empty() {
+        shown.title().to_string()
     } else {
-        format!("{} - QView", shown.title())
+        format!("{} / {}", shown.title(), trail.join(" / "))
+    };
+    if shown.pinned() {
+        format!("已钉住: {name} - QView")
+    } else {
+        format!("{name} - QView")
+    }
+}
+
+/// Active on-disk path: prefers the innermost drilled-in folder child over the outer container.
+fn active_path(v: &Viewer) -> PathBuf {
+    v.shown
+        .preview()
+        .document()
+        .subview_path()
+        .unwrap_or_else(|| v.shown.path().to_path_buf())
+}
+
+/// Cached file size for the currently displayed document (folder child or top-level file;
+/// `None` for folders and archive subviews that have no direct on-disk path).
+fn active_file_size(v: &Viewer) -> Option<u64> {
+    let doc = v.shown.preview().document();
+    if doc.in_subview() {
+        doc.subview_path().and_then(|p| query_file_size(&p))
+    } else {
+        query_file_size(v.shown.path())
+    }
+}
+
+/// Clears all transient chrome state (toast, overflow menu, hover/tooltip, outline scroll,
+/// jump flash) and stops their async timers so stale UI never leaks across document switches.
+fn reset_transient_chrome(hwnd: HWND) {
+    STATE.with(|s| {
+        if let Some(v) = s.borrow_mut().as_mut() {
+            v.chrome.reset_transient();
+        }
+    });
+    unsafe {
+        let _ = KillTimer(hwnd, TOAST_TIMER);
+        let _ = KillTimer(hwnd, UPGRADE_TIMER);
+        let _ = KillTimer(hwnd, TOOLTIP_TIMER);
+        let _ = KillTimer(hwnd, FLASH_TIMER);
     }
 }
 
@@ -558,8 +600,7 @@ fn swap_to(hwnd: HWND, path: &Path) -> bool {
         }
         super::copy_out::note_shown(std::process::id(), path);
         was_hidden = std::mem::take(&mut v.hidden);
-        v.chrome.reset_for_document();
-        v.file_size = query_file_size(path);
+        v.file_size = active_file_size(v);
         v.shown.preview_mut().set_legacy_overlays(hosted());
         if hosted() {
             // The host owns the frame: no Pin button inside it.
@@ -576,6 +617,8 @@ fn swap_to(hwnd: HWND, path: &Path) -> bool {
         true
     });
     if swapped {
+        reset_transient_chrome(hwnd);
+        maybe_start_word_pdf(hwnd);
         query_default_app(hwnd);
         unsafe {
             set_title(hwnd);
@@ -689,6 +732,7 @@ unsafe fn dismiss(hwnd: HWND) {
         })
     });
     if !lingers {
+        reset_transient_chrome(hwnd);
         let _ = DestroyWindow(hwnd);
         return;
     }
@@ -702,10 +746,7 @@ unsafe fn dismiss(hwnd: HWND) {
             v.hidden = true;
         }
     });
-    let _ = KillTimer(hwnd, TOOLTIP_TIMER);
-    let _ = KillTimer(hwnd, TOAST_TIMER);
-    let _ = KillTimer(hwnd, UPGRADE_TIMER);
-    let _ = KillTimer(hwnd, FLASH_TIMER);
+    reset_transient_chrome(hwnd);
     let _ = ShowWindow(hwnd, SW_HIDE);
     host_closed();
     // The next file may come from Explorer: an ordinary Preview again.
@@ -735,12 +776,16 @@ fn reload(hwnd: HWND) {
             // the old one, so file access reaches for the new one.
             qlite::documents::file_access::refresh(v.shown.path());
             v.shown.reload();
-            v.file_size = query_file_size(v.shown.path());
+            v.file_size = active_file_size(v);
             v.shown.preview_mut().set_legacy_overlays(hosted());
             log_open(true, &v.shown, opening, false);
         }
     });
+    reset_transient_chrome(hwnd);
+    maybe_start_word_pdf(hwnd);
+    query_default_app(hwnd);
     unsafe {
+        set_title(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -1080,7 +1125,7 @@ fn query_default_app(hwnd: HWND) {
     }
     let ext = STATE.with(|s| {
         s.borrow().as_ref().and_then(|v| {
-            let ext = documents::extension(v.shown.path());
+            let ext = documents::extension(&active_path(v));
             if ext.is_empty() {
                 return None;
             }
@@ -1160,9 +1205,9 @@ fn toggle_toc(hwnd: HWND) {
     }
 }
 
-/// Enter (non-media) or Open button: opens the current file with its default Windows application.
+/// Enter (non-media) or Open button: opens the current file (or drilled-in folder child) with its default Windows application.
 fn open_external(hwnd: HWND) {
-    let Some(path) = STATE.with(|s| s.borrow().as_ref().map(|v| v.shown.path().to_path_buf())) else { return };
+    let Some(path) = STATE.with(|s| s.borrow().as_ref().map(active_path)) else { return };
     if let Some(helper) = win_instance::helper_window() {
         if win_instance::send(helper, handover::OPEN_EXTERNAL, Some(&path)) {
             show_toast(hwnd, "正在使用默认应用打开...");
@@ -1185,9 +1230,9 @@ fn open_external(hwnd: HWND) {
     }
 }
 
-/// Ctrl+L or Folder button: opens Windows Explorer with the current file selected.
+/// Ctrl+L or Folder button: opens Windows Explorer with the current file (or drilled-in folder child) selected.
 fn reveal_in_explorer(hwnd: HWND) {
-    let Some(path) = STATE.with(|s| s.borrow().as_ref().map(|v| v.shown.path().to_path_buf())) else { return };
+    let Some(path) = STATE.with(|s| s.borrow().as_ref().map(active_path)) else { return };
     if let Some(helper) = win_instance::helper_window() {
         if win_instance::send(helper, handover::REVEAL_EXPLORER, Some(&path)) {
             show_toast(hwnd, "已在资源管理器中定位");
@@ -1322,7 +1367,7 @@ fn copy_action(hwnd: HWND, fallback_path: bool) {
         return;
     }
     if fallback_path {
-        if let Some(path) = STATE.with(|s| s.borrow().as_ref().map(|v| v.shown.path().to_string_lossy().into_owned())) {
+        if let Some(path) = STATE.with(|s| s.borrow().as_ref().map(|v| active_path(v).to_string_lossy().into_owned())) {
             put_on_clipboard(hwnd, &path);
             show_toast(hwnd, "已复制路径");
         }
@@ -1334,29 +1379,26 @@ fn reload_with_toast(hwnd: HWND) {
     show_toast(hwnd, "已重新加载");
 }
 
-/// Backspace while previewing a drilled-in child inside a folder or archive listing:
-/// clicks the active Listing's top-center "‹ 返回列表" button (stepping back one level
-/// at a time) without affecting normal documents or top-level listings.
-fn listing_go_back(hwnd: HWND) {
+/// Pops one level of drilled-in folder/archive subview, restores the parent listing's scroll
+/// position, clears transient UI overlays/timers, and updates the title & topbar breadcrumb.
+fn go_back_subview(hwnd: HWND) {
     let returned = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(v) = s.as_mut() else { return false };
-        if !v.shown.preview().document().in_subview() {
+        if !v.shown.preview_mut().go_back() {
             return false;
         }
-        let vp = v.shown.preview().viewport();
-        if vp.width <= 0 || vp.height <= 0 {
-            return false;
+        v.file_size = active_file_size(v);
+        if let Some(key) = v.shown.preview().document().view_key() {
+            v.shown.preview_mut().set_mode(v.settings.view_mode(key));
         }
-        let bx = vp.width / 2;
-        let by = vp.px(16);
-        if !v.shown.preview_mut().document_mut().clickable_at(&vp, &v.gdi, bx, by) {
-            return false;
-        }
-        v.shown.preview_mut().click(bx, by, &v.gdi)
+        true
     });
     if returned {
+        reset_transient_chrome(hwnd);
+        query_default_app(hwnd);
         unsafe {
+            set_title(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
         }
     }
@@ -1374,6 +1416,7 @@ fn handle_chrome_action(hwnd: HWND, action: ChromeAction) {
         ChromeAction::Close => unsafe {
             dismiss(hwnd);
         },
+        ChromeAction::GoBack => go_back_subview(hwnd),
         ChromeAction::OpenSettings => open_settings(hwnd),
         ChromeAction::JumpOutline(idx) => {
             let jumped = STATE.with(|s| {
@@ -1524,13 +1567,37 @@ fn zoom(hwnd: HWND, notches: i32, x: i32, y: i32) {
 /// else the document decides (an email's attachment name scrolls to that attachment, a grid
 /// selects the cell, or with `shift` extends the selection to it).
 fn click(hwnd: HWND, x: i32, y: i32, shift: bool) {
-    let switched = STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|v| v.shown.preview_mut().press(x, y, shift, &v.gdi)));
+    let (switched, subview_changed, in_subview) = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return (false, false, false) };
+        let before_trail = v.shown.preview().document().subview_trail();
+        let switched = v.shown.preview_mut().press(x, y, shift, &v.gdi);
+        let after_trail = v.shown.preview().document().subview_trail();
+        let subview_changed = after_trail != before_trail;
+        if subview_changed {
+            v.file_size = active_file_size(v);
+            if let Some(key) = v.shown.preview().document().view_key() {
+                v.shown.preview_mut().set_mode(v.settings.view_mode(key));
+            }
+        }
+        (switched, subview_changed, !after_trail.is_empty())
+    });
     save_view_change();
     if STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|v| v.shown.preview_mut().take_show_all())) {
         show_all(hwnd);
         return;
     }
-    if switched {
+    if subview_changed {
+        reset_transient_chrome(hwnd);
+        if in_subview {
+            maybe_start_word_pdf(hwnd);
+        }
+        query_default_app(hwnd);
+        unsafe {
+            set_title(hwnd);
+        }
+    }
+    if switched || subview_changed {
         unsafe {
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -1765,7 +1832,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 VK_R => rotate_image(hwnd),
                                 VK_B => toggle_image_checker(hwnd),
                                 VK_T => quick_toggle_theme(hwnd),
-                                VK_BACK => listing_go_back(hwnd),
+                                VK_BACK => go_back_subview(hwnd),
                                 _ => {}
                             }
                         }
@@ -1814,9 +1881,31 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 SetCapture(hwnd);
                 if wparam.0 & MK_CONTROL != 0 {
                     // Ctrl+drag moves the content, even over text and cells.
-                    let repaint = STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|v| v.shown.preview_mut().ctrl_press(dx, dy, &v.gdi)));
+                    let (repaint, subview_changed, in_subview) = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let Some(v) = s.as_mut() else { return (false, false, false) };
+                        let before_trail = v.shown.preview().document().subview_trail();
+                        let repaint = v.shown.preview_mut().ctrl_press(dx, dy, &v.gdi);
+                        let after_trail = v.shown.preview().document().subview_trail();
+                        let subview_changed = after_trail != before_trail;
+                        if subview_changed {
+                            v.file_size = active_file_size(v);
+                            if let Some(key) = v.shown.preview().document().view_key() {
+                                v.shown.preview_mut().set_mode(v.settings.view_mode(key));
+                            }
+                        }
+                        (repaint, subview_changed, !after_trail.is_empty())
+                    });
                     save_view_change();
-                    if repaint {
+                    if subview_changed {
+                        reset_transient_chrome(hwnd);
+                        if in_subview {
+                            maybe_start_word_pdf(hwnd);
+                        }
+                        query_default_app(hwnd);
+                        set_title(hwnd);
+                    }
+                    if repaint || subview_changed {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 } else {
@@ -2165,7 +2254,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let (matched, toast_msg) = STATE.with(|s| {
                             let mut s = s.borrow_mut();
                             let Some(v) = s.as_mut() else { return (false, None) };
-                            if !handover::same_file(v.shown.path(), &ready.path) {
+                            if v.hidden {
+                                return (false, None);
+                            }
+                            let path_matches = handover::same_file(v.shown.path(), &ready.path)
+                                || v.shown
+                                    .preview()
+                                    .document()
+                                    .subview_path()
+                                    .is_some_and(|p| handover::same_file(&p, &ready.path));
+                            let doc = v.shown.preview().document();
+                            let accepts_docx = match doc.docx_exact_mode() {
+                                None => false,
+                                Some(true) if !doc.docx_upgrading() => false,
+                                Some(_) => true,
+                            };
+                            if !path_matches || !accepts_docx {
                                 // Return 0 without closing `ready.handle`: decoder_broker closes it via DUPLICATE_CLOSE_SOURCE.
                                 return (false, None);
                             }
@@ -2359,9 +2463,12 @@ unsafe fn paint(hwnd: HWND) {
                 (total > 0).then_some((p + 1, total))
             });
             let meta = build_meta_text(v.file_size, doc, page_info);
+            let subview_trail = doc.subview_trail();
+            let subview_path = doc.subview_path();
+            let active_p = subview_path.as_deref().unwrap_or(v.shown.path());
             let is_dir = doc.kind() == "folder";
-            let file_icon = FileIconKind::for_path(v.shown.path(), is_dir);
-            let ext = documents::extension(v.shown.path());
+            let file_icon = FileIconKind::for_path(active_p, is_dir);
+            let ext = documents::extension(active_p);
             let default_app = v
                 .default_app
                 .as_ref()
@@ -2377,6 +2484,7 @@ unsafe fn paint(hwnd: HWND) {
                 meta: &meta,
                 file_icon,
                 doc_kind: doc.kind(),
+                subview_trail,
                 view_key: doc.view_key(),
                 view_mode: vp.mode,
                 pinned: v.shown.pinned(),

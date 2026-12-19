@@ -195,7 +195,7 @@ impl Document for Capped {
 fn the_button_says_the_cost_and_a_click_asks_for_every_part() {
     let mut p = Preview::new(Box::new(Capped(AllCost::About(30 << 20))));
     let (f, _) = p.paint(800, 600, &FixedMeasure);
-    let (x, y) = find(&f, "Show all, may use about 30 MB").expect("the button shows the cost");
+    let (x, y) = find(&f, "显示全部（预计约 30 MB）").expect("the button shows the cost");
     assert!(y > 500, "at the bottom of the window: {y}");
     assert!(p.press(x, y, false, &FixedMeasure));
     assert!(p.take_show_all(), "under 200 MB a click is enough");
@@ -206,25 +206,25 @@ fn the_button_says_the_cost_and_a_click_asks_for_every_part() {
 fn over_200_mb_a_click_asks_first_and_cancel_puts_the_button_back() {
     let mut p = Preview::new(Box::new(Capped(AllCost::About(900 << 20))));
     let (f, _) = p.paint(800, 600, &FixedMeasure);
-    let (x, y) = find(&f, "Show all, may use about 900 MB").unwrap();
+    let (x, y) = find(&f, "显示全部（预计约 900 MB）").unwrap();
     p.press(x, y, false, &FixedMeasure);
     assert!(!p.take_show_all(), "it asks first");
     let (f, _) = p.paint(800, 600, &FixedMeasure);
-    assert!(find(&f, "Showing all of it may use about 900 MB of memory.").is_some(), "{:?}", f.texts());
-    let (cx, cy) = find(&f, "Cancel").unwrap();
+    assert!(find(&f, "完整加载可能占用约 900 MB 内存").is_some(), "{:?}", f.texts());
+    let (cx, cy) = find(&f, "取消").unwrap();
     p.press(cx, cy, false, &FixedMeasure);
     assert!(!p.take_show_all());
     let (f, _) = p.paint(800, 600, &FixedMeasure);
-    assert!(find(&f, "Cancel").is_none());
+    assert!(find(&f, "取消").is_none());
 
-    let (x, y) = find(&f, "Show all, may use").unwrap();
+    let (x, y) = find(&f, "显示全部（预计").unwrap();
     p.press(x, y, false, &FixedMeasure);
     let (f, _) = p.paint(800, 600, &FixedMeasure);
     let (x, y) = f
         .items
         .iter()
         .find_map(|i| match i {
-            Item::Text { rect, text, .. } if text == "Show all" => Some((rect.x + rect.w / 2, rect.y + rect.h / 2)),
+            Item::Text { rect, text, .. } if text == "继续加载" => Some((rect.x + rect.w / 2, rect.y + rect.h / 2)),
             _ => None,
         })
         .unwrap();
@@ -245,7 +245,7 @@ fn a_document_that_shows_everything_has_no_button() {
     }
     let mut p = Preview::new(Box::new(Whole));
     let (f, _) = p.paint(800, 600, &FixedMeasure);
-    assert!(find(&f, "Show all").is_none());
+    assert!(find(&f, "显示全部").is_none());
     let _ = Rect::default();
 }
 

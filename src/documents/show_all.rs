@@ -10,7 +10,9 @@
 //!
 //! The button is drawn into the frame like the Pin button: no child window, nothing to load.
 
-use super::{Align, Color, Document, Frame, Measure, Rect, Selectable, TextStyle, Viewport};
+use crate::host_frame::mix;
+
+use super::{theme, ui_icons, Align, Color, Dash, Document, Frame, Measure, Rect, Selectable, TextStyle, Viewport};
 
 /// "Show all" asks first when it may use more than this.
 pub const ASK_OVER: u64 = 200 << 20;
@@ -37,23 +39,23 @@ impl AllCost {
         self.bytes() > ASK_OVER
     }
 
-    /// "about 300 MB" or "up to 1.5 GB".
+    /// "约 300 MB" or "最多 1.5 GB".
     pub fn amount(self) -> String {
         let how = match self {
-            AllCost::About(_) => "about",
-            AllCost::UpTo(_) => "up to",
+            AllCost::About(_) => "约",
+            AllCost::UpTo(_) => "最多",
         };
         format!("{how} {}", size_text(self.bytes()))
     }
 
-    /// The button's label: "Show all, may use about 300 MB".
+    /// The button's label: "显示全部（预计约 300 MB）".
     pub fn label(self) -> String {
-        format!("Show all, may use {}", self.amount())
+        format!("显示全部（预计{}）", self.amount())
     }
 
     /// The question asked before reading the rest.
     pub fn question(self) -> String {
-        format!("Showing all of it may use {} of memory.", self.amount())
+        format!("完整加载可能占用{} 内存", self.amount())
     }
 }
 
@@ -110,25 +112,21 @@ impl Document for Offering {
     }
 }
 
-// Metrics at 96 dpi (the button does not zoom with the content).
-const H: i32 = 24;
-const INSET: i32 = 10;
-const PAD: i32 = 10;
-const GAP: i32 = 6;
+// Metrics at 96 dpi (the bar does not zoom with the content).
+const H: i32 = 28;
+const INSET: i32 = 12;
+const PAD: i32 = 14;
+const GAP: i32 = 8;
+const BAR_PAD_X: i32 = 10;
+const BAR_PAD_Y: i32 = 6;
 const FONT: i32 = 12;
-
-const EDGE: Color = Color::hex(0x5A5A5A);
-const BACK: Color = Color::hex(0x2B2B2B);
-const BACK_HOVER: Color = Color::hex(0x3F3F3F);
-const ACCENT: Color = Color::hex(0x0067C0);
-const ACCENT_HOVER: Color = Color::hex(0x1A7FD4);
 
 /// What a click on the bar does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
-    /// The "Show all" button (ask first, or read the rest), or "Show all" under the question.
+    /// The "Show all" button (ask first, or read the rest), or "继续加载" under the question.
     ShowAll,
-    /// "Cancel" under the question.
+    /// "取消" under the question.
     Cancel,
     /// The bar around them: nothing, but the click goes no further.
     Bar,
@@ -164,43 +162,78 @@ impl ShowAllBar {
         self.bar.w == 0
     }
 
-    /// Draws the bar bottom centre in `vp`, its bottom edge at `bottom` (the top of a sheet's
-    /// tab strip, or the window's bottom): the button, or with `asking` the question with
-    /// "Show all" and "Cancel". `hover` lights what the mouse is on. Nothing is drawn in a
-    /// window too small for it.
+    /// Draws a centered rounded floating capsule bar at `bottom` (the top of a sheet's tab
+    /// strip, or the window's bottom): the action button, or with `asking` the memory warning
+    /// with "继续加载" and "取消". `hover` highlights the hovered pill.
     pub fn draw(f: &mut Frame, vp: &Viewport, bottom: i32, cost: AllCost, asking: bool, hover: Option<Hit>, m: &dyn Measure) -> ShowAllBar {
-        let ui = vp.zoomed(1.0);
-        let (h, inset, pad, gap, b) = (ui.px(H), ui.px(INSET), ui.px(PAD), ui.px(GAP), ui.px(1));
-        let style = TextStyle::sized(ui.px(FONT)).colored(Color::WHITE);
-        let width = |s: &str| m.text_width(s, &style) + 2 * pad;
-        let (question, yes_label, no_label) = if asking { (Some(cost.question()), "Show all".to_string(), Some("Cancel")) } else { (None, cost.label(), None) };
-        let q_w = question.as_deref().map_or(0, |q| m.text_width(q, &style) + gap);
-        let yes_w = width(&yes_label);
-        let no_w = no_label.map_or(0, |n| width(n) + gap);
-        let w = q_w + yes_w + no_w + 2 * gap;
-        let top = bottom - inset - h - 2 * gap;
+        let u = vp.zoomed(1.0);
+        let ui = theme::ui_colors();
+        let (h, inset, pad, gap) = (u.px(H), u.px(INSET), u.px(PAD), u.px(GAP));
+        let (bar_pad_x, bar_pad_y) = (u.px(BAR_PAD_X), u.px(BAR_PAD_Y));
+        let stroke_w = u.px(1).max(1) as f32;
+
+        let q_style = TextStyle::sized(u.px(FONT)).colored(ui.text_2);
+        let yes_style = TextStyle { align: Align::Center, ..TextStyle::sized(u.px(FONT)).colored(ui.accent_fg) };
+        let no_style = TextStyle { align: Align::Center, ..TextStyle::sized(u.px(FONT)).colored(ui.text) };
+        let lh = m.line_height(&q_style);
+        let btn_h = h.max(lh + u.px(8));
+
+        let (question, yes_label, no_label) = if asking {
+            (Some(cost.question()), "继续加载".to_string(), Some("取消"))
+        } else {
+            (None, cost.label(), None)
+        };
+        let q_w = question.as_deref().map_or(0, |q| m.text_width(q, &q_style) + gap + u.px(4));
+        let yes_w = m.text_width(&yes_label, &yes_style) + 2 * pad;
+        let no_w = no_label.map_or(0, |n| m.text_width(n, &no_style) + 2 * pad + gap);
+        let w = q_w + yes_w + no_w + 2 * bar_pad_x;
+        let bar_h = btn_h + 2 * bar_pad_y;
+        let top = bottom - inset - bar_h;
         if w + 2 * inset > vp.width || top < inset {
             return ShowAllBar::default();
         }
-        let bar = Rect::new((vp.width - w) / 2, top, w, h + 2 * gap);
-        f.fill(Rect::new(bar.x - b, bar.y - b, bar.w + 2 * b, bar.h + 2 * b), EDGE);
-        f.fill(bar, BACK);
-        let text_y = |r: Rect| Rect::new(r.x, r.y + (r.h - m.line_height(&style)) / 2, r.w, r.h);
-        let mut x = bar.x + gap;
+
+        let bar = Rect::new((vp.width - w) / 2, top, w, bar_h);
+        let bar_r = (bar_h as f32 * 0.5).min(u.px(20) as f32);
+        let btn_r = (btn_h as f32 * 0.5).min(u.px(14) as f32);
+
+        // Soft floating elevation shadow + rounded capsule body.
+        ui_icons::rounded_box(
+            f,
+            Rect::new(bar.x, bar.y + u.px(2).max(1), bar.w, bar.h),
+            bar_r,
+            Some(ui.paper_shadow),
+            None,
+        );
+        ui_icons::rounded_box(
+            f,
+            bar,
+            bar_r,
+            Some(ui.popover_bg),
+            Some((ui.border_strong, stroke_w, Dash::Solid)),
+        );
+
+        let text_rect = |r: Rect| Rect::new(r.x, r.y + (r.h - lh) / 2, r.w, lh);
+        let mut x = bar.x + bar_pad_x;
+        let btn_y = bar.y + bar_pad_y;
         if let Some(q) = &question {
-            let r = Rect::new(x, bar.y + gap, q_w - gap, h);
-            f.text(text_y(r), q.clone(), style);
+            let r = Rect::new(x + u.px(4), btn_y, (q_w - gap - u.px(4)).max(0), btn_h);
+            f.text(text_rect(r), q.clone(), q_style);
             x += q_w;
         }
-        let yes = Rect::new(x, bar.y + gap, yes_w, h);
-        f.fill(yes, if hover == Some(Hit::ShowAll) { ACCENT_HOVER } else { ACCENT });
-        f.text(text_y(yes), yes_label, TextStyle { align: Align::Center, ..style });
+
+        let accent_hover = mix(ui.accent, if ui.dark { Color::BLACK } else { Color::WHITE }, 0.14);
+        let yes = Rect::new(x, btn_y, yes_w, btn_h);
+        let yes_bg = if hover == Some(Hit::ShowAll) { accent_hover } else { ui.accent };
+        ui_icons::rounded_box(f, yes, btn_r, Some(yes_bg), None);
+        f.text(text_rect(yes), yes_label, yes_style);
+
         let mut no = Rect::default();
         if let Some(n) = no_label {
-            no = Rect::new(yes.right() + gap, bar.y + gap, no_w - gap, h);
-            f.fill(no, if hover == Some(Hit::Cancel) { BACK_HOVER } else { BACK });
-            f.fill(Rect::new(no.x, no.bottom() - b, no.w, b), EDGE);
-            f.text(text_y(no), n, TextStyle { align: Align::Center, ..style });
+            no = Rect::new(yes.right() + gap, btn_y, no_w - gap, btn_h);
+            let no_bg = if hover == Some(Hit::Cancel) { ui.surface_hover } else { ui.surface };
+            ui_icons::rounded_box(f, no, btn_r, Some(no_bg), Some((ui.border_strong, stroke_w, Dash::Solid)));
+            f.text(text_rect(no), n, no_style);
         }
         ShowAllBar { bar, yes, no }
     }
@@ -221,8 +254,9 @@ mod tests {
 
     #[test]
     fn labels_say_the_cost() {
-        assert_eq!(AllCost::About(300 << 20).label(), "Show all, may use about 300 MB");
-        assert_eq!(AllCost::UpTo(1 << 30).label(), "Show all, may use up to 1 GB");
+        assert_eq!(AllCost::About(300 << 20).label(), "显示全部（预计约 300 MB）");
+        assert_eq!(AllCost::UpTo(1 << 30).label(), "显示全部（预计最多 1 GB）");
+        assert_eq!(AllCost::About(900 << 20).question(), "完整加载可能占用约 900 MB 内存");
     }
 
     #[test]

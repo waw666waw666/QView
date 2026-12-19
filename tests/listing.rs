@@ -27,7 +27,7 @@ fn texts(doc: &mut Box<dyn Document>) -> Vec<String> {
 /// [`texts`] in a window `height` tall.
 fn texts_in(doc: &mut Box<dyn Document>, height: i32) -> Vec<String> {
     let t: Vec<String> = doc.view(&Viewport::new(600, height), &FixedMeasure).texts().into_iter().map(str::to_string).collect();
-    match t.iter().position(|s| s == "Modified") {
+    match t.iter().position(|s| s == "修改时间") {
         Some(at) => t[at + 1..].to_vec(),
         None => t,
     }
@@ -57,12 +57,12 @@ impl listing::Entries for Ending {
 }
 
 fn ending(n: usize, end: End, cost: Cost) -> Box<dyn Document> {
-    listing::new(Ending { left: 0..n, end }, cost, "tar", "This archive is empty", &inline())
+    listing::new(Ending { left: 0..n, end }, cost, "tar", "此压缩包为空", &inline())
 }
 
 #[test]
 fn every_phase_runs_inline_for_both_costs() {
-    for (cost, footer) in [(Cost::Cheap, "and 703 more"), (Cost::Slow, "and more")] {
+    for (cost, footer) in [(Cost::Cheap, "另外还有 703 项"), (Cost::Slow, "另外还有更多项")] {
         let mut doc = ending(1203, End::Complete, cost);
         let t = texts(&mut doc);
         assert_eq!(t.len(), 501, "{cost:?}");
@@ -100,8 +100,8 @@ fn a_slow_source_is_read_only_one_entry_past_the_cap() {
     let mut doc = listing::new(Asked { n: 5000, asked: &ASKED }, Cost::Slow, "tar", "", &inline());
     let t = texts(&mut doc);
     assert_eq!(ASKED.load(Ordering::SeqCst), listing::CAP + 1);
-    assert_eq!(t.last().map(String::as_str), Some("and more"), "{t:?}");
-    assert_eq!(summary(&mut doc), "500+ files");
+    assert_eq!(t.last().map(String::as_str), Some("另外还有更多项"), "{t:?}");
+    assert_eq!(summary(&mut doc), "500+ 个文件");
 }
 
 #[test]
@@ -109,32 +109,32 @@ fn a_slow_source_of_exactly_the_cap_is_whole() {
     let mut doc = ending(listing::CAP, End::Complete, Cost::Slow);
     let t = texts(&mut doc);
     assert_eq!(t.len(), listing::CAP, "no footer: {:?}", t.last());
-    assert_eq!(summary(&mut doc), "500 files");
+    assert_eq!(summary(&mut doc), "500 个文件");
 }
 
 #[test]
 fn a_source_that_breaks_off_says_the_rest_is_damaged() {
     for cost in [Cost::Cheap, Cost::Slow] {
         let t = texts(&mut ending(3, End::Damaged, cost));
-        assert_eq!(t, vec!["f0000", "f0001", "f0002", "The rest of this archive is damaged"], "{cost:?}");
+        assert_eq!(t, vec!["f0000", "f0001", "f0002", "压缩包剩余部分已损坏"], "{cost:?}");
         let t = texts(&mut ending(600, End::Damaged, cost));
         // A slow source isn't read far enough past the cap to find the damage.
-        let footer = if cost == Cost::Cheap { "and 100 more. The rest of this archive is damaged" } else { "and more" };
+        let footer = if cost == Cost::Cheap { "另外还有 100 项，压缩包剩余部分已损坏" } else { "另外还有更多项" };
         assert_eq!(t.last().map(String::as_str), Some(footer), "{cost:?}");
         let t = texts(&mut ending(0, End::Damaged, cost));
-        assert_eq!(t, vec!["This archive is damaged"], "{cost:?}");
+        assert_eq!(t, vec!["此压缩包已损坏"], "{cost:?}");
     }
 }
 
 #[test]
 fn encrypted_names_partway_say_so() {
     let t = texts(&mut ending(2, End::Encrypted, Cost::Cheap));
-    assert_eq!(t.last().map(String::as_str), Some("The rest of this archive's file names are encrypted"), "{t:?}");
+    assert_eq!(t.last().map(String::as_str), Some("压缩包剩余文件名已加密"), "{t:?}");
 }
 
 #[test]
 fn an_empty_source_shows_its_note() {
-    assert_eq!(texts(&mut ending(0, End::Complete, Cost::Slow)), vec!["This archive is empty"]);
+    assert_eq!(texts(&mut ending(0, End::Complete, Cost::Slow)), vec!["此压缩包为空"]);
 }
 
 fn file(name: &str, size: u64) -> Entry {
@@ -166,13 +166,13 @@ fn paths_show_as_a_tree_with_each_folder_once() {
     let mut doc = listing::new(Whole(entries.into_iter()), Cost::Cheap, "zip", "", &inline());
     let t = placed(&mut doc);
     let names: Vec<&str> = t.iter().map(|(s, _)| s.as_str()).filter(|s| !s.contains(' ') && !s.ends_with("KB")).collect();
-    assert_eq!(names, vec!["Name", "Size", "Modified", "assets", "logo.png", "src", "ui", "window.rs", "main.rs", "A.md", "b.txt"]);
+    assert_eq!(names, vec!["名称", "大小", "修改时间", "assets", "logo.png", "src", "ui", "window.rs", "main.rs", "A.md", "b.txt"]);
     let x = |name: &str| t.iter().find(|(s, _)| s == name).unwrap().1;
     assert!(x("src") < x("ui") && x("ui") < x("window.rs"), "each level indented: {t:?}");
     assert_eq!(x("main.rs"), x("ui"), "{t:?}");
     assert_eq!(x("src"), x("b.txt"), "{t:?}");
     let all: Vec<&str> = t.iter().map(|(s, _)| s.as_str()).collect();
-    assert_eq!(all[0], "5 files in 3 folders, 3.0 KB", "{all:?}");
+    assert_eq!(all[0], "5 个文件，3 个文件夹，3.0 KB", "{all:?}");
     assert!(all.contains(&"3.0 KB"), "a folder shows what it holds: {all:?}");
 }
 
@@ -183,7 +183,7 @@ fn folders_show_no_size_when_not_every_entry_was_read() {
     let t = placed(&mut doc);
     let after = |name: &str| t.iter().position(|(s, _)| s == name).map(|i| t[i + 1].0.clone());
     assert_eq!(after("d").as_deref(), Some("f0000"), "{:?}", &t[..8]);
-    assert_eq!(t[0].0, "503 files in 1 folder, 503.0 KB");
+    assert_eq!(t[0].0, "503 个文件，1 个文件夹，503.0 KB");
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn a_slow_source_keeps_repainting_while_the_entry_after_the_cap_is_slow() {
     asked.recv().unwrap();
     let t = texts(&mut doc);
     assert_eq!(t.iter().filter(|s| s.starts_with('f')).count(), 500, "{t:?}");
-    assert_eq!(t.last().map(String::as_str), Some("Reading\u{2026}"), "{t:?}");
+    assert_eq!(t.last().map(String::as_str), Some("正在读取\u{2026}"), "{t:?}");
     assert!(WAKES.load(Ordering::SeqCst) > 0, "the window was woken as the first entries came in");
     let before = WAKES.load(Ordering::SeqCst);
     drop(go);
@@ -260,7 +260,7 @@ fn a_slow_source_keeps_repainting_while_the_entry_after_the_cap_is_slow() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let t = texts(&mut doc);
-    assert_ne!(t.last().map(String::as_str), Some("Reading\u{2026}"), "{t:?}");
+    assert_ne!(t.last().map(String::as_str), Some("正在读取\u{2026}"), "{t:?}");
     assert_eq!(doc.repaint_after(), None, "no repaint timer");
 }
 
@@ -279,7 +279,7 @@ fn click_show_all(doc: &mut Box<dyn Document>, height: i32) -> bool {
     let vp = Viewport::new(600, height);
     let f = doc.view(&vp, &FixedMeasure);
     let Some(r) = f.items.iter().find_map(|i| match i {
-        Item::Text { rect, text, .. } if text == "Show all" => Some(*rect),
+        Item::Text { rect, text, .. } if text == "显示全部" => Some(*rect),
         _ => None,
     }) else {
         return false;
@@ -299,7 +299,7 @@ fn show_all_lists_every_entry_up_to_the_ceiling_then_counts() {
         assert!(click_show_all(&mut doc, 1_000_000), "{cost:?}");
         let t = texts_in(&mut doc, 100_000_000);
         assert_eq!(t.iter().filter(|s| s.starts_with('f')).count(), listing::ALL_CAP, "{cost:?}");
-        assert_eq!(t.last().map(String::as_str), Some("and 7 more"), "{cost:?}");
+        assert_eq!(t.last().map(String::as_str), Some("另外还有 7 项"), "{cost:?}");
         assert!(!click_show_all(&mut doc, 1_000_000), "no second link: {cost:?}");
     }
 }
@@ -307,11 +307,11 @@ fn show_all_lists_every_entry_up_to_the_ceiling_then_counts() {
 #[test]
 fn show_all_of_a_small_rest_shows_the_whole_listing() {
     let mut doc = listing::new_with(Whole((0..1203).map(entry)), Cost::Slow, "tar", "", &inline(), None, Some(again(1203)));
-    assert_eq!(summary(&mut doc), "500+ files");
+    assert_eq!(summary(&mut doc), "500+ 个文件");
     assert!(click_show_all(&mut doc, 1_000_000));
     let t = texts(&mut doc);
     assert_eq!(t.len(), 1203, "no footer: {:?}", t.last());
-    assert_eq!(summary(&mut doc), "1203 files");
+    assert_eq!(summary(&mut doc), "1203 个文件");
 }
 
 #[test]
@@ -328,5 +328,5 @@ fn a_plain_tar_is_read_only_one_entry_past_the_cap() {
     let mut doc = listing::new(Asked { n: 5000, asked: &ASKED }, Cost::Headers, "tar", "", &inline());
     let t = texts(&mut doc);
     assert_eq!(ASKED.load(Ordering::SeqCst), listing::CAP + 1);
-    assert_eq!(t.last().map(String::as_str), Some("and more"), "{t:?}");
+    assert_eq!(t.last().map(String::as_str), Some("另外还有更多项"), "{t:?}");
 }

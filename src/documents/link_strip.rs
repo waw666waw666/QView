@@ -8,15 +8,17 @@
 //! outside the strip goes to it unchanged.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
+
+use crate::host_frame::mix;
 
 use super::{
     file_access::Allow,
     linked::{self, Check, Trusted},
     media::PlayKey,
-    theme, Align, Color, Document, Frame, Item, Measure, OpenContext, Rect, Selectable, Size, TextStyle, Viewport,
+    theme, ui_icons, Align, Color, Dash, Document, Frame, Item, Measure, OpenContext, Rect, Selectable, Size, TextStyle, Viewport,
 };
 
 /// Opens a file with its links judged by the given [`Check`].
@@ -38,11 +40,11 @@ pub enum Reopened {
 }
 
 // Metrics at 96 dpi (the strip does not zoom with the content).
-const H: i32 = 52;
-const PAD: i32 = 10;
+const H: i32 = 56;
+const PAD: i32 = 14;
 const FONT: i32 = 12;
-const BUTTON_H: i32 = 24;
-const BUTTON_PAD: i32 = 12;
+const BUTTON_H: i32 = 28;
+const BUTTON_PAD: i32 = 14;
 const GAP: i32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,8 +151,8 @@ impl LinkStrip {
     fn names(&self) -> String {
         match self.servers.as_slice() {
             [one] => short(one),
-            [a, b] => format!("{} and {}", short(a), short(b)),
-            [first, rest @ ..] => format!("{} and {} more", short(first), rest.len()),
+            [a, b] => format!("{} 和 {}", short(a), short(b)),
+            [first, rest @ ..] => format!("{} 及另外 {} 台主机", short(first), rest.len()),
             [] => String::new(),
         }
     }
@@ -159,31 +161,31 @@ impl LinkStrip {
         let names = self.names();
         match self.state {
             State::Asking => (
-                format!("Load only if you trust {names} and whoever sent you this file."),
-                "Windows will sign in to that computer as you, handing it your Windows sign-in.".to_string(),
+                format!("仅在信任 {names} 及文件发送方时才加载外部图片"),
+                "继续加载将通过 Windows 凭据向该主机发起访问。".to_string(),
             ),
             State::Waiting(_) => (
-                format!("Answer qlite's question to load the pictures on {names}"),
-                "It asks in a window of its own.".to_string(),
+                format!("请在弹出的确认窗口中响应是否加载 {names} 上的图片"),
+                "确认窗口已独立打开。".to_string(),
             ),
-            _ if self.failed.is_some() => (format!("Pictures on {names} couldn't be loaded"), self.failed.clone().unwrap_or_default()),
+            _ if self.failed.is_some() => (format!("无法加载 {names} 上的外部图片"), self.failed.clone().unwrap_or_default()),
             _ if self.from_internet => (
-                format!("Pictures on {names} weren't loaded"),
-                "This file came from the Internet. Opening them would send your Windows sign-in to that computer.".to_string(),
+                format!("已阻止加载来自 {names} 的外部图片"),
+                "此文件来自互联网，加载外部图片可能会向该主机发送您的 Windows 凭据。".to_string(),
             ),
             _ => (
-                format!("Pictures on {names} weren't loaded"),
-                "Opening them sends your Windows sign-in to that computer.".to_string(),
+                format!("未加载来自 {names} 的外部图片"),
+                "加载外部图片可能会向该主机发送您的 Windows 凭据。".to_string(),
             ),
         }
     }
 
     fn button_set(&self) -> &'static [(Button, &'static str)] {
         match self.state {
-            State::Asking => &[(Button::LoadAnyway, "Load anyway"), (Button::Cancel, "Cancel")],
-            State::Waiting(_) => &[(Button::Hide, "Hide")],
-            _ if self.from_internet || self.failed.is_some() => &[(Button::Hide, "Hide")],
-            _ => &[(Button::Load, "Load pictures"), (Button::Hide, "Hide")],
+            State::Asking => &[(Button::LoadAnyway, "仍要加载"), (Button::Cancel, "取消")],
+            State::Waiting(_) => &[(Button::Hide, "隐藏")],
+            _ if self.from_internet || self.failed.is_some() => &[(Button::Hide, "隐藏")],
+            _ => &[(Button::Load, "加载图片"), (Button::Hide, "隐藏")],
         }
     }
 
@@ -193,45 +195,63 @@ impl LinkStrip {
         if h == 0 {
             return;
         }
-        let ui = vp.zoomed(1.0);
-        let pal = theme::palette();
-        let (bg, edge, ink, soft) = if pal.dark {
-            (Color::hex(0x3A2E12), Color::hex(0x8A6A1E), Color::hex(0xF2F2F2), Color::hex(0xC8C0B0))
-        } else {
-            (Color::hex(0xFFF4CE), Color::hex(0xE0C060), Color::hex(0x1A1A1A), Color::hex(0x5A5040))
-        };
+        let u = vp.zoomed(1.0);
+        let ui = theme::ui_colors();
+        let bg = mix(ui.bar_bg, ui.flash_bg, if ui.dark { 0.42 } else { 0.48 });
+        let edge = mix(ui.border_strong, Color::hex(0xB89340), if ui.dark { 0.35 } else { 0.28 });
+        let warn_accent = if ui.dark { Color::hex(0xD4A84F) } else { Color::hex(0xB5842A) };
         let top = vp.height - h;
-        f.fill(Rect::new(0, top, vp.width, h), bg);
-        f.fill(Rect::new(0, top, vp.width, ui.px(1)), edge);
-        let (pad, gap) = (ui.px(PAD), ui.px(GAP));
+        let stroke_w = u.px(1).max(1) as f32;
 
-        // Buttons from the right.
-        let style = TextStyle { align: Align::Center, ..TextStyle::sized(ui.px(FONT)) };
-        let bh = ui.px(BUTTON_H);
+        f.fill(Rect::new(0, top, vp.width, h), bg);
+        f.fill(Rect::new(0, top, vp.width, u.px(1).max(1)), edge);
+
+        // Subtle left amber indicator bar.
+        let bar_w = u.px(3).max(2);
+        let bar_pad_y = u.px(10);
+        ui_icons::rounded_box(
+            f,
+            Rect::new(u.px(6), top + bar_pad_y, bar_w, (h - 2 * bar_pad_y).max(u.px(12))),
+            bar_w as f32 * 0.5,
+            Some(warn_accent),
+            None,
+        );
+
+        let (pad, gap) = (u.px(PAD), u.px(GAP));
+        let left_text_x = u.px(6) + bar_w + u.px(10);
+
+        // Rounded capsule buttons from the right.
+        let style = TextStyle { align: Align::Center, ..TextStyle::sized(u.px(FONT)) };
+        let lh_btn = m.line_height(&style);
+        let bh = u.px(BUTTON_H).max(lh_btn + u.px(8));
         let by = top + (h - bh) / 2;
+        let radius = (bh as f32 * 0.5).min(u.px(14) as f32);
         let mut right = vp.width - pad;
         for &(button, label) in self.button_set().iter().rev() {
-            let bw = m.text_width(label, &style) + 2 * ui.px(BUTTON_PAD);
+            let bw = m.text_width(label, &style) + 2 * u.px(BUTTON_PAD);
             let r = Rect::new(right - bw, by, bw, bh);
             let primary = matches!(button, Button::Load | Button::LoadAnyway);
-            let (fill, text) = if primary { (Color::hex(0x0067C0), Color::WHITE) } else { (pal.paper, ink) };
-            f.fill(Rect::new(r.x - ui.px(1), r.y - ui.px(1), r.w + 2 * ui.px(1), r.h + 2 * ui.px(1)), edge);
-            f.fill(r, fill);
-            let tp = ((bh - m.line_height(&style)) / 2).max(0);
-            f.text(Rect::new(r.x, r.y + tp, r.w, r.h - tp), label, style.colored(text));
+            if primary {
+                ui_icons::rounded_box(f, r, radius, Some(ui.accent), None);
+                f.text(Rect::new(r.x, r.y + (r.h - lh_btn) / 2, r.w, lh_btn), label, style.colored(ui.accent_fg));
+            } else {
+                ui_icons::rounded_box(f, r, radius, Some(ui.surface), Some((ui.border_strong, stroke_w, Dash::Solid)));
+                f.text(Rect::new(r.x, r.y + (r.h - lh_btn) / 2, r.w, lh_btn), label, style.colored(ui.text));
+            }
             self.buttons.push((r, button));
             right = r.x - gap;
         }
 
         // Two lines of text on the left.
         let (first, second) = self.lines();
-        let bold = TextStyle { bold: true, ..TextStyle::sized(ui.px(FONT)) }.colored(ink);
-        let plain = TextStyle::sized(ui.px(FONT)).colored(soft);
+        let bold = TextStyle { bold: true, ..TextStyle::sized(u.px(FONT)) }.colored(ui.text);
+        let plain = TextStyle::sized(u.px(FONT)).colored(ui.text_2);
         let lh = m.line_height(&plain);
-        let w = (right - pad).max(0);
-        let y = top + ((h - 2 * lh) / 2).max(0);
-        f.text(Rect::new(pad, y, w, lh), first, bold);
-        f.text(Rect::new(pad, y + lh, w, lh), second, plain);
+        let line_gap = u.px(2);
+        let w = (right - left_text_x).max(0);
+        let y = top + ((h - 2 * lh - line_gap) / 2).max(0);
+        f.text(Rect::new(left_text_x, y, w, lh), first, bold);
+        f.text(Rect::new(left_text_x, y + lh + line_gap, w, lh), second, plain);
     }
 
     fn press(&mut self, button: Button) {
@@ -436,6 +456,22 @@ impl Document for LinkStrip {
     fn image_checker(&self) -> bool {
         self.inner.image_checker()
     }
+
+    fn in_subview(&self) -> bool {
+        self.inner.in_subview()
+    }
+
+    fn subview_trail(&self) -> Vec<String> {
+        self.inner.subview_trail()
+    }
+
+    fn subview_path(&self) -> Option<PathBuf> {
+        self.inner.subview_path()
+    }
+
+    fn go_back(&mut self) -> Option<Viewport> {
+        self.inner.go_back()
+    }
 }
 
 #[cfg(test)]
@@ -497,7 +533,7 @@ mod tests {
         assert!(shown.starts_with('…') && shown.ends_with(".corp.example.com"), "{shown}");
         assert_eq!(short(r"\\fs01.corp.local"), r"\\fs01.corp.local");
         let strip = LinkStrip { servers: vec![long.clone(), r"\\fs02".into(), r"\\fs03".into()], ..strip_for_names() };
-        assert_eq!(strip.names(), format!("{shown} and 2 more"));
+        assert_eq!(strip.names(), format!("{shown} 及另外 2 台主机"));
     }
 
     fn strip_for_names() -> LinkStrip {
@@ -539,12 +575,12 @@ mod tests {
         let (mut doc, asked, clicks) = strip(false);
         let vp = Viewport::new(900, 600);
         let texts = doc.view(&vp, &FixedMeasure).texts().join(" | ");
-        assert!(texts.contains(r"Pictures on \\fs09 weren't loaded"), "{texts}");
-        click_label(&mut doc, &vp, "Load pictures");
+        assert!(texts.contains(r"未加载来自 \\fs09 的外部图片"), "{texts}");
+        click_label(&mut doc, &vp, "加载图片");
         assert!(asked.borrow().is_empty(), "the first click only asks");
         let texts = doc.view(&vp, &FixedMeasure).texts().join(" | ");
-        assert!(texts.contains("Load only if you trust"), "{texts}");
-        click_label(&mut doc, &vp, "Load anyway");
+        assert!(texts.contains("仅在信任"), "{texts}");
+        click_label(&mut doc, &vp, "仍要加载");
         assert_eq!(*asked.borrow(), vec![vec![r"\\fs09".to_string()]]);
         assert_eq!(doc.view(&vp, &FixedMeasure).texts(), vec!["loaded"], "the strip goes once nothing is skipped");
         assert_eq!(*clicks.borrow(), 0, "clicks on the strip never reach the document");
@@ -554,9 +590,9 @@ mod tests {
     fn cancel_and_hide() {
         let (mut doc, asked, _) = strip(false);
         let vp = Viewport::new(900, 600);
-        click_label(&mut doc, &vp, "Load pictures");
-        click_label(&mut doc, &vp, "Cancel");
-        click_label(&mut doc, &vp, "Hide");
+        click_label(&mut doc, &vp, "加载图片");
+        click_label(&mut doc, &vp, "取消");
+        click_label(&mut doc, &vp, "隐藏");
         assert_eq!(doc.view(&vp, &FixedMeasure).texts(), vec!["first"]);
         assert!(asked.borrow().is_empty());
     }
@@ -567,9 +603,9 @@ mod tests {
         let vp = Viewport::new(900, 600);
         let f = doc.view(&vp, &FixedMeasure);
         let texts = f.texts();
-        assert!(texts.iter().any(|t| t.contains("came from the Internet")), "{texts:?}");
-        assert!(!texts.contains(&"Load pictures"));
-        assert!(texts.contains(&"Hide"));
+        assert!(texts.iter().any(|t| t.contains("此文件来自互联网")), "{texts:?}");
+        assert!(!texts.contains(&"加载图片"));
+        assert!(texts.contains(&"隐藏"));
     }
 
     #[test]
@@ -604,10 +640,10 @@ mod tests {
     fn waits_for_the_helper_without_blocking_then_loads_on_yes() {
         let (mut doc, calls) = waiting_strip();
         let vp = Viewport::new(900, 600);
-        click_label(&mut doc, &vp, "Load pictures");
-        click_label(&mut doc, &vp, "Load anyway");
+        click_label(&mut doc, &vp, "加载图片");
+        click_label(&mut doc, &vp, "仍要加载");
         let texts = doc.view(&vp, &FixedMeasure).texts().join(" | ");
-        assert!(texts.contains("Answer qlite's question"), "{texts}");
+        assert!(texts.contains("请在弹出的确认窗口中响应"), "{texts}");
         assert!(!doc.servers_answered(4, true), "another question's answer is not this strip's");
         assert_eq!(*calls.borrow(), 1);
         assert!(doc.servers_answered(5, true));
@@ -620,11 +656,11 @@ mod tests {
     fn a_no_from_the_helper_puts_the_note_back() {
         let (mut doc, calls) = waiting_strip();
         let vp = Viewport::new(900, 600);
-        click_label(&mut doc, &vp, "Load pictures");
-        click_label(&mut doc, &vp, "Load anyway");
+        click_label(&mut doc, &vp, "加载图片");
+        click_label(&mut doc, &vp, "仍要加载");
         assert!(doc.servers_answered(5, false));
         assert_eq!(*calls.borrow(), 1, "a no doesn't ask again");
         let texts = doc.view(&vp, &FixedMeasure).texts().join(" | ");
-        assert!(texts.contains("weren't loaded") && texts.contains("Load pictures"), "{texts}");
+        assert!(texts.contains("未加载来自") && texts.contains("加载图片"), "{texts}");
     }
 }

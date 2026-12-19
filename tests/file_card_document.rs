@@ -23,10 +23,10 @@ fn an_unsupported_file_shows_its_name_type_size_and_date() {
     assert_eq!(doc.kind(), "file-card");
     let t = texts(&mut doc);
     assert!(t.contains("Budget.unknownext"), "{t}");
-    assert!(t.contains("UNKNOWNEXT file"), "type: {t}");
+    assert!(t.contains("UNKNOWNEXT 文件"), "type: {t}");
     assert!(t.contains("2.5 KB"), "size: {t}");
     assert!(t.contains("2021-03-04"), "date: {t}");
-    assert!(t.contains("No preview for .unknownext files"), "reason: {t}");
+    assert!(t.contains("暂不支持预览 .unknownext 文件"), "reason: {t}");
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn a_missing_file_says_so_and_still_names_it() {
     let p = dir.join("gone.zzz");
     let t = texts(&mut documents::open(&p, &OpenContext::default()));
     assert!(t.contains("gone.zzz"), "{t}");
-    assert!(t.contains("can't be found"), "{t}");
+    assert!(t.contains("找不到该文件"), "{t}");
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn a_file_without_extension_is_just_a_file() {
     let p = dir.join("BLOB");
     std::fs::write(&p, b"\x00\x01").unwrap(); // binary: text would open as text
     let t = texts(&mut documents::open(&p, &OpenContext::default()));
-    assert!(t.lines().any(|l| l == "File"), "{t}");
+    assert!(t.contains("普通文件"), "{t}");
 }
 
 #[test]
@@ -66,8 +66,8 @@ fn a_file_that_crashed_the_viewer_gets_a_card_saying_it_couldnt_be_previewed() {
     let mut doc = file_card::couldnt_preview(&p);
     assert_eq!(doc.kind(), "file-card");
     let t = texts(&mut doc);
-    assert!(t.contains("evil.pdf") && t.contains("PDF file"), "{t}");
-    assert!(t.contains("couldn't be previewed"), "{t}");
+    assert!(t.contains("evil.pdf") && t.contains("PDF 文件"), "{t}");
+    assert!(t.contains("异常退出"), "{t}");
 }
 
 #[test]
@@ -76,5 +76,5 @@ fn a_pinned_file_that_was_moved_or_deleted_says_so() {
     let p = dir.join("gone.xlsx");
     let mut doc = file_card::moved_or_deleted(&p);
     let t = texts(&mut doc);
-    assert!(t.contains("gone.xlsx") && t.contains("moved or deleted"), "{t}");
+    assert!(t.contains("gone.xlsx") && t.contains("已被移动或删除"), "{t}");
 }

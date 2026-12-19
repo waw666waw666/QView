@@ -2,11 +2,13 @@
 //! (a workbook's sheets). The window calls [`view_with_tabs`] instead of
 //! [`Document::view`] and hit-tests clicks with the returned [`TabStrip`].
 
-use super::{theme, Align, Document, Frame, Measure, Rect, TextStyle, Viewport};
+use super::{theme, ui_icons, Align, Dash, Document, Frame, Measure, Rect, TextStyle, Viewport};
 
 // Metrics at 96 dpi, zoom 1 (the strip does not zoom with the content).
-const STRIP_H: i32 = 26;
+const STRIP_H: i32 = 34;
 const PAD_X: i32 = 12;
+const PAD_Y: i32 = 4;
+const GAP_X: i32 = 4;
 const FONT: i32 = 12;
 
 /// Where the tabs were drawn, for hit-testing clicks. Empty for documents without tabs.
@@ -45,38 +47,57 @@ pub fn view_with_tabs(doc: &mut dyn Document, vp: &Viewport, measure: &dyn Measu
     let above = Viewport { height: vp.height - strip_h, ..*vp };
     let mut frame = doc.view(&above, measure);
     frame.extent.height += strip_h;
-    // The strip is the window's own: dark in dark mode whatever the sheet looks like.
-    let pal = theme::palette();
+
+    // The strip is the window's own: follows the active QView scheme even on authored workbooks.
+    let ui = theme::ui_colors();
     let top = vp.height - strip_h;
-    let style = TextStyle::sized(unzoomed.px(FONT)).colored(pal.text);
-    let pad = unzoomed.px(PAD_X);
-    frame.fill(Rect::new(0, top, vp.width, strip_h), pal.strip);
-    frame.fill(Rect::new(0, top, vp.width, 1), pal.edge);
+    let pad_x = unzoomed.px(PAD_X);
+    let pad_y = unzoomed.px(PAD_Y).min((strip_h - 1).max(0) / 2);
+    let gap_x = unzoomed.px(GAP_X);
+    let radius = unzoomed.px(6) as f32;
+    let stroke_w = unzoomed.px(1).max(1) as f32;
+    let base_style = TextStyle::sized(unzoomed.px(FONT)).colored(ui.text_2);
+    let text_h = measure.line_height(&base_style);
+
+    frame.fill(Rect::new(0, top, vp.width, strip_h), ui.bar_bg);
+    frame.fill(Rect::new(0, top, vp.width, unzoomed.px(1).max(1)), ui.border);
 
     let active = doc.active_tab();
-    let mut x = unzoomed.px(4);
+    let mut x = unzoomed.px(8);
     let mut tabs = Vec::with_capacity(names.len());
     for (i, name) in names.iter().enumerate() {
-        let w = measure.text_width(name, &style) + 2 * pad;
+        let is_active = i == active;
+        let text_style = TextStyle {
+            bold: is_active,
+            align: Align::Center,
+            color: if is_active { ui.text } else { ui.text_2 },
+            ..base_style
+        };
+        let w = measure.text_width(name, &text_style) + 2 * pad_x;
         // Tabs past the right edge are not drawn and cannot be clicked.
         if x >= vp.width {
             tabs.push(Rect::new(x, top, 0, strip_h));
             continue;
         }
-        let r = Rect::new(x, top, w, strip_h);
-        let is_active = i == active;
-        frame.fill(r, if is_active { pal.paper } else { pal.panel });
-        frame.fill(Rect::new(r.right(), top, 1, strip_h), pal.edge);
-        let text_style = TextStyle {
-            bold: is_active,
-            align: Align::Center,
-            color: if is_active { pal.accent } else { style.color },
-            ..style
-        };
-        let text_h = measure.line_height(&style);
-        frame.text(Rect::new(r.x, top + (strip_h - text_h) / 2, r.w, text_h), name.clone(), text_style);
-        tabs.push(r);
-        x += w + 1;
+        let hit_rect = Rect::new(x, top, w, strip_h);
+        let pill = Rect::new(x, top + pad_y, w, (strip_h - 2 * pad_y).max(1));
+        if is_active {
+            ui_icons::rounded_box(
+                &mut frame,
+                pill,
+                radius,
+                Some(ui.win_bg),
+                Some((ui.border_strong, stroke_w, Dash::Solid)),
+            );
+            let bar_h = unzoomed.px(2).max(2);
+            let inset = unzoomed.px(8).min(pill.w / 4);
+            let bar_w = (pill.w - 2 * inset).max(unzoomed.px(6).min(pill.w));
+            let accent_rect = Rect::new(pill.x + (pill.w - bar_w) / 2, pill.bottom() - bar_h, bar_w, bar_h);
+            ui_icons::rounded_box(&mut frame, accent_rect, bar_h as f32 * 0.5, Some(ui.accent), None);
+        }
+        frame.text(Rect::new(pill.x, pill.y + (pill.h - text_h) / 2, pill.w, text_h), name.clone(), text_style);
+        tabs.push(hit_rect);
+        x += w + gap_x;
     }
     (frame, TabStrip { tabs })
 }

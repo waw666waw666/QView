@@ -102,15 +102,15 @@ fn picked_files_are_copied_out_and_the_staging_folder_goes() {
     click(&mut doc, "cf-alpha.txt", true, false);
     click(&mut doc, "cf-gamma.txt", true, false);
     let t = texts(&mut doc);
-    assert!(t.iter().any(|s| s == "2 selected"), "{t:?}");
+    assert!(t.iter().any(|s| s == "已选 2 项"), "{t:?}");
     assert_eq!(doc.kind(), "zip", "a Ctrl+click picks, it doesn't open");
-    click(&mut doc, "Copy to\u{2026}", false, false);
+    click(&mut doc, "复制到\u{2026}", false, false);
     assert_eq!(std::fs::read(out.join("cf-alpha.txt")).unwrap(), b"alpha");
     assert_eq!(std::fs::read(out.join("cf-gamma.txt")).unwrap(), b"gamma");
     assert!(!out.join("cf-beta.txt").exists());
     let t = texts(&mut doc);
     assert!(t.iter().any(|s| s.starts_with("Copied 2 files")), "{t:?}");
-    assert!(!t.iter().any(|s| s == "2 selected"), "the picks are cleared: {t:?}");
+    assert!(!t.iter().any(|s| s == "已选 2 项"), "the picks are cleared: {t:?}");
     let staged = STAGED.lock().unwrap().clone();
     let mine: Vec<_> = staged.iter().filter(|s| !s.exists()).collect();
     assert!(!mine.is_empty() && staged.iter().all(|s| !s.join("cf-alpha.txt").exists()), "staging deleted: {staged:?}");
@@ -126,7 +126,7 @@ fn a_picked_folder_copies_with_its_files_and_a_taken_name_gets_a_number() {
     std::fs::write(out.join("cfold").join("keep.txt"), b"mine").unwrap();
     let mut doc = open(&p);
     click(&mut doc, "cfold", true, false);
-    click(&mut doc, "Copy to\u{2026}", false, false);
+    click(&mut doc, "复制到\u{2026}", false, false);
     assert_eq!(std::fs::read(out.join("cfold (2)").join("sub").join("one.txt")).unwrap(), b"1");
     assert_eq!(std::fs::read(out.join("cfold (2)").join("two.txt")).unwrap(), b"2");
     assert_eq!(std::fs::read(out.join("cfold").join("keep.txt")).unwrap(), b"mine", "nothing replaced");
@@ -141,9 +141,9 @@ fn shift_click_picks_a_run_and_clear_drops_them() {
     let mut doc = open(&p);
     click(&mut doc, "r1.txt", true, false);
     click(&mut doc, "r3.txt", false, true);
-    assert!(texts(&mut doc).iter().any(|s| s == "3 selected"));
-    click(&mut doc, "Clear", false, false);
-    assert!(!texts(&mut doc).iter().any(|s| s.ends_with("selected")));
+    assert!(texts(&mut doc).iter().any(|s| s == "已选 3 项"));
+    click(&mut doc, "清除", false, false);
+    assert!(!texts(&mut doc).iter().any(|s| s.starts_with("已选 ")));
     click(&mut doc, "r2.txt", false, false);
     assert_eq!(doc.kind(), "text", "a plain click still opens the file");
 }

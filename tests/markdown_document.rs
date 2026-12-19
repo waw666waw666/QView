@@ -76,7 +76,7 @@ fn code_blocks_keep_their_lines_in_a_shaded_box() {
     assert_eq!(line_of(a.y), "fn main() {", "first line preserved across syntax tokens");
     assert_eq!(line_of(b.y), "    let x = 1;", "indent preserved across syntax tokens");
     assert_eq!(a_st.family, Family::Mono);
-    assert!(f.items.iter().any(|i| matches!(i, Item::Fill { rect, .. } if rect.y < a.y && rect.bottom() > b.bottom())));
+    assert!(f.items.iter().any(|i| matches!(i, Item::Shape { rect, .. } if rect.y < a.y && rect.bottom() > b.bottom())));
 }
 
 #[test]
@@ -138,8 +138,8 @@ fn pictures_on_other_computers_are_not_opened() {
         let mut doc = open(&dir, &format!("![far](<{}>)\n", link.replace('\\', "\\\\")));
         let t = view(&mut doc).texts().join(" | ");
         assert!(t.contains(&format!("[far on {server}, not loaded]")), "{link}: {t}");
-        assert!(t.contains(&format!("Pictures on {server} weren't loaded")), "{link}: {t}");
-        assert!(t.contains("Load pictures"), "{link}: {t}");
+        assert!(t.contains(&format!("未加载来自 {server} 的外部图片")), "{link}: {t}");
+        assert!(t.contains("加载图片"), "{link}: {t}");
     }
     // Web addresses, devices and streams are never opened, and need no strip.
     for link in ["https://server/pic.png", "\\\\.\\pipe\\x", "pic.png:stream", "file:///nowhere/pic.png"] {
@@ -163,7 +163,7 @@ fn trusted_servers_and_load_pictures_reach_the_link() {
     // Not trusted: the strip, then Load pictures and Load anyway open it again with fs07 allowed.
     let mut doc = open(&dir, text);
     let vp = Viewport::new(900, 600);
-    for label in ["Load pictures", "Load anyway"] {
+    for label in ["加载图片", "仍要加载"] {
         let f = doc.view(&vp, &FixedMeasure);
         let (r, _, _) = find(&f, label);
         doc.click(&vp, &FixedMeasure, r.x + r.w / 2, r.y + r.h / 2);
@@ -199,4 +199,47 @@ fn header_sizes_of_common_picture_types() {
     let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0, 0, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0x00, 0x02, 0x00, 0x03];
     assert_eq!(qlite::documents::codec::picture::header_size(&jpeg), Some((512, 256)));
     assert_eq!(qlite::documents::codec::picture::header_size(b"nope"), None);
+}
+
+#[test]
+fn large_markdown_over_default_budget_offers_show_all_and_preserves_document() {
+    let dir = TempDir::new("md-large-budget");
+    // ~2.6M ASCII chars (< 4 MiB MAX_BYTES, > 2.5M default Markdown budget), ending in a table.
+    let mut big = String::with_capacity(2_650_000);
+    big.push_str("# 大文档总标题\n\n## 第一节\n\n");
+    let chunk = "abcdefghij".repeat(250); // 2,500 chars per paragraph
+    for _ in 0..999 {
+        big.push_str(&chunk);
+        big.push_str("\n\n");
+    }
+    // Now at ~2,497,500 chars; enter a Markdown table that crosses the 2,500,000 budget mid-cell.
+    big.push_str("## 压测数据表\n\n| 列一 | 列二 |\n|---|---|\n| 行1 | 值1 |\n| 关窗 2 ");
+    big.push_str(&"x".repeat(5_000));
+    big.push_str(" | 尾部 |\n\n## 结尾章节\n\nTAIL_END_MARKER\n");
+
+    let mut doc = open(&dir, &big);
+    assert_eq!(doc.kind(), "markdown");
+    assert!(doc.capped(), "2.6M char markdown must cap at default 2.5M budget");
+    assert!(doc.show_all().is_some(), "capped markdown must offer Show all");
+    let outline_titles: Vec<String> = doc.outline().into_iter().map(|o| o.title).collect();
+    assert!(outline_titles.iter().any(|t| t == "大文档总标题"), "{outline_titles:?}");
+    assert!(outline_titles.iter().any(|t| t == "第一节"), "{outline_titles:?}");
+    assert!(outline_titles.iter().any(|t| t == "压测数据表"), "{outline_titles:?}");
+    let top = doc.view(&Viewport::new(900, 800), &FixedMeasure);
+    assert!(top.texts().join(" ").contains("大文档总标题"), "root title must remain visible");
+
+    // Opening with show_all=true renders past 2.5M chars and keeps show_all across theme switches.
+    let all_ctx = OpenContext { show_all: true, ..OpenContext::default() };
+    let mut full = open_with(&dir, &big, &all_ctx);
+    assert_eq!(full.kind(), "markdown");
+    assert!(!full.capped(), "show_all=true lifts the 2.5M cap");
+    assert!(full.show_all().is_none());
+    let full_titles: Vec<String> = full.outline().into_iter().map(|o| o.title).collect();
+    assert!(full_titles.iter().any(|t| t == "结尾章节"), "{full_titles:?}");
+
+    qlite::documents::theme::set_dark(true);
+    let _ = full.view(&Viewport::new(900, 800), &FixedMeasure);
+    qlite::documents::theme::set_dark(false);
+    assert!(!full.capped(), "theme reparse must preserve show_all budget");
+    assert!(full.outline().iter().any(|o| o.title == "结尾章节"));
 }

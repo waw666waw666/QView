@@ -92,6 +92,7 @@ impl<P: PictureSource> FlowDocument<P> {
         let mut flowed = reparse(&self.pictures, &pal);
         if let Some(f) = flowed.as_mut() {
             self.capped = f.capped;
+            self.offer = f.offer;
             if let (Some(filter_on), Some(states)) = (self.md_filter_ai, saved_think) {
                 super::restore_think_states(&mut f.blocks, &states, !filter_on);
             }

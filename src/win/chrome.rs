@@ -34,6 +34,7 @@ pub enum CursorKind {
 pub enum HitZone {
     SysBtn(usize),
     Brick(String),
+    BackBtn,
     MoreBtn,
     SettingsBtn,
     MoreItem(usize),
@@ -48,6 +49,7 @@ pub enum ChromeAction {
     Minimize,
     ToggleMaximize,
     Close,
+    GoBack,
     Brick(String),
     OpenSettings,
     JumpOutline(usize),
@@ -67,6 +69,7 @@ pub struct ChromeContext<'a> {
     pub meta: &'a str,
     pub file_icon: FileIconKind,
     pub doc_kind: &'a str,
+    pub subview_trail: Vec<String>,
     pub view_key: Option<&'static str>,
     pub view_mode: ViewMode,
     pub pinned: bool,
@@ -238,11 +241,16 @@ impl ChromeState {
         }
     }
 
-    pub fn reset_for_document(&mut self) {
-        self.toc_scroll = 0;
+    /// Clears all transient UI overlays and per-document scroll state (toast, overflow menu,
+    /// hover, pending/visible tooltip, outline scroll, flash highlight) on file switch/reload/back.
+    pub fn reset_transient(&mut self) {
+        self.toast = None;
         self.more_open = false;
+        self.hover_hit = None;
         self.tooltip = None;
         self.tooltip_ready = false;
+        self.toc_scroll = 0;
+        self.toc_max_scroll = 0;
         self.flash_until_ticks = 0;
     }
 
@@ -583,7 +591,8 @@ impl ChromeState {
             match ctx.ui_cfg.toolbar_pos {
                 ToolbarPos::TopLeft => {
                     let mut x = px(8);
-                    let max_tb_x = (right_cursor - px(140)).max(x + btn_h + px(16));
+                    let title_reserve = if ctx.subview_trail.is_empty() { px(140) } else { px(220) };
+                    let max_tb_x = (right_cursor - title_reserve).max(x + btn_h + px(16));
                     let mut drew_brick = false;
                     for b in &outer_bricks {
                         let bw = self.brick_width(b, show_labels, m);
@@ -617,7 +626,7 @@ impl ChromeState {
                     self.draw_more_button(&mut frame, mr, &ui);
                     let sep_x = mr.x - px(6);
                     let mut rx = sep_x - px(5);
-                    let min_title_room = px(180);
+                    let min_title_room = if ctx.subview_trail.is_empty() { px(180) } else { px(240) };
                     let mut drew_brick = false;
                     for b in outer_bricks.iter().rev() {
                         let bw = self.brick_width(b, show_labels, m);
@@ -862,10 +871,11 @@ impl ChromeState {
             }
         }
 
-        // 4. Toolbar bricks, `···` overflow button, and Settings gear.
+        // 4. Subview Back button, toolbar bricks, `···` overflow button, and Settings gear.
         for (r, zone, _, _) in &self.buttons {
             if contains(*r, x, y) {
                 return match zone {
+                    HitZone::BackBtn => ChromeAction::GoBack,
                     HitZone::Brick(id) => ChromeAction::Brick(id.clone()),
                     HitZone::MoreBtn => {
                         self.more_open = !self.more_open;
@@ -1125,7 +1135,7 @@ impl ChromeState {
     }
 
     fn draw_topbar_title(
-        &self,
+        &mut self,
         frame: &mut Frame,
         left_x: i32,
         right_x: i32,
@@ -1135,13 +1145,63 @@ impl ChromeState {
         m: &dyn Measure,
     ) {
         let px = |v: i32| scale_px(v, self.scale);
-        let avail = right_x - left_x;
+        let mut cur_x = left_x;
+        let in_subview = !ctx.subview_trail.is_empty();
+
+        // Native 44px topbar "← 返回" capsule button when viewing a drilled-in folder/archive item.
+        if in_subview && right_x - cur_x >= px(32) {
+            let btn_h = px(28);
+            let btn_y = (topbar_h - btn_h) / 2;
+            let icon_s = px(14);
+            let label = "返回";
+            let label_st = TextStyle::sized(px(12)).colored(ui.text);
+            let label_w = m.text_width(label, &label_st);
+            let full_w = px(8) + icon_s + px(4) + label_w + px(10);
+            let avail_btn = right_x - cur_x;
+            let (btn_w, show_label) = if avail_btn >= full_w {
+                (full_w, true)
+            } else {
+                (btn_h.min(avail_btn), false)
+            };
+            let btn_r = Rect::new(cur_x, btn_y, btn_w, btn_h);
+            let hovered = self.hover_hit == Some(HitZone::BackBtn);
+            let fill = if hovered { ui.surface_hover } else { ui.surface };
+            ui_icons::rounded_box(
+                frame,
+                btn_r,
+                px(7) as f32,
+                Some(fill),
+                Some((ui.border_strong, 1.0, Dash::Solid)),
+            );
+
+            let stroke = (1.45 * self.scale).max(1.2);
+            if show_label {
+                let ir = Rect::new(btn_r.x + px(8), btn_r.y + (btn_r.h - icon_s) / 2, icon_s, icon_s);
+                ui_icons::draw(frame, ir, UiIcon::Back, ui.text, stroke);
+                let lh = m.line_height(&label_st);
+                let tx = ir.right() + px(4);
+                let ty = btn_r.y + (btn_r.h - lh) / 2;
+                frame.text(Rect::new(tx, ty, (btn_r.right() - tx - px(4)).max(0), lh), label, label_st);
+            } else {
+                let ir = Rect::new(btn_r.x + (btn_r.w - icon_s) / 2, btn_r.y + (btn_r.h - icon_s) / 2, icon_s, icon_s);
+                ui_icons::draw(frame, ir, UiIcon::Back, ui.text, stroke);
+            }
+
+            self.buttons.push((btn_r, HitZone::BackBtn, "返回上一级".into(), "Backspace".into()));
+            cur_x = btn_r.right() + px(10);
+        }
+
+        let avail = right_x - cur_x;
         if avail < px(32) {
             return;
         }
+        let icon_kind = match ctx.subview_trail.last() {
+            Some(last) => FileIconKind::for_entry(last, ctx.doc_kind == "folder"),
+            None => ctx.file_icon,
+        };
         let icon_s = px(18);
-        let icon_r = Rect::new(left_x, (topbar_h - icon_s) / 2, icon_s, icon_s);
-        file_icons::draw(frame, icon_r, ctx.file_icon, ui.dark);
+        let icon_r = Rect::new(cur_x, (topbar_h - icon_s) / 2, icon_s, icon_s);
+        file_icons::draw(frame, icon_r, icon_kind, ui.dark);
 
         let text_x = icon_r.right() + px(8);
         let text_avail = (right_x - text_x).max(0);
@@ -1154,28 +1214,131 @@ impl ChromeState {
 
         let meta_gap = px(10);
         let meta_w = if ctx.meta.is_empty() { 0 } else { m.text_width(ctx.meta, &meta_style) };
-        let full_title_w = m.text_width(ctx.title, &title_style);
 
-        let show_meta = !ctx.meta.is_empty() && text_avail > px(150);
-        let title_max_w = if show_meta {
-            if full_title_w + meta_gap + meta_w <= text_avail {
-                full_title_w
+        if !in_subview {
+            let full_title_w = m.text_width(ctx.title, &title_style);
+
+            let show_meta = !ctx.meta.is_empty() && text_avail > px(150);
+            let title_max_w = if show_meta {
+                if full_title_w + meta_gap + meta_w <= text_avail {
+                    full_title_w
+                } else {
+                    let reserve = (meta_w + meta_gap).min(text_avail / 2);
+                    (text_avail - reserve).max(px(64))
+                }
+            } else {
+                text_avail
+            };
+
+            let shown_title = truncate_text(ctx.title, title_max_w, &title_style, m);
+            let shown_title_w = m.text_width(&shown_title, &title_style).min(title_max_w);
+            let title_lh = m.line_height(&title_style);
+            let title_y = (topbar_h - title_lh) / 2;
+            frame.text(Rect::new(text_x, title_y, shown_title_w + px(2), title_lh), shown_title, title_style);
+
+            if show_meta {
+                let mx = text_x + shown_title_w + meta_gap;
+                let meta_avail = (right_x - mx).max(0);
+                if meta_avail > px(36) {
+                    let shown_meta = truncate_text(ctx.meta, meta_avail, &meta_style, m);
+                    let meta_lh = m.line_height(&meta_style);
+                    let meta_y = (topbar_h - meta_lh) / 2;
+                    frame.text(Rect::new(mx, meta_y, meta_avail, meta_lh), shown_meta, meta_style);
+                }
+            }
+            return;
+        }
+
+        // Breadcrumb title: muted `outer / intermediate / ` prefix + bold current leaf filename.
+        let mut trail_parts: Vec<&str> = Vec::new();
+        for seg in &ctx.subview_trail {
+            for part in seg.split(['/', '\\']) {
+                if !part.is_empty() {
+                    trail_parts.push(part);
+                }
+            }
+        }
+        let Some(&leaf) = trail_parts.last() else {
+            return;
+        };
+        let mut prefix_parts: Vec<&str> = Vec::with_capacity(trail_parts.len());
+        if !ctx.title.is_empty() {
+            prefix_parts.push(ctx.title);
+        }
+        if trail_parts.len() > 1 {
+            prefix_parts.extend_from_slice(&trail_parts[..trail_parts.len() - 1]);
+        }
+
+        let prefix_style = TextStyle::sized(px(13)).colored(ui.text_muted);
+        let leaf_w = m.text_width(leaf, &title_style);
+        let ell_prefix = "… / ";
+        let ell_prefix_w = m.text_width(ell_prefix, &prefix_style);
+        let full_prefix = if prefix_parts.is_empty() {
+            String::new()
+        } else {
+            format!("{} / ", prefix_parts.join(" / "))
+        };
+        let full_crumb_w = if full_prefix.is_empty() {
+            leaf_w
+        } else {
+            m.text_width(&full_prefix, &prefix_style) + leaf_w
+        };
+
+        let show_meta = !ctx.meta.is_empty()
+            && text_avail > px(160)
+            && (full_crumb_w + meta_gap + meta_w <= text_avail
+                || ell_prefix_w + leaf_w + meta_gap + meta_w.min(text_avail / 3) <= text_avail);
+
+        let crumb_budget = if show_meta {
+            if full_crumb_w + meta_gap + meta_w <= text_avail {
+                full_crumb_w
             } else {
                 let reserve = (meta_w + meta_gap).min(text_avail / 2);
-                (text_avail - reserve).max(px(64))
+                (text_avail - reserve).max(ell_prefix_w + leaf_w).min(text_avail)
             }
         } else {
             text_avail
         };
 
-        let shown_title = truncate_text(ctx.title, title_max_w, &title_style, m);
-        let shown_title_w = m.text_width(&shown_title, &title_style).min(title_max_w);
+        let mut chosen_prefix = String::new();
+        if !prefix_parts.is_empty() && leaf_w < crumb_budget {
+            if m.text_width(&full_prefix, &prefix_style) + leaf_w <= crumb_budget {
+                chosen_prefix = full_prefix;
+            } else {
+                let mut found = false;
+                for skip in 1..prefix_parts.len() {
+                    let cand = format!("… / {} / ", prefix_parts[skip..].join(" / "));
+                    if m.text_width(&cand, &prefix_style) + leaf_w <= crumb_budget {
+                        chosen_prefix = cand;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found && ell_prefix_w + leaf_w <= crumb_budget {
+                    chosen_prefix = ell_prefix.to_string();
+                }
+            }
+        }
+
+        let mut draw_x = text_x;
+        if !chosen_prefix.is_empty() {
+            let pw = m.text_width(&chosen_prefix, &prefix_style);
+            let plh = m.line_height(&prefix_style);
+            let py = (topbar_h - plh) / 2;
+            frame.text(Rect::new(draw_x, py, pw + px(2), plh), chosen_prefix, prefix_style);
+            draw_x += pw;
+        }
+
+        let leaf_avail = (text_x + crumb_budget - draw_x).max(0);
+        let shown_leaf = truncate_text(leaf, leaf_avail, &title_style, m);
+        let shown_leaf_w = m.text_width(&shown_leaf, &title_style).min(leaf_avail);
         let title_lh = m.line_height(&title_style);
         let title_y = (topbar_h - title_lh) / 2;
-        frame.text(Rect::new(text_x, title_y, shown_title_w + px(2), title_lh), shown_title, title_style);
+        frame.text(Rect::new(draw_x, title_y, shown_leaf_w + px(2), title_lh), shown_leaf, title_style);
+        draw_x += shown_leaf_w;
 
         if show_meta {
-            let mx = text_x + shown_title_w + meta_gap;
+            let mx = draw_x + meta_gap;
             let meta_avail = (right_x - mx).max(0);
             if meta_avail > px(36) {
                 let shown_meta = truncate_text(ctx.meta, meta_avail, &meta_style, m);

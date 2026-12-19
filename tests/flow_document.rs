@@ -114,7 +114,7 @@ fn a_document_cut_by_its_budget_says_so() {
     let texts = f.texts();
     assert!(texts.iter().any(|t| t.contains("A long fir")), "{texts:?}");
     assert!(!texts.iter().any(|t| t.contains("paragraph")), "{texts:?}");
-    assert!(texts.last().unwrap().contains("Only the first part"), "{texts:?}");
+    assert!(texts.last().unwrap().contains("仅显示文档前部内容"), "{texts:?}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -147,7 +147,7 @@ fn rtf_stops_at_the_budget_with_the_note() {
     assert_eq!(d.kind(), "rtf");
     assert!(d.capped());
     let texts = last_texts(&mut d);
-    assert!(texts.last().unwrap().contains("Only the first part"), "{texts:?}");
+    assert!(texts.last().unwrap().contains("仅显示文档前部内容"), "{texts:?}");
     assert!(!texts.iter().any(|t| t.contains("THE END")));
 }
 
@@ -166,7 +166,7 @@ fn plain_email_bodies_have_their_own_budget() {
     let body = many_words(1000).join("\n");
     let blocks = documents::mail::html::text_blocks(&body);
     let Some(Block::Para(last)) = blocks.last() else { panic!("paragraphs") };
-    assert!(matches!(&last.inlines[0], Inline::Text(t, _) if t.starts_with("Only the first part")));
+    assert!(matches!(&last.inlines[0], Inline::Text(t, _) if t.starts_with("仅显示文档前部内容")));
     assert!(blocks.len() < 1_200_000 / 1000 + 1, "reading stopped at the budget");
 }
 
@@ -175,5 +175,5 @@ fn html_email_bodies_have_their_own_budget() {
     let html: String = many_words(1000).iter().map(|l| format!("<p>{l}</p>")).collect::<String>() + "<p>THE END</p>";
     let parsed = documents::mail::html::blocks(&html, &mut |_| None);
     let Some(Block::Para(last)) = parsed.blocks.last() else { panic!("paragraphs") };
-    assert!(matches!(&last.inlines[0], Inline::Text(t, _) if t.starts_with("Only the first part")));
+    assert!(matches!(&last.inlines[0], Inline::Text(t, _) if t.starts_with("仅显示文档前部内容")));
 }

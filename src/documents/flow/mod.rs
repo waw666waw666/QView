@@ -21,13 +21,50 @@ pub use document::{FlowDocument, NoPictures, PictureSource};
 
 pub use style::{family_for, hex_color, placeholder, RunStyle, DEFAULT_COLOR, DEFAULT_PT};
 
+use std::sync::Arc;
+
+use super::file_icons::rounded_rect_segs;
 use super::outline::OutlineItem;
 use super::pictures::{Picture, Pictures};
 use super::rich::{self, Atom};
-use super::{theme::Palette, Align, Color, Family, Frame, Host, Item, Measure, Rect, Size, Steps, TextStyle, Viewport, Wrapped};
+use super::theme::{self, Palette, Scheme, UiColors};
+use super::ui_icons;
+use super::{Align, Brush, Color, Dash, Family, Frame, Host, Item, Measure, Pen, Rect, Seg, Size, Steps, TextStyle, Vector, Viewport, Wrapped};
 
 /// Table cell padding at 96 dpi.
 const CELL_PAD: i32 = 5;
+
+/// Active theme UI colour tokens matching `pal`'s light/dark polarity.
+pub(crate) fn ui_for(pal: &Palette) -> UiColors {
+    let ui = theme::ui_colors();
+    if ui.dark == pal.dark {
+        ui
+    } else {
+        UiColors::for_scheme(
+            if pal.dark { Scheme::DarkGraphite } else { Scheme::LightClassic },
+            theme::accent(),
+        )
+    }
+}
+
+/// Rounded rectangle path with smooth cubic Bezier arcs on the top-left and top-right
+/// corners and square bottom corners (for code block header strips).
+fn top_rounded_rect_segs(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<Seg> {
+    let r = r.min(w * 0.5).min(h).max(0.0);
+    let k = r * 0.552_284_8;
+    let x1 = x + w;
+    let y1 = y + h;
+    vec![
+        Seg::Move(x + r, y),
+        Seg::Line(x1 - r, y),
+        Seg::Cubic([x1 - r + k, y, x1, y + r - k, x1, y + r]),
+        Seg::Line(x1, y1),
+        Seg::Line(x, y1),
+        Seg::Line(x, y + r),
+        Seg::Cubic([x, y + r - k, x + r - k, y, x + r, y]),
+        Seg::Close,
+    ]
+}
 
 // ---------------------------------------------------------------------------------------------
 // The parsed document.
@@ -147,7 +184,7 @@ enum Placed {
     /// omitted when `vp.text_only` is true so copying selects only document content.
     UiText { rect: Rect, text: String, style: TextStyle },
     /// Clickable copy pill on a [`Block::CodeBox`] header.
-    CopyButton { rect: Rect, id: usize, bg: Color, border: Color, style: TextStyle },
+    CopyButton { rect: Rect, id: usize, style: TextStyle },
     Picture { rect: Rect, key: String },
     Placeholder { rect: Rect, label: &'static str },
 }
@@ -352,25 +389,27 @@ impl Flow<'_> {
     ) -> i32 {
         let id = self.next_code_id;
         self.next_code_id += 1;
+        let ui = ui_for(self.pal);
         let bw = self.px(1).max(1);
-        let header_h = self.px(28).max(18);
+        let header_h = self.px(32).max(20);
         let pad_x = self.px(12).max(4);
         let pad_y = self.px(10).max(4);
 
-        let lang_text = if lang.is_empty() { "代码" } else { lang };
-        let lang_style = TextStyle { size: self.px(11).max(8), family: Family::Sans, bold: true, color: muted, ..TextStyle::default() };
-        let lang_lh = self.m.line_height(&lang_style);
-        let lang_w = self.m.text_width(lang_text, &lang_style);
-        let lang_rect = Rect::new(x + pad_x, y + bw + ((header_h - lang_lh) / 2).max(0), lang_w, lang_lh);
-
-        let btn_style = TextStyle { size: self.px(11).max(8), family: Family::Sans, color: muted, align: Align::Center, ..TextStyle::default() };
+        let btn_style = TextStyle { size: self.px(11).max(8), family: Family::Sans, color: ui.text_2, align: Align::Center, ..TextStyle::default() };
         let btn_tw = self.m.text_width("已复制", &btn_style).max(self.m.text_width("复制", &btn_style));
-        let btn_w = btn_tw + self.px(16);
-        let btn_h = self.px(20).max(self.m.line_height(&btn_style) + self.px(4)).min((header_h - 2).max(1));
+        let btn_w = btn_tw + self.px(18);
+        let btn_h = self.px(22).max(self.m.line_height(&btn_style) + self.px(4)).min((header_h - 4).max(1));
         let btn_x = (x + width - pad_x - btn_w).max(x + bw + 2);
         let btn_y = y + bw + ((header_h - btn_h) / 2).max(0);
         let btn_rect = Rect::new(btn_x, btn_y, btn_w, btn_h);
         self.hits.push(HitTarget::CopyCode { rect: btn_rect, raw: raw.to_string(), id });
+
+        let lang_text = if lang.is_empty() { "代码" } else { lang };
+        let lang_style = TextStyle { size: self.px(11).max(8), family: Family::Sans, bold: true, color: muted, ..TextStyle::default() };
+        let lang_lh = self.m.line_height(&lang_style);
+        let lang_max_w = (btn_x - (x + pad_x) - self.px(8)).max(1);
+        let lang_w = self.m.text_width(lang_text, &lang_style).min(lang_max_w);
+        let lang_rect = Rect::new(x + pad_x, y + bw + ((header_h - lang_lh) / 2).max(0), lang_w, lang_lh);
 
         let body_top = y + bw + header_h + bw;
         let code_x = x + pad_x;
@@ -456,17 +495,57 @@ impl Flow<'_> {
         }
 
         let total_h = (cy + pad_y + bw - y).max(header_h + 2 * bw);
-        let inner_w = (width - 2 * bw).max(1);
-        let inner_h = (total_h - 2 * bw).max(1);
-        // Outer border and body fill.
-        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, y, width, total_h), color: border }));
-        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x + bw, y + bw, inner_w, inner_h), color: bg }));
-        // Header strip and divider.
-        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x + bw, y + bw, inner_w, header_h), color: header_bg }));
-        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x + bw, y + bw + header_h, inner_w, bw), color: border }));
-        // Header language label and copy pill.
+        let stroke = (1.0 * self.factor).max(1.0);
+        let inset = stroke * 0.5;
+        let radius = 8.0 * self.factor;
+        let card_rect = Rect::new(x, y, width, total_h);
+        let cw = (width as f32 - stroke).max(1.0);
+        let ch = (total_h as f32 - stroke).max(1.0);
+        // Smooth rounded card body fill.
+        self.out.push(Placed::Item(Item::Shape {
+            rect: card_rect,
+            shape: Arc::new(Vector {
+                segs: rounded_rect_segs(inset, inset, cw, ch, radius),
+                fill: Some(Brush::Solid(bg)),
+                pen: None,
+            }),
+        }));
+        // Top-rounded language header strip.
+        let header_strip_h = (bw + header_h).min(total_h);
+        let hh = (header_strip_h as f32 - inset).max(1.0);
+        self.out.push(Placed::Item(Item::Shape {
+            rect: Rect::new(x, y, width, header_strip_h),
+            shape: Arc::new(Vector {
+                segs: top_rounded_rect_segs(inset, inset, cw, hh, radius),
+                fill: Some(Brush::Solid(header_bg)),
+                pen: None,
+            }),
+        }));
+        // Subtle hairline divider between header and code body.
+        let div_y = y + bw + header_h;
+        if div_y < y + total_h - bw {
+            let div_cy = stroke * 0.5;
+            self.out.push(Placed::Item(Item::Shape {
+                rect: Rect::new(x, div_y, width, bw),
+                shape: Arc::new(Vector {
+                    segs: vec![Seg::Move(inset, div_cy), Seg::Line(inset + cw, div_cy)],
+                    fill: None,
+                    pen: Some(Pen { color: ui.border, width: stroke, dash: Dash::Solid }),
+                }),
+            }));
+        }
+        // Crisp anti-aliased outer rounded border wrapping both header and body.
+        self.out.push(Placed::Item(Item::Shape {
+            rect: card_rect,
+            shape: Arc::new(Vector {
+                segs: rounded_rect_segs(inset, inset, cw, ch, radius),
+                fill: None,
+                pen: Some(Pen { color: border, width: stroke, dash: Dash::Solid }),
+            }),
+        }));
+        // Header language label and copy capsule pill.
         self.out.push(Placed::UiText { rect: lang_rect, text: lang_text.to_string(), style: lang_style });
-        self.out.push(Placed::CopyButton { rect: btn_rect, id, bg: self.pal.paper, border, style: btn_style });
+        self.out.push(Placed::CopyButton { rect: btn_rect, id, style: btn_style });
         self.out.extend(code_items);
         y + total_h + self.px(12)
     }
@@ -474,57 +553,86 @@ impl Flow<'_> {
     fn think_box(&mut self, summary: &str, body: &[Block], expanded: bool, x: i32, y: i32, width: i32) -> i32 {
         let id = self.next_think_id;
         self.next_think_id += 1;
+        let ui = ui_for(self.pal);
         let bw = self.px(1).max(1);
         let bar_w = self.px(3).max(2);
-        let header_h = self.px(32).max(22);
+        let bar_inset_x = self.px(8).max(4);
+        let bar_inset_y = self.px(7).max(3);
+        let header_h = self.px(34).max(22);
         let pad_x = self.px(12).max(4);
+        let content_x = x + bar_inset_x + bar_w + self.px(10).max(4);
         let header_rect = Rect::new(x, y, width, header_h);
         self.hits.push(HitTarget::ToggleThink { rect: header_rect, id });
 
         let arrow = if expanded { "\u{25BE}" } else { "\u{25B8}" };
         let title = format!("{arrow} {summary}");
         let hint = if expanded { "收起" } else { "展开" };
-        let title_style = TextStyle { size: self.px(12).max(9), family: Family::Sans, bold: true, color: self.pal.muted, ..TextStyle::default() };
-        let hint_style = TextStyle { size: self.px(11).max(8), family: Family::Sans, color: self.pal.soft, align: Align::Right, ..TextStyle::default() };
+        let title_col = if expanded { ui.text_2 } else { ui.text_muted };
+        let title_style = TextStyle { size: self.px(12).max(9), family: Family::Sans, bold: true, color: title_col, ..TextStyle::default() };
+        let hint_style = TextStyle { size: self.px(11).max(8), family: Family::Sans, color: ui.text_muted, align: Align::Right, ..TextStyle::default() };
         let hint_lh = self.m.line_height(&hint_style);
         let hint_w = self.m.text_width(hint, &hint_style) + self.px(4);
-        let hint_rect = Rect::new((x + width - pad_x - hint_w).max(x + bar_w + pad_x), y + ((header_h - hint_lh) / 2).max(0), hint_w, hint_lh);
+        let hint_rect = Rect::new((x + width - pad_x - hint_w).max(content_x), y + ((header_h - hint_lh) / 2).max(0), hint_w, hint_lh);
 
         let title_lh = self.m.line_height(&title_style);
-        let title_x = x + bar_w + pad_x;
-        let title_w = (hint_rect.x - title_x - self.px(8)).max(1);
-        let title_rect = Rect::new(title_x, y + ((header_h - title_lh) / 2).max(0), title_w, title_lh);
+        let title_w = (hint_rect.x - content_x - self.px(8)).max(1);
+        let title_rect = Rect::new(content_x, y + ((header_h - title_lh) / 2).max(0), title_w, title_lh);
 
         let mark = self.out.len();
         let total_h = if expanded {
             let body_pad_y = self.px(8).max(4);
-            let inner_x = x + bar_w + pad_x;
-            let inner_w = (width - bar_w - 2 * pad_x).max(1);
+            let inner_w = (x + width - pad_x - content_x).max(1);
             let body_start = y + header_h + bw + body_pad_y;
-            let body_end = self.blocks(body, inner_x, body_start, inner_w);
+            let body_end = self.blocks(body, content_x, body_start, inner_w);
             (body_end + body_pad_y + bw - y).max(header_h + bw)
         } else {
             header_h
         };
         let body_items: Vec<Placed> = self.out.drain(mark..).collect();
 
-        // Card border, subtle panel fill, and left accent bar.
-        let inner_w = (width - 2 * bw).max(1);
-        let inner_h = (total_h - 2 * bw).max(1);
-        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, y, width, total_h), color: self.pal.rule }));
-        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x + bw, y + bw, inner_w, inner_h), color: self.pal.panel }));
-        let bar_col = if self.pal.dark {
-            if expanded { self.pal.freeze } else { self.pal.border }
-        } else if expanded {
-            self.pal.accent
-        } else {
-            self.pal.muted
-        };
-        self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, y, bar_w, total_h), color: bar_col }));
+        // Rounded card container with subtle themed surface fill and crisp border.
+        let stroke = (1.0 * self.factor).max(1.0);
+        let inset = stroke * 0.5;
+        let radius = 8.0 * self.factor;
+        let card_rect = Rect::new(x, y, width, total_h);
+        let cw = (width as f32 - stroke).max(1.0);
+        let ch = (total_h as f32 - stroke).max(1.0);
+        self.out.push(Placed::Item(Item::Shape {
+            rect: card_rect,
+            shape: Arc::new(Vector {
+                segs: rounded_rect_segs(inset, inset, cw, ch, radius),
+                fill: Some(Brush::Solid(ui.quote_bg)),
+                pen: Some(Pen { color: ui.border_strong, width: stroke, dash: Dash::Solid }),
+            }),
+        }));
+        // Left rounded accent pill bar.
+        let bar_col = if expanded { ui.accent } else { ui.text_muted };
+        let bar_h = (total_h - 2 * bar_inset_y).max(bar_w);
+        let bar_y = y + ((total_h - bar_h) / 2).max(0);
+        let bar_rect = Rect::new(x + bar_inset_x, bar_y, bar_w, bar_h);
+        self.out.push(Placed::Item(Item::Shape {
+            rect: bar_rect,
+            shape: Arc::new(Vector {
+                segs: rounded_rect_segs(0.0, 0.0, bar_w as f32, bar_h as f32, bar_w as f32 * 0.5),
+                fill: Some(Brush::Solid(bar_col)),
+                pen: None,
+            }),
+        }));
+        if expanded {
+            let div_w = (x + width - pad_x - content_x).max(1);
+            let div_cy = stroke * 0.5;
+            self.out.push(Placed::Item(Item::Shape {
+                rect: Rect::new(content_x, y + header_h, div_w, bw),
+                shape: Arc::new(Vector {
+                    segs: vec![Seg::Move(0.0, div_cy), Seg::Line(div_w as f32, div_cy)],
+                    fill: None,
+                    pen: Some(Pen { color: ui.border, width: stroke, dash: Dash::Solid }),
+                }),
+            }));
+        }
         self.out.push(Placed::Item(Item::Text { rect: title_rect, text: title, style: title_style }));
         self.out.push(Placed::UiText { rect: hint_rect, text: hint.to_string(), style: hint_style });
         if expanded {
-            self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x + bar_w, y + header_h, (width - bar_w - bw).max(1), bw), color: self.pal.rule }));
             self.out.extend(body_items);
         }
         y + total_h + self.px(10)
@@ -1064,17 +1172,23 @@ impl FlowView {
                 Placed::UiText { rect, text, style } => {
                     f.items.push(Item::Text { rect: shift(*rect), text: text.clone(), style: *style });
                 }
-                Placed::CopyButton { rect, id, bg, border, style } => {
+                Placed::CopyButton { rect, id, style } => {
                     let r = shift(*rect);
-                    let b = vp.px(1);
-                    f.fill(r, *border);
-                    if r.w > 2 * b && r.h > 2 * b {
-                        f.fill(Rect::new(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b), *bg);
-                    }
-                    let label = if *copied_code == Some(*id) { "已复制" } else { "复制" };
-                    let lh = m.line_height(style);
+                    let ui = ui_for(pal);
+                    let copied = *copied_code == Some(*id);
+                    let stroke = (1.0 * vp.factor()).max(1.0);
+                    let radius = r.h as f32 * 0.5;
+                    let (pill_bg, pill_border, text_color) = if copied {
+                        (ui.accent_soft, ui.accent, ui.accent)
+                    } else {
+                        (ui.popover_bg, ui.border_strong, ui.text_2)
+                    };
+                    ui_icons::rounded_box(&mut f, r, radius, Some(pill_bg), Some((pill_border, stroke, Dash::Solid)));
+                    let label = if copied { "已复制" } else { "复制" };
+                    let text_style = TextStyle { color: text_color, ..*style };
+                    let lh = m.line_height(&text_style);
                     let ty = r.y + ((r.h - lh) / 2).max(0);
-                    f.text(Rect::new(r.x, ty, r.w, lh.min(r.h)), label, *style);
+                    f.text(Rect::new(r.x, ty, r.w, lh.min(r.h)), label, text_style);
                 }
                 Placed::Picture { rect, key } => {
                     let size = Size { width: rect.w, height: rect.h };
@@ -1213,5 +1327,41 @@ mod tests {
         let f_text = view.view(&vp.text(), &FixedMeasure, &mut |_| None);
         assert!(!f_text.texts().contains(&"已复制") && !f_text.texts().contains(&"rust"));
         assert!(f_text.texts().concat().contains("fn main() {}"));
+    }
+
+    #[test]
+    fn code_box_and_think_box_render_smooth_rounded_vector_cards() {
+        let blocks = vec![
+            Block::CodeBox {
+                lang: "rust".into(),
+                raw: "let a = 1;".into(),
+                lines: vec![vec![("let a = 1;".into(), Palette::LIGHT.text)]],
+                bg: Palette::LIGHT.code_bg,
+                border: Palette::LIGHT.rule,
+                header_bg: Palette::LIGHT.header,
+                muted: Palette::LIGHT.muted,
+            },
+            Block::ThinkBox {
+                summary: "思考过程（6 字）".into(),
+                body: vec![Block::Para(Para {
+                    inlines: vec![Inline::Text("内部推理正文".into(), RunStyle::default())],
+                    ..Para::default()
+                })],
+                expanded: true,
+            },
+        ];
+        let mut view = FlowView::new(blocks, Palette::LIGHT, 28, 20, TEST_HOST);
+        let f = view.view(&Viewport::new(800, 600), &FixedMeasure, &mut |_| None);
+        let rounded_shapes = f
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Shape { shape, .. } if shape.segs.iter().any(|s| matches!(s, Seg::Cubic(_)))))
+            .count();
+        // CodeBox (body fill + top-rounded header + outer stroke + copy pill) + ThinkBox (card + left accent pill) >= 6.
+        assert!(rounded_shapes >= 6, "expected rounded cubic vector shapes, found {rounded_shapes}");
+        assert!(
+            !f.items.iter().any(|i| matches!(i, Item::Fill { .. })),
+            "CodeBox and ThinkBox chrome should use smooth vector shapes instead of sharp Item::Fill blocks"
+        );
     }
 }

@@ -52,7 +52,7 @@ fn a_huge_folder_shows_500_entries_and_n_more() {
 
     let end = vp.scrolled(0, i32::MAX).clamped(frame.extent);
     let t = texts(&mut doc, end);
-    assert_eq!(t[t.len() - 2..], ["and 703 more", "Show all"], "{t:?}");
+    assert_eq!(t[t.len() - 2..], ["另外还有 703 项", "显示全部"], "{t:?}");
 
     let all = texts(&mut doc, Viewport::new(600, 1_000_000));
     let names: Vec<&String> = all.iter().filter(|s| s.ends_with(".txt")).collect();
@@ -78,7 +78,7 @@ fn the_first_view_of_a_huge_folder_reads_only_the_first_500_entries() {
     assert!(t.iter().any(|s| s == "f0000499"), "{t:?}");
     assert!(!t.iter().any(|s| s == "f0000500"), "{t:?}");
     let last = t.last().unwrap();
-    assert!(last.starts_with("and ") && last.ends_with("+ more"), "still counting: {t:?}");
+    assert!(last.starts_with("另外还有 ") && last.ends_with("+ 项"), "still counting: {t:?}");
 }
 
 #[test]
@@ -91,12 +91,12 @@ fn a_folder_of_exactly_500_has_no_more_line() {
     let extent = doc.view(&Viewport::new(600, 400), &FixedMeasure).extent;
     let t = texts(&mut doc, Viewport::new(600, 400).scrolled(0, i32::MAX).clamped(extent));
     assert_eq!(t.iter().filter(|s| s.as_str() == "f0499").count(), 1, "{t:?}");
-    assert!(!t.iter().any(|s| s.contains("more")), "{t:?}");
+    assert!(!t.iter().any(|s| s.contains("另外还有")), "{t:?}");
 }
 
 #[test]
 fn an_empty_folder_says_so() {
     let dir = TempDir::new("folder-empty");
     let t = texts(&mut open(dir.path()), Viewport::new(600, 400));
-    assert_eq!(t, vec!["This folder is empty"]);
+    assert_eq!(t, vec!["此文件夹为空"]);
 }

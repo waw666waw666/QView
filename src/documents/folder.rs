@@ -20,18 +20,18 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     let entries = list(path)?;
     let p = path.to_path_buf();
     let again: listing::Again = Arc::new(move || list(&p));
-    Ok(listing::new_folder(path.to_path_buf(), entries, "This folder is empty", ctx, Some(again)))
+    Ok(listing::new_folder(path.to_path_buf(), entries, "此文件夹为空", ctx, Some(again)))
 }
 
 /// The folder's entries, in the order the directory gives them.
 fn list(path: &Path) -> Result<Box<dyn listing::Entries>, String> {
-    let entries = super::file_access::list_folder(path).map_err(|e| format!("This folder can't be read: {e}"))?;
+    let entries = super::file_access::list_folder(path).map_err(|e| format!("无法读取此文件夹：{e}"))?;
     Ok(Box::new(Whole(entries.map(|e| Entry { name: e.name, is_dir: e.is_dir, size: e.size, modified: e.modified, local: None }))))
 }
 
 /// A folder listing of `entries`, in the order the directory gives them (no "Show all").
 pub fn from_entries(entries: impl Iterator<Item = Entry> + Send + 'static, ctx: &OpenContext) -> Box<dyn Document> {
-    listing::new(Whole(entries), Cost::Cheap, "folder", "This folder is empty", ctx)
+    listing::new(Whole(entries), Cost::Cheap, "folder", "此文件夹为空", ctx)
 }
 
 #[cfg(test)]
@@ -119,22 +119,49 @@ mod tests {
         let (sx, sy) = spot(&mut doc, &vp, "子目录");
         assert!(doc.click(&vp, &FixedMeasure, sx, sy).is_some());
         assert_eq!(doc.kind(), "folder");
+        assert!(doc.in_subview());
+        assert_eq!(doc.subview_trail(), vec!["子目录"]);
+        assert_eq!(doc.subview_path(), Some(sub.clone()));
         let (dx, dy) = spot(&mut doc, &vp, "deep.txt");
         assert!(doc.clickable_at(&vp, &FixedMeasure, dx, dy));
         assert!(doc.click(&vp, &FixedMeasure, dx, dy).is_some());
         assert_eq!(doc.kind(), "text");
+        assert_eq!(doc.subview_trail(), vec!["子目录", "deep.txt"]);
+        assert_eq!(doc.subview_path(), Some(deep.clone()));
 
         // First Back returns to subfolder (not all the way to root).
         let (bx, by) = spot(&mut doc, &vp, BACK);
         assert!(doc.click(&vp, &FixedMeasure, bx, by).is_some());
         assert_eq!(doc.kind(), "folder");
+        assert_eq!(doc.subview_trail(), vec!["子目录"]);
+        assert_eq!(doc.subview_path(), Some(sub.clone()));
         assert!(doc.view(&vp, &FixedMeasure).texts().contains(&"deep.txt"));
 
         // Second Back returns to root folder.
         let (bx, by) = spot(&mut doc, &vp, BACK);
         assert!(doc.click(&vp, &FixedMeasure, bx, by).is_some());
         assert_eq!(doc.kind(), "folder");
+        assert!(!doc.in_subview());
+        assert!(doc.subview_trail().is_empty());
+        assert_eq!(doc.subview_path(), None);
         assert!(doc.view(&vp, &FixedMeasure).texts().contains(&"数据清单.txt"));
+
+        // Modern chrome mode: suppresses inline Back button, clicks at top don't intercept, go_back() pops one level.
+        let (sx, sy) = spot(&mut doc, &vp, "子目录");
+        assert!(doc.click(&vp, &FixedMeasure, sx, sy).is_some());
+        let (dx, dy) = spot(&mut doc, &vp, "deep.txt");
+        assert!(doc.click(&vp, &FixedMeasure, dx, dy).is_some());
+        super::listing::set_show_back_button(false);
+        let f = doc.view(&vp, &FixedMeasure);
+        assert!(!f.texts().contains(&BACK), "no inline Back pill when modern topbar owns navigation");
+        assert!(!doc.clickable_at(&vp, &FixedMeasure, vp.width / 2, 16));
+        assert!(doc.click(&vp, &FixedMeasure, vp.width / 2, 16).is_none());
+        assert!(doc.go_back().is_some());
+        assert_eq!(doc.subview_trail(), vec!["子目录"]);
+        assert!(doc.go_back().is_some());
+        assert!(!doc.in_subview());
+        assert!(doc.go_back().is_none());
+        super::listing::set_show_back_button(true);
 
         // Dropping the document never removes any real disk files.
         drop(doc);

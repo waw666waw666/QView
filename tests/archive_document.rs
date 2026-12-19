@@ -123,7 +123,7 @@ fn show_all(doc: &mut Box<dyn Document>) -> bool {
     let vp = Viewport::new(600, 100_000);
     let f = doc.view(&vp, &FixedMeasure);
     let link = f.items.iter().find_map(|i| match i {
-        documents::Item::Text { rect, text, .. } if text == "Show all" => Some(*rect),
+        documents::Item::Text { rect, text, .. } if text == "显示全部" => Some(*rect),
         _ => None,
     });
     link.is_some_and(|r| doc.click(&vp, &FixedMeasure, r.x + 2, r.y + 2).is_some())
@@ -145,14 +145,14 @@ fn a_tar_with_many_files_shows_500_and_the_rest_on_show_all() {
         let mut doc = open(&p);
         let t = texts(&mut doc);
         assert_eq!(t.iter().filter(|s| s.ends_with(".txt")).count(), 500, "{p:?}");
-        assert_eq!(t.last().map(String::as_str), Some("Show all"), "{p:?}");
-        assert!(has(&t, "and more"), "{p:?}");
-        assert!(t[0].starts_with("500+ files"), "{p:?}: {}", t[0]);
+        assert_eq!(t.last().map(String::as_str), Some("显示全部"), "{p:?}");
+        assert!(has(&t, "另外还有更多项"), "{p:?}");
+        assert!(t[0].starts_with("500+ 个文件"), "{p:?}: {}", t[0]);
         assert!(show_all(&mut doc), "{p:?}");
         let t = texts(&mut doc);
         assert_eq!(t.iter().filter(|s| s.ends_with(".txt")).count(), 1203, "{p:?}");
-        assert!(t[0].starts_with("1203 files"), "{p:?}: {}", t[0]);
-        assert!(!has(&t, "Show all"), "{p:?}");
+        assert!(t[0].starts_with("1203 个文件"), "{p:?}: {}", t[0]);
+        assert!(!has(&t, "显示全部"), "{p:?}");
     }
 }
 
@@ -273,7 +273,7 @@ fn a_tgz_cut_short_lists_what_it_has_and_says_the_rest_is_damaged() {
     e.finish().unwrap();
     let t = texts(&mut open(&p));
     assert!(has(&t, "a.txt"), "{t:?}");
-    assert_eq!(t.last().map(String::as_str), Some("The rest of this archive is damaged"), "{t:?}");
+    assert_eq!(t.last().map(String::as_str), Some("压缩包剩余部分已损坏"), "{t:?}");
 }
 
 #[test]
@@ -284,7 +284,7 @@ fn a_tar_without_end_blocks_is_complete() {
     let p = dir.join("x.tar");
     std::fs::write(&p, tar).unwrap();
     let t = texts(&mut open(&p));
-    assert_eq!(t.iter().filter(|s| s.contains("damaged")).count(), 0, "{t:?}");
+    assert_eq!(t.iter().filter(|s| s.contains("损坏")).count(), 0, "{t:?}");
     assert!(has(&t, "a.txt"), "{t:?}");
 }
 
@@ -523,7 +523,7 @@ fn a_truncated_rar_lists_what_it_has() {
     let mut doc = open(&p);
     let t = texts(&mut doc);
     assert!(has(&t, "a.txt") && !has(&t, "b.txt"), "{t:?}");
-    assert_eq!(t.last().map(String::as_str), Some("The rest of this archive is damaged"), "{t:?}");
+    assert_eq!(t.last().map(String::as_str), Some("压缩包剩余部分已损坏"), "{t:?}");
 }
 
 #[test]

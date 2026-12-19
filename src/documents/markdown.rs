@@ -18,7 +18,7 @@ use std::{
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-use super::flow::{labels, Block, Budget, Cell, FlowDocument, Flowed, Inline, Para, PictureSource, RunStyle, Table};
+use super::flow::{self, budget, labels, Block, Budget, Cell, FlowDocument, Flowed, Inline, Para, PictureSource, RunStyle, Table};
 use super::syntax::{self, Syntax};
 use super::{
     linked::{Check, Target},
@@ -33,8 +33,19 @@ pub const FORMAT: Format = Format { name: "markdown", extensions: EXTENSIONS, fo
 /// Larger files show as plain text. Raised to 4 MiB so rich Markdown files up to several
 /// megabytes still open formatted (protected by the flow character [`Budget`]).
 pub const MAX_BYTES: u64 = 4 << 20;
+/// Default character budget for Markdown previews (2.5M chars so multi-megabyte CJK
+/// Markdown documents render completely with a full outline).
+const DEFAULT_MAX_CHARS: usize = 2_500_000;
 /// A local picture larger than this is not read.
 const MAX_PICTURE: u64 = 16 << 20;
+
+fn budget_for(show_all: bool) -> Budget {
+    if show_all {
+        Budget::for_all(true)
+    } else {
+        Budget::new(DEFAULT_MAX_CHARS)
+    }
+}
 
 /// Body size and the code size, in points.
 const BODY_PT: f32 = 11.0;
@@ -61,12 +72,12 @@ fn open_checked(path: &Path, ctx: &OpenContext, links: Arc<Check>) -> Result<Box
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     let text = String::from_utf8_lossy(bytes);
     let pal = theme::palette();
-    let flowed = parse_with(&text, &links, &pal, ctx.md_filter_ai);
+    let flowed = parse_with_budget(&text, &links, &pal, ctx.md_filter_ai, budget_for(ctx.show_all), ctx.show_all);
     let doc = FlowDocument::plain(
         "markdown",
         flowed,
         pal,
-        LocalPictures { path: path.to_path_buf(), links, md_filter_ai: ctx.md_filter_ai },
+        LocalPictures { path: path.to_path_buf(), links, md_filter_ai: ctx.md_filter_ai, show_all: ctx.show_all },
         reparse,
         ctx.host,
     )
@@ -79,7 +90,14 @@ fn open_checked(path: &Path, ctx: &OpenContext, links: Arc<Check>) -> Result<Box
 fn reparse(src: &LocalPictures, pal: &Palette) -> Option<Flowed> {
     let bytes = crate::documents::file_access::read(&src.path).ok()?;
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    Some(parse_with(&String::from_utf8_lossy(bytes), &src.links, pal, src.md_filter_ai))
+    Some(parse_with_budget(
+        &String::from_utf8_lossy(bytes),
+        &src.links,
+        pal,
+        src.md_filter_ai,
+        budget_for(src.show_all),
+        src.show_all,
+    ))
 }
 
 /// Pictures named by their path on disk (links judged when parsed), and the file itself, to
@@ -88,6 +106,7 @@ struct LocalPictures {
     path: PathBuf,
     links: Arc<Check>,
     md_filter_ai: bool,
+    show_all: bool,
 }
 
 impl PictureSource for LocalPictures {
@@ -378,8 +397,26 @@ pub fn parse(text: &str, links: &Arc<Check>, pal: &Palette) -> Flowed {
 /// Like [`parse`], allowing the caller to control whether AI `<think>` / `<UpdateVariable>`
 /// blocks start collapsed (`md_filter_ai = true`) or expanded (`false`).
 pub fn parse_with(text: &str, links: &Arc<Check>, pal: &Palette, md_filter_ai: bool) -> Flowed {
+    parse_with_budget(text, links, pal, md_filter_ai, budget_for(false), false)
+}
+
+/// Like [`parse_with`], using an explicit character [`Budget`] and `show_all` flag.
+pub fn parse_with_budget(
+    text: &str,
+    links: &Arc<Check>,
+    pal: &Palette,
+    md_filter_ai: bool,
+    budget: Budget,
+    show_all: bool,
+) -> Flowed {
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let mut b = Builder { checks: Some(links.clone()), pal: *pal, ..Builder::default() };
+    let mut b = Builder {
+        checks: Some(links.clone()),
+        pal: *pal,
+        budget,
+        out: vec![Container::default()],
+        ..Builder::default()
+    };
     for seg in split_ai_segments(text) {
         if b.budget.spent() {
             break;
@@ -409,7 +446,9 @@ pub fn parse_with(text: &str, links: &Arc<Check>, pal: &Palette, md_filter_ai: b
                 };
                 let body = match kind {
                     AiBlockKind::Think => {
+                        let base_tables = b.tables.len();
                         b.out.push(Container::default());
+                        let think_out = b.out.len();
                         let prev = std::mem::replace(&mut b.in_think, true);
                         for ev in Parser::new_ext(trimmed, opts) {
                             if b.budget.spent() {
@@ -417,7 +456,7 @@ pub fn parse_with(text: &str, links: &Arc<Check>, pal: &Palette, md_filter_ai: b
                             }
                             b.event(ev);
                         }
-                        b.flush();
+                        b.unwind_to(think_out, base_tables);
                         b.in_think = prev;
                         b.out.pop().map(|c| c.blocks).unwrap_or_default()
                     }
@@ -430,6 +469,9 @@ pub fn parse_with(text: &str, links: &Arc<Check>, pal: &Palette, md_filter_ai: b
                         };
                         let mut inlines = Vec::new();
                         for (i, line) in trimmed.split('\n').enumerate() {
+                            if b.budget.spent() {
+                                break;
+                            }
                             if i > 0 {
                                 inlines.push(Inline::Break);
                             }
@@ -449,9 +491,15 @@ pub fn parse_with(text: &str, links: &Arc<Check>, pal: &Palette, md_filter_ai: b
             }
         }
     }
-    b.flush();
-    let blocks = b.out.pop().map(|c| c.blocks).unwrap_or_default();
-    b.budget.finish_in(blocks, pal)
+    b.unwind_to(1, 0);
+    let blocks = b.out.into_iter().next().map(|c| c.blocks).unwrap_or_default();
+    let used = b.budget.used();
+    let mut flowed = b.budget.finish_in(blocks, pal);
+    if flowed.capped && !show_all {
+        let more = text.chars().count().saturating_sub(used) as u64;
+        flowed.offer = Some(budget::cost(used, Some(more), budget::CHAR_BYTES));
+    }
+    flowed
 }
 
 /// A list being built: ordered lists count from their start.
@@ -469,6 +517,7 @@ struct TableBuild {
     aligns: Vec<Alignment>,
     rows: Vec<Vec<Cell>>,
     head: bool,
+    in_cell: bool,
 }
 
 #[derive(Default)]
@@ -600,6 +649,34 @@ impl Builder {
         }
     }
 
+    /// Cleanly closes any open heading, paragraph, fenced code block, table cell, table,
+    /// or nested container down to `(target_out_len, target_tables_len)` so mid-container
+    /// budget truncation never drops the root document.
+    fn unwind_to(&mut self, target_out_len: usize, target_tables_len: usize) {
+        if let Some(level) = self.heading {
+            self.end(TagEnd::Heading(level));
+        }
+        self.flush();
+        if self.code.is_some() {
+            self.end_code();
+        }
+        self.image = None;
+        while self.tables.len() > target_tables_len {
+            if self.tables.last().is_some_and(|t| t.in_cell) {
+                self.end(TagEnd::TableCell);
+            }
+            if self.tables.last().is_some_and(|t| t.head) {
+                self.end(TagEnd::TableHead);
+            }
+            self.end(TagEnd::Table);
+        }
+        while self.out.len() > target_out_len {
+            if let Some(c) = self.out.pop() {
+                self.blocks().extend(c.blocks);
+            }
+        }
+    }
+
     fn event(&mut self, ev: Event) {
         if let Some((_, alt)) = self.image.as_mut() {
             match ev {
@@ -694,7 +771,7 @@ impl Builder {
             }
             Tag::Table(aligns) => {
                 self.flush();
-                self.tables.push(TableBuild { aligns, rows: Vec::new(), head: false });
+                self.tables.push(TableBuild { aligns, rows: Vec::new(), head: false, in_cell: false });
             }
             Tag::TableHead => {
                 if let Some(t) = self.tables.last_mut() {
@@ -708,14 +785,16 @@ impl Builder {
                 }
             }
             Tag::TableCell => {
-                let t = self.tables.last().expect("cell inside a table");
-                let col = t.rows.last().map_or(0, Vec::len);
-                self.cell_align = match t.aligns.get(col) {
-                    Some(Alignment::Center) => Align::Center,
-                    Some(Alignment::Right) => Align::Right,
-                    _ => Align::Left,
-                };
-                self.out.push(Container::default());
+                if let Some(t) = self.tables.last_mut() {
+                    let col = t.rows.last().map_or(0, Vec::len);
+                    self.cell_align = match t.aligns.get(col) {
+                        Some(Alignment::Center) => Align::Center,
+                        Some(Alignment::Right) => Align::Right,
+                        _ => Align::Left,
+                    };
+                    t.in_cell = true;
+                    self.out.push(Container::default());
+                }
             }
             Tag::Emphasis => self.italic += 1,
             Tag::Strong => self.bold += 1,
@@ -775,10 +854,15 @@ impl Builder {
             }
             TagEnd::TableCell => {
                 self.flush();
-                let c = self.out.pop().unwrap_or_default();
-                self.cell_align = Align::Left;
-                if let Some(row) = self.tables.last_mut().and_then(|t| t.rows.last_mut()) {
-                    row.push(Cell { span: 1, shade: None, blocks: c.blocks });
+                if let Some(t) = self.tables.last_mut() {
+                    if t.in_cell {
+                        t.in_cell = false;
+                        let c = self.out.pop().unwrap_or_default();
+                        self.cell_align = Align::Left;
+                        if let Some(row) = t.rows.last_mut() {
+                            row.push(Cell { span: 1, shade: None, blocks: c.blocks });
+                        }
+                    }
                 }
             }
             TagEnd::TableHead => {
@@ -793,8 +877,10 @@ impl Builder {
             }
             TagEnd::Table => {
                 if let Some(t) = self.tables.pop() {
-                    let rows = t.rows.into_iter().filter(|r| !r.is_empty()).collect();
-                    self.blocks().push(Block::Table(Table { grid: Vec::new(), rows, borders: false, three_line: true }));
+                    let rows: Vec<Vec<Cell>> = t.rows.into_iter().filter(|r| !r.is_empty()).collect();
+                    if !rows.is_empty() {
+                        self.blocks().push(Block::Table(Table { grid: Vec::new(), rows, borders: false, three_line: true }));
+                    }
                 }
             }
             TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
@@ -813,6 +899,9 @@ impl Builder {
         let mut lines = Vec::new();
         let mut state = syntax::State::Text;
         for raw_line in raw.split('\n') {
+            if self.budget.spent() {
+                break;
+            }
             let line = self.budget.text(raw_line.trim_end_matches('\r')).replace('\t', "    ");
             let mut segs = Vec::new();
             let mut at = 0;
@@ -829,16 +918,15 @@ impl Builder {
             }
             lines.push(segs);
         }
-        let pal = self.pal;
-        let header_bg = if pal.dark { pal.panel } else { pal.header };
+        let ui = flow::ui_for(&self.pal);
         self.blocks().push(Block::CodeBox {
             lang,
             raw,
             lines,
-            bg: pal.code_bg,
-            border: pal.rule,
-            header_bg,
-            muted: pal.muted,
+            bg: ui.code_bg,
+            border: ui.border_strong,
+            header_bg: ui.surface,
+            muted: ui.text_muted,
         });
     }
 
@@ -1084,6 +1172,113 @@ mod tests {
         assert_eq!(doc.md_filter_ai(), Some(false));
         let f4 = doc.view(&vp, &FixedMeasure);
         assert!(f4.texts().join(" ").contains("隐藏的深度推理文本"), "md_filter_ai=false expands all");
+    }
+
+    #[test]
+    fn truncation_inside_table_cell_preserves_entire_root_document_and_outline() {
+        let md = "\
+# 第一章 总览
+
+这是第一章正文内容，必须在表格截断时完整保留。
+
+## 1.1 核心能力
+
+配置说明段落同样绝不能丢失。
+
+## 1.2 性能压测表
+
+| 项目 | 状态 |
+|---|---|
+| 启动耗时 | 正常 |
+| 关窗 2 以及非常非常长的一段超过预算限制的单元格尾部文本内容 | 待测 |
+| 后续行 | 不应出现 |
+";
+        // Budget spends right in the middle of the "关窗 2 ..." table cell.
+        let prefix_chars = "第一章 总览这是第一章正文内容，必须在表格截断时完整保留。1.1 核心能力配置说明段落同样绝不能丢失。1.2 性能压测表项目状态启动耗时正常关窗 2"
+            .chars()
+            .count();
+        let flowed = parse_with_budget(md, &dummy_check(), &Palette::LIGHT, true, Budget::new(prefix_chars), false);
+        assert!(flowed.capped, "budget should be spent inside the table cell");
+        assert!(flowed.offer.is_some(), "capped markdown without show_all must offer Show all");
+
+        let mut doc = FlowDocument::new("markdown", flowed, NoPictures, Host::INLINE)
+            .with_reading_layout(Some(READING_MAX_WIDTH), READING_LINE_SPACING_PCT)
+            .with_md_filter_ai(true);
+        let outline: Vec<(u8, String)> = doc.outline().into_iter().map(|o| (o.level, o.title)).collect();
+        assert_eq!(
+            outline,
+            vec![
+                (1, "第一章 总览".to_string()),
+                (2, "1.1 核心能力".to_string()),
+                (2, "1.2 性能压测表".to_string()),
+            ],
+            "all prior headings must remain intact in the root container"
+        );
+
+        let f = doc.view(&Viewport::new(900, 2000), &FixedMeasure);
+        let joined = f.texts().join(" ");
+        for expected in [
+            "第一章 总览",
+            "这是第一章正文内容",
+            "1.1 核心能力",
+            "配置说明段落同样绝不能丢失",
+            "1.2 性能压测表",
+            "启动耗时",
+            "关窗 2",
+            "仅显示文档前部内容",
+        ] {
+            assert!(joined.contains(expected), "missing {expected:?} in {joined:?}");
+        }
+        assert!(!joined.contains("后续行"), "rows after budget exhaustion must not appear");
+    }
+
+    #[test]
+    fn truncation_inside_think_table_preserves_root_and_closes_containers() {
+        let md = "\
+# 顶层标题
+
+顶层正文必须保留。
+
+<think>
+| 键 | 值 |
+|---|---|
+| 项一 | 很长很长的思考表格单元格内容超过字符预算 |
+</think>
+
+尾部段落
+";
+        let cap = "顶层标题顶层正文必须保留。键值项一很长".chars().count();
+        let flowed = parse_with_budget(md, &dummy_check(), &Palette::LIGHT, false, Budget::new(cap), false);
+        assert!(flowed.capped);
+        assert!(flowed.offer.is_some());
+
+        let mut doc = FlowDocument::new("markdown", flowed, NoPictures, Host::INLINE)
+            .with_reading_layout(Some(READING_MAX_WIDTH), READING_LINE_SPACING_PCT)
+            .with_md_filter_ai(false);
+        let f = doc.view(&Viewport::new(900, 2000), &FixedMeasure);
+        let joined = f.texts().join(" ");
+        assert!(joined.contains("顶层标题"), "{joined}");
+        assert!(joined.contains("顶层正文必须保留"), "{joined}");
+        assert!(joined.contains("思考过程"), "{joined}");
+        assert!(joined.contains("项一"), "{joined}");
+        assert!(joined.contains("仅显示文档前部内容"), "{joined}");
+        assert!(!joined.contains("尾部段落"), "{joined}");
+    }
+
+    #[test]
+    fn show_all_flag_controls_markdown_budget_and_offer() {
+        let md = "# 标题\n\n".to_string() + &"abcd".repeat(50);
+        let capped = parse_with_budget(&md, &dummy_check(), &Palette::LIGHT, true, Budget::new(20), false);
+        assert!(capped.capped);
+        assert!(capped.offer.is_some());
+
+        let all_capped = parse_with_budget(&md, &dummy_check(), &Palette::LIGHT, true, Budget::new(20), true);
+        assert!(all_capped.capped);
+        assert!(all_capped.offer.is_none(), "no second Show all offer when show_all is already true");
+
+        assert_eq!(budget_for(false).text("ok"), "ok");
+        assert_eq!(DEFAULT_MAX_CHARS, 2_500_000);
+        assert!(!budget_for(true).spent());
     }
 }
 

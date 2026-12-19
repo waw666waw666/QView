@@ -44,15 +44,25 @@ use std::{
 
 use super::{
     file_card::{self, date_text, size_text},
-    platform::Host,
     locale::CivilTime,
-    theme, Align, Color, Document, Frame, Measure, OpenContext, Rect, Selectable, Size, Steps, TextStyle, Viewport,
+    platform::Host,
+    theme, ui_icons, Align, Color, Dash, Document, Frame, Measure, OpenContext, Pen, Rect, Seg, Selectable, Size, Steps, TextStyle, Vector, Viewport,
 };
 use crate::handover::CopyOutcome;
 use crate::host_frame::mix;
 
 /// Most entries shown; the rest are counted.
 pub const CAP: usize = 500;
+
+thread_local! {
+    static SHOW_BACK_BUTTON: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Controls whether [`Listing`] draws the legacy floating `#2B2B2B` back button over content.
+/// Modern QView chrome disables it and renders native topbar Back + breadcrumb navigation instead.
+pub fn set_show_back_button(show: bool) {
+    SHOW_BACK_BUTTON.with(|c| c.set(show));
+}
 
 /// Most entries shown after "Show all" (about 10 to 15 MB); the rest are counted.
 pub const ALL_CAP: usize = 50_000;
@@ -235,7 +245,7 @@ pub fn extract_one(extract: &Extract, name: &str, out: &mut dyn std::io::Write) 
         let mut out = Capped { out: &mut *out, written: 0, cap: INSIDE_CAP };
         std::io::copy(data?, &mut out).map(|_| ()).map_err(|e| unpack_error(&e))
     })?;
-    if found { Ok(()) } else { Err("This file isn't in the archive any more".to_string()) }
+    if found { Ok(()) } else { Err("压缩包中已找不到此文件".to_string()) }
 }
 
 /// Largest file copied out of an archive to preview.
@@ -244,16 +254,20 @@ pub const INSIDE_CAP: u64 = 256 << 20;
 /// Too large to copy out, said the same way by every archive.
 pub fn too_large(limit: u64) -> String {
     if limit >= 1 << 30 {
-        format!("Too large to copy out of the archive (over {} GB)", limit >> 30)
+        format!("文件过大，无法从压缩包复制（超过 {} GB）", limit >> 30)
     } else {
-        format!("Too large to preview from inside the archive (over {} MB)", limit >> 20)
+        format!("文件过大，无法在压缩包内直接预览（超过 {} MB）", limit >> 20)
     }
 }
 
 /// The message for a failed unpack: the cap's own message when [`Capped`] stopped it.
 pub fn unpack_error(e: &std::io::Error) -> String {
     let text = e.to_string();
-    if text.starts_with("Too large") { text } else { format!("This file can't be unpacked: {text}") }
+    if text.starts_with("文件过大") || text.starts_with("Too large") {
+        text
+    } else {
+        format!("无法解压此文件：{text}")
+    }
 }
 
 /// A writer that refuses to go past [`INSIDE_CAP`], so a file that says it is small but
@@ -611,10 +625,14 @@ impl Drop for Listing {
     }
 }
 
-/// A file from the archive, previewed in the listing's place.
+/// A file or subfolder previewed in the listing's place.
 struct Inside {
     doc: Box<dyn Document>,
-    /// The copy it was opened from, deleted when it closes.
+    /// Display name of the clicked entry (e.g. `"说明.md"` or `"docs"`), for breadcrumb navigation.
+    name: String,
+    /// Real on-disk path when opened from a disk folder listing; `None` for archive entries.
+    disk_path: Option<PathBuf>,
+    /// The temporary copy it was opened from, deleted when it closes (empty for disk folders).
     file: PathBuf,
     /// Where the listing was scrolled, to go back to.
     back: Viewport,
@@ -708,7 +726,7 @@ impl Listing {
                 Err(e) => err = Some(e),
             }
         }
-        Err(format!("Couldn't copy the file out: {}", err.map(|e| e.to_string()).unwrap_or_default()))
+        Err(format!("无法复制此文件：{}", err.map(|e| e.to_string()).unwrap_or_default()))
     }
 
     /// Copies file row `at` out and opens it in the listing's place. A file that can't be
@@ -721,13 +739,13 @@ impl Listing {
             // Each copy in a folder of its own, under (a safe form of) its own name, so a File
             // card or a window title shows the name it has in the archive.
             let folder = dir.join(self.copies.to_string());
-            std::fs::create_dir(&folder).map_err(|e| format!("Couldn't copy the file out: {e}"))?;
+            std::fs::create_dir(&folder).map_err(|e| format!("无法复制此文件：{e}"))?;
             let file = folder.join(safe_name(&name));
             // create_new: never write over (or later delete) a file this preview did not make.
-            let f = File::options().write(true).create_new(true).open(&file).map_err(|e| format!("Couldn't copy the file out: {e}"))?;
+            let f = File::options().write(true).create_new(true).open(&file).map_err(|e| format!("无法复制此文件：{e}"))?;
             let mut w = BufWriter::new(f);
-            let extract = self.extract.as_ref().ok_or("This archive's files can't be opened")?;
-            let copied = extract_one(extract, &path, &mut w).and_then(|()| w.flush().map_err(|e| format!("Couldn't copy the file out: {e}")));
+            let extract = self.extract.as_ref().ok_or("此压缩包不支持直接打开内部文件")?;
+            let copied = extract_one(extract, &path, &mut w).and_then(|()| w.flush().map_err(|e| format!("无法复制此文件：{e}")));
             drop(w);
             match copied {
                 Ok(()) => Ok(file),
@@ -743,7 +761,7 @@ impl Listing {
             Ok(file) => (super::open(&file, ctx), file),
             Err(reason) => (file_card::not_on_disk(Path::new(&name), &reason), PathBuf::new()),
         };
-        self.inside = Some(Inside { doc, file, back: *vp, button: Rect::new(0, 0, 0, 0) });
+        self.inside = Some(Inside { doc, name, disk_path: None, file, back: *vp, button: Rect::new(0, 0, 0, 0) });
     }
 }
 
@@ -809,7 +827,7 @@ impl Listing {
         let staging = self.temp_dir().and_then(|dir| {
             self.copies += 1;
             let staging = dir.join(format!("out-{}", self.copies));
-            std::fs::create_dir(&staging).map(|()| (dir, staging)).map_err(|e| format!("Couldn't unpack the files: {e}"))
+            std::fs::create_dir(&staging).map(|()| (dir, staging)).map_err(|e| format!("无法解压文件：{e}"))
         });
         let (temp, staging) = match staging {
             Ok(s) => s,
@@ -827,15 +845,15 @@ impl Listing {
         start(self.bg, move || {
             let (files, skipped) = match unpack(&extract, &plan, &staging, &job) {
                 Ok(done) => done,
-                Err(e) => return job.finish(CopyState::Finished(format!("Couldn't unpack the files: {e}"))),
+                Err(e) => return job.finish(CopyState::Finished(format!("无法解压文件：{e}"))),
             };
             let note = match skipped.as_slice() {
                 [] => String::new(),
-                [one] => format!(". Not copied: {one}"),
-                [first, rest @ ..] => format!(". {} not copied, such as {first}", rest.len() + 1),
+                [one] => format!("。未复制：{one}"),
+                [first, rest @ ..] => format!("。有 {} 项未复制，例如 {first}", rest.len() + 1),
             };
             if files == 0 {
-                return job.finish(CopyState::Finished(format!("Nothing was copied{note}")));
+                return job.finish(CopyState::Finished(format!("未复制任何文件{note}")));
             }
             // The Preview moved on while unpacking: no folder dialog for a file no longer
             // shown (whose Mark-of-the-Web the Helper may no longer know).
@@ -889,7 +907,7 @@ fn unpack(extract: &Extract, plan: &[(String, Vec<String>)], staging: &Path, job
             let p = dir.join(crate::copy_out::numbered(leaf, n));
             File::options().write(true).create_new(true).open(&p).ok().map(|f| (p, f))
         });
-        let Some((path, f)) = made else { return Err(format!("Couldn't unpack {shown}")) };
+        let Some((path, f)) = made else { return Err(format!("无法解压 {shown}")) };
         job.made.lock().unwrap_or_else(|p| p.into_inner()).files.push(path);
         let mut w = BufWriter::new(f);
         let mut out = Capped { out: &mut w, written: 0, cap: COPY_CAP - total.min(COPY_CAP) };
@@ -1159,16 +1177,25 @@ impl Listing {
         let plus = if (counting && more > 0) || uncounted { "+" } else { "" };
         let files = self.tally.files + more - more_dirs;
         let dirs = self.tally.dirs + more_dirs;
-        let count = |n: usize, one: &str, many: &str| format!("{n}{plus} {}", if n == 1 { one } else { many });
-        let mut s = count(files, "file", "files");
-        if dirs > 0 {
-            s = format!("{s} in {}", count(dirs, "folder", "folders"));
-        }
+        let mut s = match (files, dirs) {
+            (0, d) if d > 0 => format!("{d}{plus} 个文件夹"),
+            (f, 0) => format!("{f}{plus} 个文件"),
+            (f, d) => format!("{f}{plus} 个文件，{d}{plus} 个文件夹"),
+        };
         let bytes = self.tally.bytes + self.shared.more_bytes.load(Relaxed);
         if bytes > 0 && !self.late_size {
-            s = format!("{s}, {}{plus}", size_text(bytes));
+            s = format!("{s}，{}{plus}", size_text(bytes));
         }
         s
+    }
+
+    fn empty_text(&self) -> &str {
+        match self.empty {
+            "This folder is empty" => "此文件夹为空",
+            "This archive is empty" | "This zip file is empty" => "此压缩包为空",
+            "This disc image is empty" => "此光盘镜像为空",
+            other => other,
+        }
     }
 
     /// The line after the entries, if any.
@@ -1176,18 +1203,18 @@ impl Listing {
         let more = self.shared.more.load(Relaxed);
         let some = !self.rows.is_empty();
         match self.shared.phase.load(Relaxed) {
-            READING => Some("Reading\u{2026}".to_string()),
+            READING => Some("正在读取\u{2026}".to_string()),
             COUNTING if self.late_size => None,
-            COUNTING if more > 0 => Some(format!("and {more}+ more")),
-            COUNTING => Some("Reading\u{2026}".to_string()),
+            COUNTING if more > 0 => Some(format!("另外还有 {more}+ 项")),
+            COUNTING => Some("正在读取\u{2026}".to_string()),
             _ => match self.shared.end() {
-                End::Damaged if some => Some(format!("{}The rest of this archive is damaged", and_more(more))),
-                End::Damaged => Some("This archive is damaged".to_string()),
-                End::Encrypted if some => Some(format!("{}The rest of this archive's file names are encrypted", and_more(more))),
-                End::Encrypted => Some("This archive's file names are encrypted, so they can't be listed".to_string()),
-                End::Complete if self.shared.uncounted.load(Relaxed) => Some("and more".to_string()),
-                End::Complete if more > 0 => Some(format!("and {more} more")),
-                End::Complete if !some => Some(self.empty.to_string()),
+                End::Damaged if some => Some(format!("{}压缩包剩余部分已损坏", and_more(more))),
+                End::Damaged => Some("此压缩包已损坏".to_string()),
+                End::Encrypted if some => Some(format!("{}压缩包剩余文件名已加密", and_more(more))),
+                End::Encrypted => Some("压缩包文件名已加密，无法列出".to_string()),
+                End::Complete if self.shared.uncounted.load(Relaxed) => Some("另外还有更多项".to_string()),
+                End::Complete if more > 0 => Some(format!("另外还有 {more} 项")),
+                End::Complete if !some => Some(self.empty_text().to_string()),
                 End::Complete => None,
             },
         }
@@ -1195,12 +1222,12 @@ impl Listing {
 }
 
 /// The link at the end of a listing that stopped at [`CAP`].
-const SHOW_ALL: &str = "Show all";
+const SHOW_ALL: &str = "显示全部";
 
-/// "and N more. " ahead of a note, when there are more.
+/// "另外还有 N 项，" ahead of a note, when there are more.
 fn and_more(more: usize) -> String {
     if more > 0 {
-        format!("and {more} more. ")
+        format!("另外还有 {more} 项，")
     } else {
         String::new()
     }
@@ -1217,8 +1244,8 @@ impl Document for Listing {
     fn view(&mut self, vp: &Viewport, m: &dyn Measure) -> Frame {
         if let Some(inside) = &mut self.inside {
             let mut f = inside.doc.view(vp, m);
-            if inside.doc.in_subview() {
-                // An inner listing already drew its own Back button; let clicks step back one level.
+            if inside.doc.in_subview() || !SHOW_BACK_BUTTON.with(std::cell::Cell::get) {
+                // Modern QView chrome owns topbar Back + breadcrumbs, or an inner listing drew its own Back button.
                 inside.button = Rect::new(0, 0, 0, 0);
             } else if !vp.text_only {
                 inside.button = back_button(&mut f, vp, m);
@@ -1230,6 +1257,7 @@ impl Document for Listing {
         let show_all = self.can_show_all();
         self.show_all = None;
         let pal = theme::palette();
+        let ui = theme::ui_colors();
         let colors = theme::surround();
         let bg = pal.paper;
         let style = TextStyle::sized(vp.px(13)).colored(pal.text);
@@ -1248,7 +1276,7 @@ impl Document for Listing {
         let icon_gap = vp.px(8);
         let dark = theme::is_dark();
         let stripe = mix(bg, pal.text, if dark { 0.035 } else { 0.022 });
-        let rule = pal.rule;
+        let rule = ui.border;
         let picked = pal.selection;
 
         // A finished copy clears the picks; its message stays in the bar until the next click.
@@ -1260,13 +1288,13 @@ impl Document for Listing {
         }
         let state = self.copy.as_ref().map(|j| j.state());
         let bar_text = match &state {
-            Some(CopyState::Unpacking(n)) => Some(format!("Unpacking {n} {}\u{2026}", if *n == 1 { "file" } else { "files" })),
-            Some(CopyState::Waiting) => Some("Pick a folder to copy to\u{2026}".to_string()),
+            Some(CopyState::Unpacking(n)) => Some(format!("正在解压 {n} 个文件\u{2026}")),
+            Some(CopyState::Waiting) => Some("请选择目标文件夹\u{2026}".to_string()),
             Some(CopyState::Shown(text)) if self.selected.is_empty() => Some(text.clone()),
-            _ if !self.selected.is_empty() => Some(format!("{} selected", self.selected.len())),
+            _ if !self.selected.is_empty() => Some(format!("已选 {} 项", self.selected.len())),
             _ => None,
         };
-        let bar_h = if bar_text.is_some() && !vp.text_only { 2 * row_h } else { 0 };
+        let bar_h = if bar_text.is_some() && !vp.text_only { (row_h + vp.px(18)).max(vp.px(46)) } else { 0 };
 
         let count = self.shown.len() + usize::from(footer.is_some());
         let extent = Size { width: vp.width, height: top + pad + count as i32 * row_h + bar_h };
@@ -1282,47 +1310,61 @@ impl Document for Listing {
             f.text(Rect::new(pad, y, name_w, row_h), "名称", dim);
             f.text(Rect::new(size_x, y, size_w, row_h), "大小", TextStyle { align: Align::Right, ..dim });
             f.text(Rect::new(date_x, y, date_w, row_h), "修改时间", dim);
-            f.fill(Rect::new(pad, y + row_h + vp.px(2), (vp.width - 2 * pad).max(0), vp.px(1)), rule);
+            f.fill(Rect::new(pad, y + row_h + vp.px(2), (vp.width - 2 * pad).max(0), vp.px(1).max(1)), rule);
         }
 
+        let row_radius = vp.px(6) as f32;
+        let text_lh = m.line_height(&style);
+        let text_off = ((row_h - text_lh) / 2).max(0);
         let first = ((vp.scroll_y - top).max(0) / row_h) as usize;
         let last = ((vp.scroll_y + vp.height - top).max(0) / row_h) as usize + 1;
         for i in first..last.min(count) {
             let y = top + i as i32 * row_h - vp.scroll_y;
             match self.shown.get(i).map(|&at| (at, &self.rows[at])) {
                 Some((at, r)) => {
+                    let row_rect = Rect::new(pad / 2, y + vp.px(1), (vp.width - pad).max(0), (row_h - vp.px(2)).max(1));
                     if self.selected.contains(&r.key()) {
-                        f.fill(Rect::new(pad / 2, y, (vp.width - pad).max(0), row_h), picked);
+                        ui_icons::rounded_box(&mut f, row_rect, row_radius, Some(picked), None);
                     } else if i % 2 == 1 {
-                        f.fill(Rect::new(pad / 2, y, (vp.width - pad).max(0), row_h), stripe);
+                        ui_icons::rounded_box(&mut f, row_rect, row_radius, Some(stripe), None);
                     }
                     let x = pad + r.depth.min(32) as i32 * indent;
                     if r.is_dir {
-                        arrow(&mut f, x + arrow_w / 2, y + row_h / 2, vp.px(4), self.opens[at], colors.dim);
+                        arrow(&mut f, x + arrow_w / 2, y + row_h / 2, vp.px(4), self.opens[at], ui.text_muted);
                     }
                     let x = x + arrow_w;
                     let kind = super::file_icons::FileIconKind::for_entry(&r.name, r.is_dir);
                     super::file_icons::draw(&mut f, Rect::new(x, y + (row_h - icon_w) / 2, icon_w, icon_w), kind, dark);
                     let text_x = x + icon_w + icon_gap;
                     let s = if r.is_dir { dir_style } else { style };
-                    f.text(Rect::new(text_x, y + vp.px(3), (pad + name_w - text_x).max(0), row_h), r.name.clone(), s);
+                    f.text(Rect::new(text_x, y + text_off, (pad + name_w - text_x).max(0), text_lh), r.name.clone(), s);
                     let size = if self.late_size && !r.is_dir { "\u{2026}" } else { r.size.as_str() };
                     if !size.is_empty() {
-                        f.text(Rect::new(size_x, y + vp.px(3), size_w, row_h), size.to_string(), TextStyle { align: Align::Right, ..dim });
+                        f.text(Rect::new(size_x, y + text_off, size_w, text_lh), size.to_string(), TextStyle { align: Align::Right, ..dim });
                     }
                     if !r.date.is_empty() {
-                        f.text(Rect::new(date_x, y + vp.px(3), date_w, row_h), r.date.clone(), dim);
+                        f.text(Rect::new(date_x, y + text_off, date_w, text_lh), r.date.clone(), dim);
                     }
                 }
                 None => {
                     if let Some(text) = &footer {
-                        f.text(Rect::new(pad, y + vp.px(3), (vp.width - 2 * pad).max(0), row_h), text.clone(), dim);
+                        f.text(Rect::new(pad, y + text_off, (vp.width - 2 * pad).max(0), text_lh), text.clone(), dim);
                         if show_all && !vp.text_only {
-                            let link = TextStyle { underline: true, ..style.colored(theme::palette().link) };
-                            let x = pad + m.text_width(text, &dim) + vp.px(12);
-                            let w = m.text_width(SHOW_ALL, &link);
-                            f.text(Rect::new(x, y + vp.px(3), w, row_h), SHOW_ALL, link);
-                            self.show_all = Some(Rect::new(x - vp.px(4), y, w + vp.px(8), row_h));
+                            let pill_st = TextStyle { align: Align::Center, ..TextStyle::sized(vp.px(12)).colored(ui.text) };
+                            let pill_lh = m.line_height(&pill_st);
+                            let pill_h = (pill_lh + vp.px(6)).max(vp.px(22)).min(row_h);
+                            let pill_w = m.text_width(SHOW_ALL, &pill_st) + vp.px(18);
+                            let pill_x = pad + m.text_width(text, &dim) + vp.px(10);
+                            let pill = Rect::new(pill_x, y + (row_h - pill_h) / 2, pill_w, pill_h);
+                            ui_icons::rounded_box(
+                                &mut f,
+                                pill,
+                                (pill_h as f32) * 0.5,
+                                Some(ui.surface),
+                                Some((ui.border_strong, vp.px(1).max(1) as f32, Dash::Solid)),
+                            );
+                            f.text(Rect::new(pill.x, pill.y + (pill.h - pill_lh) / 2, pill.w, pill_lh), SHOW_ALL, pill_st);
+                            self.show_all = Some(pill);
                         }
                     }
                 }
@@ -1331,29 +1373,41 @@ impl Document for Listing {
         self.bar = None;
         if let (Some(text), true) = (bar_text, bar_h > 0) {
             let y = vp.height - bar_h;
-            f.fill(Rect::new(0, y, vp.width, bar_h), mix(colors.bg, colors.text, 0.08));
-            f.fill(Rect::new(0, y, vp.width, vp.px(1)), rule);
+            f.fill(Rect::new(0, y, vp.width, bar_h), ui.bar_bg);
+            f.fill(Rect::new(0, y, vp.width, vp.px(1).max(1)), ui.border);
             let busy = matches!(state, Some(CopyState::Unpacking(_) | CopyState::Waiting));
-            let button = |f: &mut Frame, right: i32, label: &str, dark_fill: bool| -> Rect {
-                let st = if dark_fill { style.colored(Color::hex(0xFFFFFF)) } else { style };
-                let w = m.text_width(label, &st) + vp.px(24);
-                let h = m.line_height(&st) + vp.px(10);
-                let r = Rect::new(right - w, y + (bar_h - h) / 2, w, h);
-                f.fill(r, if dark_fill { Color::hex(0x2B6CB0) } else { mix(colors.bg, colors.text, 0.16) });
-                f.text(Rect::new(r.x + vp.px(12), r.y + vp.px(5), w - vp.px(24), h), label.to_string(), st);
+            let btn_style = TextStyle::sized(vp.px(12));
+            let btn_lh = m.line_height(&btn_style);
+            let btn_h = (btn_lh + vp.px(10)).max(vp.px(28));
+            let btn_r = (btn_h as f32 * 0.5).min(vp.px(14) as f32);
+            let stroke_w = vp.px(1).max(1) as f32;
+            let button = |f: &mut Frame, right: i32, label: &str, primary: bool| -> Rect {
+                let st = TextStyle {
+                    align: Align::Center,
+                    color: if primary { ui.accent_fg } else { ui.text },
+                    ..btn_style
+                };
+                let w = m.text_width(label, &st) + vp.px(28);
+                let r = Rect::new(right - w, y + (bar_h - btn_h) / 2, w, btn_h);
+                if primary {
+                    ui_icons::rounded_box(f, r, btn_r, Some(ui.accent), None);
+                } else {
+                    ui_icons::rounded_box(f, r, btn_r, Some(ui.surface), Some((ui.border_strong, stroke_w, Dash::Solid)));
+                }
+                f.text(Rect::new(r.x, r.y + (r.h - btn_lh) / 2, r.w, btn_lh), label.to_string(), st);
                 r
             };
             let none = Rect::new(0, 0, 0, 0);
             let (copy, clear) = if busy {
                 (none, none)
             } else if self.selected.is_empty() {
-                (none, button(&mut f, vp.width - pad, "OK", false))
+                (none, button(&mut f, vp.width - pad, "确定", false))
             } else {
-                let clear = button(&mut f, vp.width - pad, "Clear", false);
-                (button(&mut f, clear.x - vp.px(8), "Copy to\u{2026}", true), clear)
+                let clear = button(&mut f, vp.width - pad, "清除", false);
+                (button(&mut f, clear.x - vp.px(8), "复制到\u{2026}", true), clear)
             };
             let text_right = if copy.w > 0 { copy.x } else if clear.w > 0 { clear.x } else { vp.width - pad };
-            f.text(Rect::new(pad, y + (bar_h - row_h) / 2 + vp.px(3), (text_right - pad - vp.px(8)).max(0), row_h), text, style);
+            f.text(Rect::new(pad, y + (bar_h - text_lh) / 2, (text_right - pad - vp.px(8)).max(0), text_lh), text, style.colored(ui.text));
             self.bar = Some((copy, clear, Rect::new(0, y, vp.width, bar_h)));
         }
         f
@@ -1362,14 +1416,13 @@ impl Document for Listing {
     /// A click on a folder's row opens or closes it; on a file's, previews it in the
     /// listing's place, where the Back button returns to the listing as it was.
     fn click(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
-        if let Some(inside) = &mut self.inside {
-            let b = inside.button;
-            if x >= b.x && x < b.right() && y >= b.y && y < b.bottom() {
-                let back = inside.back;
+        if let Some(inside_view) = &mut self.inside {
+            if inside(inside_view.button, x, y) {
+                let back = inside_view.back;
                 self.close_inside();
                 return Some(back);
             }
-            return inside.doc.click(vp, m, x, y);
+            return inside_view.doc.click(vp, m, x, y);
         }
         if self.bar.is_some_and(|(_, _, bar)| inside(bar, x, y)) {
             return None;
@@ -1381,10 +1434,11 @@ impl Document for Listing {
         let at = self.row_at(vp, m, y)?;
         let row = &self.rows[at];
         if let Some(root) = &self.folder_root {
+            let name = row.name.clone();
             let child = root.join(&row.path);
             let ctx = self.ctx.as_ref().expect("a context wherever folder entries can be opened");
             let doc = super::open(&child, ctx);
-            self.inside = Some(Inside { doc, file: PathBuf::new(), back: *vp, button: Rect::new(0, 0, 0, 0) });
+            self.inside = Some(Inside { doc, name, disk_path: Some(child), file: PathBuf::new(), back: *vp, button: Rect::new(0, 0, 0, 0) });
             return Some(vp.scrolled(0, 0));
         }
         if !row.is_dir {
@@ -1401,16 +1455,15 @@ impl Document for Listing {
     }
 
     /// Ctrl+click picks a row (or drops it), Shift+click picks a run of rows; the bar at the
-    /// bottom then offers "Copy to...".
+    /// bottom then offers "复制到…".
     fn click_with(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
-        if let Some(inside) = &mut self.inside {
-            let b = inside.button;
-            if x >= b.x && x < b.right() && y >= b.y && y < b.bottom() {
-                let back = inside.back;
+        if let Some(inside_view) = &mut self.inside {
+            if inside(inside_view.button, x, y) {
+                let back = inside_view.back;
                 self.close_inside();
                 return Some(back);
             }
-            return inside.doc.click_with(vp, m, x, y, ctrl, shift);
+            return inside_view.doc.click_with(vp, m, x, y, ctrl, shift);
         }
         if self.extract.is_none() || self.late_size {
             return self.click(vp, m, x, y);
@@ -1438,9 +1491,8 @@ impl Document for Listing {
     }
 
     fn clickable_at(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
-        if let Some(inside) = &mut self.inside {
-            let b = inside.button;
-            return (x >= b.x && x < b.right() && y >= b.y && y < b.bottom()) || inside.doc.clickable_at(vp, m, x, y);
+        if let Some(inside_view) = &mut self.inside {
+            return inside(inside_view.button, x, y) || inside_view.doc.clickable_at(vp, m, x, y);
         }
         if self.bar.is_some_and(|(_, _, bar)| inside(bar, x, y)) {
             return true;
@@ -1571,24 +1623,52 @@ impl Document for Listing {
     fn in_subview(&self) -> bool {
         self.inside.is_some()
     }
+
+    fn subview_trail(&self) -> Vec<String> {
+        let Some(inside) = &self.inside else {
+            return Vec::new();
+        };
+        let mut trail = vec![inside.name.clone()];
+        trail.extend(inside.doc.subview_trail());
+        trail
+    }
+
+    fn subview_path(&self) -> Option<PathBuf> {
+        let inside = self.inside.as_ref()?;
+        inside.doc.subview_path().or_else(|| inside.disk_path.clone())
+    }
+
+    fn go_back(&mut self) -> Option<Viewport> {
+        let inside = self.inside.as_mut()?;
+        if let Some(vp) = inside.doc.go_back() {
+            return Some(vp);
+        }
+        let back = inside.back;
+        self.close_inside();
+        Some(back)
+    }
 }
 
-/// The "Back" button over a file previewed from the archive: top centre, like a tab, so it
-/// stays clear of a PDF's page label (top left), the Pin and Fill/Fit buttons (top right) and
-/// a workbook's sheet tabs (bottom). Returns where it was drawn.
+/// The rounded capsule "Back" pill over a drilled-in child preview (drawn only in legacy /
+/// hosted mode and direct unit tests; QView's native topbar replaces it on desktop).
 fn back_button(f: &mut Frame, vp: &Viewport, m: &dyn Measure) -> Rect {
-    let style = TextStyle::sized(vp.px(12)).colored(Color::hex(0xFFFFFF));
+    let u = vp.zoomed(1.0);
+    let ui = theme::ui_colors();
+    let style = TextStyle { align: Align::Center, ..TextStyle::sized(u.px(12)).colored(ui.text) };
     let text = "\u{2039}  返回列表";
-    let w = m.text_width(text, &style) + vp.px(20);
-    let h = m.line_height(&style) + vp.px(8);
-    let r = Rect::new((vp.width - w) / 2, vp.px(8), w, h);
-    f.fill(r, Color::hex(0x2B2B2B));
-    f.text(Rect::new(r.x + vp.px(10), r.y + vp.px(4), w - vp.px(20), h), text, style);
+    let lh = m.line_height(&style);
+    let w = m.text_width(text, &style) + u.px(24);
+    let h = (lh + u.px(10)).max(u.px(26));
+    let r = Rect::new((vp.width - w) / 2, u.px(8), w, h);
+    let radius = (h as f32 * 0.5).min(u.px(14) as f32);
+    ui_icons::rounded_box(f, Rect::new(r.x, r.y + u.px(1).max(1), r.w, r.h), radius, Some(ui.paper_shadow), None);
+    ui_icons::rounded_box(f, r, radius, Some(ui.popover_bg), Some((ui.border_strong, u.px(1).max(1) as f32, Dash::Solid)));
+    f.text(Rect::new(r.x, r.y + (r.h - lh) / 2, r.w, lh), text, style);
     r
 }
 
 fn inside(r: Rect, x: i32, y: i32) -> bool {
-    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+    r.w > 0 && r.h > 0 && x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
 }
 
 /// Where the rows go in a viewport.
@@ -1609,20 +1689,28 @@ impl Listing {
     }
 }
 
-/// A small solid triangle centred on (`cx`, `cy`), `s` from centre to tip: pointing down for
-/// an open folder, right for a closed one. Drawn as one-pixel strips, so no shapes.
+/// A crisp anti-aliased chevron centred on (`cx`, `cy`), pointing down (`v`) for an open
+/// folder or right (`>`) for a closed one.
 fn arrow(f: &mut Frame, cx: i32, cy: i32, s: i32, open: bool, color: Color) {
-    if open {
-        for j in 0..=s {
-            let half = s - j;
-            f.fill(Rect::new(cx - half, cy - s / 2 + j, 2 * half + 1, 1), color);
-        }
+    let box_sz = (s * 2 + 4).max(10);
+    let rect = Rect::new(cx - box_sz / 2, cy - box_sz / 2, box_sz, box_sz);
+    let m = box_sz as f32 * 0.5;
+    let d = (s as f32).max(2.5);
+    let segs = if open {
+        vec![
+            Seg::Move(m - d * 0.85, m - d * 0.35),
+            Seg::Line(m, m + d * 0.50),
+            Seg::Line(m + d * 0.85, m - d * 0.35),
+        ]
     } else {
-        for j in -s..=s {
-            let w = s - j.abs() + 1;
-            f.fill(Rect::new(cx - s / 2, cy + j, w, 1), color);
-        }
-    }
+        vec![
+            Seg::Move(m - d * 0.35, m - d * 0.85),
+            Seg::Line(m + d * 0.50, m),
+            Seg::Line(m - d * 0.35, m + d * 0.85),
+        ]
+    };
+    let pen = Pen { color, width: (d * 0.36).clamp(1.25, 2.0), dash: Dash::Solid };
+    f.shape(rect, Arc::new(Vector { segs, fill: None, pen: Some(pen) }));
 }
 
 #[cfg(test)]

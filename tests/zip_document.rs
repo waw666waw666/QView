@@ -39,7 +39,7 @@ fn a_zip_lists_its_files_with_paths_sizes_and_dates() {
     assert!(pos("Readme.txt") < pos("a.csv"), "folders first: {t:?}");
     assert!(pos("a.csv") < pos("caf\u{e9}.txt"), "{t:?}");
     assert_eq!(t.iter().filter(|s| *s == "docs").count(), 1, "{t:?}");
-    assert_eq!(t.first().map(String::as_str), Some("3 files in 1 folder, 2.5 KB"), "{t:?}");
+    assert_eq!(t.first().map(String::as_str), Some("3 个文件，1 个文件夹，2.5 KB"), "{t:?}");
     assert!(t.iter().any(|s| s == "2.5 KB"), "uncompressed size: {t:?}");
     assert!(t.iter().any(|s| s == "3 bytes"), "{t:?}");
     assert!(t.iter().any(|s| s == "2021-03-04 12:30"), "the stored local date as is: {t:?}");
@@ -51,7 +51,7 @@ fn an_empty_zip_says_so() {
     let p = dir.join("empty.zip");
     zip::ZipWriter::new(std::fs::File::create(&p).unwrap()).finish().unwrap();
     let mut doc = open(&p);
-    assert_eq!(texts(&mut doc, Viewport::new(600, 400)), vec!["This zip file is empty"]);
+    assert_eq!(texts(&mut doc, Viewport::new(600, 400)), vec!["此压缩包为空"]);
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn a_big_zip_shows_500_entries_and_counts_the_rest() {
     assert_eq!(all.iter().filter(|s| s.ends_with(".txt")).count(), 500);
     for _ in 0..200 {
         let t = texts(&mut doc, Viewport::new(600, 1_000_000));
-        if t.iter().any(|s| s == "and 703 more") {
+        if t.iter().any(|s| s == "另外还有 703 项") {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));

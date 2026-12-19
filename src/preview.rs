@@ -136,6 +136,15 @@ impl Preview {
         self.vp = self.vp.scrolled(self.vp.scroll_x, y).clamped(self.extent);
     }
 
+    /// Pops one level of drilled-in folder/archive subview, restoring its saved scroll position.
+    pub fn go_back(&mut self) -> bool {
+        let Some(back) = self.doc.go_back() else { return false };
+        self.vp = back;
+        self.selection = Selection::None;
+        self.text_lines = None;
+        true
+    }
+
     /// Current vertical scroll ratio `[0.0, 1.0]` for preserving position across DOCX mode hot-swaps.
     pub fn scroll_ratio(&self) -> f64 {
         let max_y = (self.extent.height - self.vp.height).max(0);
@@ -545,6 +554,7 @@ impl Preview {
         self.vp.width = width;
         self.vp.height = height;
         crate::documents::page_stack::set_show_label(self.legacy_overlays);
+        crate::documents::listing::set_show_back_button(self.legacy_overlays);
         let cells = self.selection.cells();
         let (mut frame, mut tabs) = view_with_tabs(self.doc.as_mut(), &Viewport { cells, ..self.vp }, measure);
         let clamped = self.vp.clamped(frame.extent);

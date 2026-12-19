@@ -126,7 +126,7 @@ fn a_huge_document_stops_at_the_cap_and_says_so() {
     // As the window does: when the answer says the end moved, view again at the real end.
     let f = doc.view(&end, &FixedMeasure);
     let t = doc.view(&end.clamped(f.extent), &FixedMeasure).texts().join(" ");
-    assert!(t.contains("Only the first part of this document is shown"), "{t}");
+    assert!(t.contains("仅显示文档前部内容"), "{t}");
 }
 
 #[test]

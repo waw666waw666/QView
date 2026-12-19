@@ -348,10 +348,25 @@ pub trait Document {
         false
     }
 
-    /// True while a container listing (folder or archive) is showing a drilled-in child preview
-    /// with its own Back button, so an outer listing lets clicks step back one level at a time.
+    /// True while a container listing (folder or archive) is showing a drilled-in child preview.
     fn in_subview(&self) -> bool {
         false
+    }
+
+    /// Breadcrumb trail of opened subview item names (outermost first, e.g. `["docs", "说明.md"]`).
+    fn subview_trail(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Real on-disk path of the innermost drilled-in item (when opened from a folder), for
+    /// Open external, Reveal in Explorer, Copy path, and DOCX Word-PDF matching.
+    fn subview_path(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Pops one level of drilled-in subview and returns the saved viewport to restore.
+    fn go_back(&mut self) -> Option<Viewport> {
+        None
     }
 }
 

@@ -153,7 +153,7 @@ pub struct Flowed {
 /// The note under a document the budget cut off.
 pub fn capped_note(pal: &Palette) -> Para {
     let style = RunStyle { italic: Some(true), color: Some(pal.soft), ..RunStyle::default() };
-    Para { inlines: vec![Inline::Text("Only the first part of this document is shown".to_string(), style)], before: 240, ..Para::default() }
+    Para { inlines: vec![Inline::Text("仅显示文档前部内容".to_string(), style)], before: 240, ..Para::default() }
 }
 
 #[cfg(test)]
@@ -195,6 +195,6 @@ mod tests {
         let f = b.finish(Vec::new());
         assert!(f.capped);
         let [Block::Para(p)] = f.blocks.as_slice() else { panic!("one note paragraph") };
-        assert!(matches!(&p.inlines[0], Inline::Text(t, _) if t.starts_with("Only the first part")));
+        assert!(matches!(&p.inlines[0], Inline::Text(t, _) if t.starts_with("仅显示文档前部内容")));
     }
 }
