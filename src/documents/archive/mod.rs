@@ -90,7 +90,7 @@ fn kind_of(b: &[u8]) -> Option<Kind> {
     }
 }
 
-const EMPTY: &str = "This archive is empty";
+const EMPTY: &str = "此压缩包为空";
 
 const EOCD: u32 = 0x0605_4b50;
 const EOCD64_LOCATOR: u32 = 0x0706_4b50;
@@ -103,13 +103,13 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     // Many files that aren't disc images end in .img (disk images, firmware, pictures): those
     // show as if no format claimed them.
     let img = crate::documents::has_extension(path, "img");
-    let file = crate::documents::file_access::open(path).map_err(|e| format!("This archive can't be read: {e}"))?;
-    let len = file.metadata().map_err(|e| format!("This archive can't be read: {e}"))?.len();
+    let file = crate::documents::file_access::open(path).map_err(|e| format!("无法读取此压缩包：{e}"))?;
+    let len = file.metadata().map_err(|e| format!("无法读取此压缩包：{e}"))?.len();
     if len == 0 {
-        return if img { Ok(crate::documents::unclaimed(path, ctx)) } else { Err("This file is empty".to_string()) };
+        return if img { Ok(crate::documents::unclaimed(path, ctx)) } else { Err("此文件为空".to_string()) };
     }
     // SAFETY: read-only map; a file truncated under us faults like any other read error would.
-    let map = crate::documents::map_file(file.file(), ctx).map_err(|e| format!("This archive can't be read: {e}"))?;
+    let map = crate::documents::map_file(file.file(), ctx).map_err(|e| format!("无法读取此压缩包：{e}"))?;
     let kind = kind_of(&map);
     if img && kind != Some(Kind::Iso) {
         drop(map);
@@ -121,7 +121,7 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
             let extract: listing::Extract = Arc::new(move |wanted, limit, sink| extract_zip(&p, wanted, limit, sink));
             let p = path.to_path_buf();
             let again: listing::Again = Arc::new(move || Ok(Box::new(Entries::new(reopen(&p)?)?)));
-            Ok(listing::new_with(Entries::new(map)?, Cost::Cheap, "zip", "This zip file is empty", ctx, Some(extract), Some(again)))
+            Ok(listing::new_with(Entries::new(map)?, Cost::Cheap, "zip", "此压缩包为空", ctx, Some(extract), Some(again)))
         }
         Some(Kind::SevenZ) => {
             let p = path.to_path_buf();
@@ -148,7 +148,7 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
             let extract: listing::Extract = Arc::new(move |wanted, limit, sink| iso::extract(&p, wanted, limit, sink));
             let p = path.to_path_buf();
             let again: listing::Again = Arc::new(move || Ok(Box::new(iso::entries(reopen(&p)?)?)));
-            Ok(listing::new_with(iso::entries(map)?, Cost::Cheap, "iso", "This disc image is empty", ctx, Some(extract), Some(again)))
+            Ok(listing::new_with(iso::entries(map)?, Cost::Cheap, "iso", "此光盘镜像为空", ctx, Some(extract), Some(again)))
         }
         Some(k @ (Kind::Gzip | Kind::Xz | Kind::Bzip2)) => stream::open(map, k, path, ctx),
         None => Err("This isn't an archive qlite can list, or it is damaged".to_string()),
@@ -157,8 +157,8 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
 
 /// Maps the archive at `p` again (for "Show all", or to copy a file out of a tar).
 fn reopen(p: &Path) -> Result<FileBytes, String> {
-    let file = crate::documents::file_access::open(p).map_err(|e| format!("This archive can't be read: {e}"))?;
-    crate::documents::map_file(file.file(), &OpenContext::default()).map_err(|e| format!("This archive can't be read: {e}"))
+    let file = crate::documents::file_access::open(p).map_err(|e| format!("无法读取此压缩包：{e}"))?;
+    crate::documents::map_file(file.file(), &OpenContext::default()).map_err(|e| format!("无法读取此压缩包：{e}"))
 }
 
 /// The central directory's entries, read lazily from the map. Folders are skipped: every file
@@ -181,7 +181,7 @@ pub(super) fn u64_at(b: &[u8], i: usize) -> Option<u64> {
 
 impl Entries {
     pub fn new(map: FileBytes) -> Result<Entries, String> {
-        let (pos, end) = directory(&map).ok_or("This isn't a zip file, or it is damaged")?;
+        let (pos, end) = directory(&map).ok_or("不是有效的 ZIP 压缩包，或文件已损坏")?;
         Ok(Entries { map, pos, end })
     }
 }
@@ -233,12 +233,20 @@ pub(super) fn dos_time(date: u16, time: u16) -> Option<CivilTime> {
     })
 }
 
-/// A name as stored: UTF-8 when the entry says so (or it is plain ASCII), else code page 437.
+/// A name as stored: UTF-8 when the entry says so or is valid UTF-8, else the OS OEM
+/// code page (`CP_OEMCP = 1`: CP936/GBK on Chinese Windows, CP437 on Western Windows),
+/// falling back to CP437 / Latin-1 off Windows.
 fn name(raw: &[u8], utf8: bool) -> String {
     if utf8 || raw.is_ascii() {
         return String::from_utf8_lossy(raw).into_owned();
     }
-    (locale::get().codepage_decode)(437, raw).unwrap_or_else(|| raw.iter().map(|&c| c as char).collect())
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_string();
+    }
+    let loc = locale::get();
+    (loc.codepage_decode)(1, raw)
+        .or_else(|| (loc.codepage_decode)(437, raw))
+        .unwrap_or_else(|| raw.iter().map(|&c| c as char).collect())
 }
 
 /// The directory ends where its size says; a record that breaks off before that is damage.
@@ -337,9 +345,9 @@ impl Iterator for Entries {
 /// deflated, as nearly every zip is. The directory is read once, then each file straight from
 /// the map.
 fn extract_zip(path: &Path, wanted: &[String], limit: u64, sink: listing::Sink<'_>) -> Result<(), String> {
-    let file = crate::documents::file_access::open(path).map_err(|e| format!("This archive can't be read: {e}"))?;
-    let map = crate::documents::map_file(file.file(), &OpenContext::default()).map_err(|e| format!("This archive can't be read: {e}"))?;
-    let (mut pos, end) = directory(&map).ok_or("This isn't a zip file, or it is damaged")?;
+    let file = crate::documents::file_access::open(path).map_err(|e| format!("无法读取此压缩包：{e}"))?;
+    let map = crate::documents::map_file(file.file(), &OpenContext::default()).map_err(|e| format!("无法读取此压缩包：{e}"))?;
+    let (mut pos, end) = directory(&map).ok_or("不是有效的 ZIP 压缩包，或文件已损坏")?;
     let b = &map[..end];
     let mut found: HashMap<&str, Record> = HashMap::new();
     while found.len() < wanted.len() {
@@ -367,13 +375,13 @@ fn extract_zip(path: &Path, wanted: &[String], limit: u64, sink: listing::Sink<'
             map.get(data_at..data_at.checked_add(usize::try_from(r.packed).ok()?)?)
         });
         let Some(mut data) = data else {
-            sink(w, Err("This archive is damaged".to_string()))?;
+            sink(w, Err("压缩包文件已损坏".to_string()))?;
             continue;
         };
         match r.method {
             0 => sink(w, Ok(&mut data))?,
             8 => sink(w, Ok(&mut flate2::read::DeflateDecoder::new(data)))?,
-            m => sink(w, Err(format!("This file is packed in a way qlite can't unpack (zip method {m})")))?,
+            m => sink(w, Err(format!("此文件采用了暂不支持的 ZIP 压缩方式（method {m}）")))?,
         }
     }
     Ok(())

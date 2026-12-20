@@ -11,6 +11,16 @@ use windows::{
     },
 };
 
+/// Maximum cached GDI fonts before LRU eviction prevents handle leaks across zoom/font previews.
+const MAX_FONT_CACHE: usize = 128;
+/// Maximum cached solid GDI brushes kept across paints.
+const MAX_BRUSH_CACHE: usize = 64;
+/// Minimum pixel area below which `AlphaScratch` stays allocated to avoid tiny-icon churn.
+const ALPHA_SCRATCH_SMALL_AREA: u64 = 256 * 256;
+/// Stack UTF-16 buffer capacity for short text draws (`text.len() <= 64` always produces <= 64 code units).
+const UTF16_STACK_CAP: usize = 128;
+const UTF16_STACK_MAX_BYTES: usize = 64;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct FontKey {
     size: i32,
@@ -22,9 +32,114 @@ struct FontKey {
     angle: i16,
 }
 
-/// Fonts created on demand and kept for the life of the Viewer, plus a memory DC for measuring.
+/// Reusable 32-bit top-down premultiplied-alpha DIB scratch surface for `paint_see_through`
+/// and `paint_marks`, avoiding per-draw `CreateCompatibleDC`/`CreateDIBSection` churn.
+struct AlphaScratch {
+    mdc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    width: i32,
+    height: i32,
+}
+
+impl AlphaScratch {
+    fn new() -> Self {
+        AlphaScratch {
+            mdc: HDC::default(),
+            bmp: HBITMAP::default(),
+            old: HGDIOBJ::default(),
+            bits: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+
+    fn release_bitmap(&mut self) {
+        unsafe {
+            if !self.mdc.is_invalid() && !self.old.is_invalid() {
+                SelectObject(self.mdc, self.old);
+                self.old = HGDIOBJ::default();
+            }
+            if !self.bmp.is_invalid() {
+                let _ = DeleteObject(self.bmp);
+                self.bmp = HBITMAP::default();
+            }
+        }
+        self.bits = std::ptr::null_mut();
+        self.width = 0;
+        self.height = 0;
+    }
+
+    fn release(&mut self) {
+        self.release_bitmap();
+        unsafe {
+            if !self.mdc.is_invalid() {
+                let _ = DeleteDC(self.mdc);
+                self.mdc = HDC::default();
+            }
+        }
+    }
+
+    unsafe fn ensure(&mut self, hdc: HDC, w: i32, h: i32, allow_shrink: bool) -> bool {
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        let Some(need_area) = (w as u64).checked_mul(h as u64) else { return false };
+        if need_area.checked_mul(4).is_none() {
+            return false;
+        }
+        if !self.mdc.is_invalid()
+            && !self.bmp.is_invalid()
+            && !self.bits.is_null()
+            && self.width >= w
+            && self.height >= h
+        {
+            let cur_area = self.width as u64 * self.height as u64;
+            let oversized = allow_shrink && cur_area > need_area.saturating_mul(4).max(ALPHA_SCRATCH_SMALL_AREA);
+            if !oversized {
+                return true;
+            }
+        }
+        self.release_bitmap();
+        if self.mdc.is_invalid() {
+            self.mdc = CreateCompatibleDC(hdc);
+            if self.mdc.is_invalid() {
+                return false;
+            }
+        }
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(hdc, &bitmap_info(w, h), DIB_RGB_COLORS, &mut bits, None, 0) else {
+            return false;
+        };
+        if bmp.is_invalid() || bits.is_null() {
+            if !bmp.is_invalid() {
+                let _ = DeleteObject(bmp);
+            }
+            return false;
+        }
+        self.old = SelectObject(self.mdc, bmp);
+        self.bmp = bmp;
+        self.bits = bits as *mut u8;
+        self.width = w;
+        self.height = h;
+        true
+    }
+}
+
+impl Drop for AlphaScratch {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Fonts, solid brushes and alpha scratch DIB cached on demand for the life of the Viewer,
+/// plus a memory DC for measuring.
 pub struct Gdi {
-    fonts: RefCell<HashMap<FontKey, HFONT>>,
+    fonts: RefCell<HashMap<FontKey, (HFONT, u64)>>,
+    font_clock: Cell<u64>,
+    brushes: RefCell<HashMap<Color, HBRUSH>>,
+    alpha_scratch: RefCell<AlphaScratch>,
     mdc: HDC,
     /// Fonts created so far (debug mode reports how many each paint added).
     pub fonts_created: Cell<u32>,
@@ -42,7 +157,14 @@ pub struct PaintStats {
 
 impl Gdi {
     pub fn new() -> Self {
-        Gdi { fonts: RefCell::new(HashMap::new()), mdc: unsafe { CreateCompatibleDC(None) }, fonts_created: Cell::new(0) }
+        Gdi {
+            fonts: RefCell::new(HashMap::new()),
+            font_clock: Cell::new(0),
+            brushes: RefCell::new(HashMap::new()),
+            alpha_scratch: RefCell::new(AlphaScratch::new()),
+            mdc: unsafe { CreateCompatibleDC(None) },
+            fonts_created: Cell::new(0),
+        }
     }
 
     fn font(&self, s: &TextStyle) -> HFONT {
@@ -55,7 +177,25 @@ impl Gdi {
             strike: s.strike,
             angle: s.angle,
         };
-        *self.fonts.borrow_mut().entry(key).or_insert_with(|| unsafe {
+        let tick = self.font_clock.get().wrapping_add(1);
+        self.font_clock.set(tick);
+        let mut cache = self.fonts.borrow_mut();
+        if let Some((font, used)) = cache.get_mut(&key) {
+            *used = tick;
+            return *font;
+        }
+        // Evict the least-recently-used font when hitting the handle cap so the currently
+        // selected DC font (which has the newest tick) is never deleted while selected.
+        if cache.len() >= MAX_FONT_CACHE {
+            if let Some(evict_key) = cache.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) {
+                if let Some((old_font, _)) = cache.remove(&evict_key) {
+                    unsafe {
+                        let _ = DeleteObject(old_font);
+                    }
+                }
+            }
+        }
+        let font = unsafe {
             self.fonts_created.set(self.fonts_created.get() + 1);
             let loaded: Vec<u16>;
             let face = match s.family {
@@ -87,7 +227,31 @@ impl Gdi {
                 0,
                 face,
             )
-        })
+        };
+        cache.insert(key, (font, tick));
+        font
+    }
+
+    /// Returns a cached solid GDI brush for `c` (capped at [`MAX_BRUSH_CACHE`]). Safe to clear
+    /// on overflow because `FillRect` never leaves a brush selected in any DC after returning.
+    fn brush(&self, c: Color) -> HBRUSH {
+        let mut cache = self.brushes.borrow_mut();
+        if let Some(&b) = cache.get(&c) {
+            return b;
+        }
+        if cache.len() >= MAX_BRUSH_CACHE {
+            unsafe {
+                for b in cache.values() {
+                    let _ = DeleteObject(*b);
+                }
+            }
+            cache.clear();
+        }
+        let b = unsafe { CreateSolidBrush(colorref(c)) };
+        if !b.is_invalid() {
+            cache.insert(c, b);
+        }
+        b
     }
 
     fn extent(&self, hdc: HDC, text: &[u16], s: &TextStyle) -> SIZE {
@@ -104,9 +268,13 @@ impl Gdi {
 impl Drop for Gdi {
     fn drop(&mut self) {
         unsafe {
-            for f in self.fonts.borrow().values() {
+            for (f, _) in self.fonts.borrow().values() {
                 let _ = DeleteObject(*f);
             }
+            for b in self.brushes.borrow().values() {
+                let _ = DeleteObject(*b);
+            }
+            self.alpha_scratch.borrow_mut().release();
             let _ = DeleteDC(self.mdc);
         }
     }
@@ -114,8 +282,18 @@ impl Drop for Gdi {
 
 impl Measure for Gdi {
     fn text_width(&self, text: &str, style: &TextStyle) -> i32 {
-        let t: Vec<u16> = text.encode_utf16().collect();
-        self.extent(self.mdc, &t, style).cx
+        if text.len() <= UTF16_STACK_MAX_BYTES {
+            let mut buf = [0u16; UTF16_STACK_CAP];
+            let mut n = 0;
+            for u in text.encode_utf16() {
+                buf[n] = u;
+                n += 1;
+            }
+            self.extent(self.mdc, &buf[..n], style).cx
+        } else {
+            let t: Vec<u16> = text.encode_utf16().collect();
+            self.extent(self.mdc, &t, style).cx
+        }
     }
     fn line_height(&self, style: &TextStyle) -> i32 {
         let mut tm = TEXTMETRICW::default();
@@ -202,6 +380,9 @@ pub struct Canvas {
     bits: *mut u8,
     width: i32,
     height: i32,
+    /// Reusable scratch buffer for 60fps transition blending (zero per-frame heap allocations;
+    /// shrunk to 0 immediately when transitions end or [`Canvas::release`] runs).
+    blend_scratch: Vec<u8>,
 }
 
 impl Canvas {
@@ -213,10 +394,19 @@ impl Canvas {
             bits: std::ptr::null_mut(),
             width: 0,
             height: 0,
+            blend_scratch: Vec::new(),
         }
     }
 
-    /// Releases the off-screen DIB and memory DC immediately (zero retained RAM when idle).
+    /// Frees any temporary transition scratch memory immediately when idle.
+    pub fn clear_scratch(&mut self) {
+        if !self.blend_scratch.is_empty() || self.blend_scratch.capacity() > 0 {
+            self.blend_scratch.clear();
+            self.blend_scratch.shrink_to_fit();
+        }
+    }
+
+    /// Releases the off-screen DIB, memory DC and scratch buffer immediately (zero retained RAM when idle).
     pub fn release(&mut self) {
         unsafe {
             if !self.mdc.is_invalid() {
@@ -238,6 +428,7 @@ impl Canvas {
         self.bits = std::ptr::null_mut();
         self.width = 0;
         self.height = 0;
+        self.clear_scratch();
     }
 
     unsafe fn ensure(&mut self, hdc: HDC, w: i32, h: i32) -> bool {
@@ -339,13 +530,16 @@ impl Canvas {
             return;
         }
         let stride = self.width as usize * 4;
-        let mut new_buf = vec![0u8; total];
+        if self.blend_scratch.len() < total {
+            self.blend_scratch.resize(total, 0);
+        }
+        let bits = self.bits;
         unsafe {
             let _ = GdiFlush();
             for row in 0..h {
                 let src_off = (doc_rect.y as usize + row) * stride + doc_rect.x as usize * 4;
                 let dst_off = row * row_bytes;
-                std::ptr::copy_nonoverlapping(self.bits.add(src_off), new_buf.as_mut_ptr().add(dst_off), row_bytes);
+                std::ptr::copy_nonoverlapping(bits.add(src_off), self.blend_scratch.as_mut_ptr().add(dst_off), row_bytes);
             }
         }
 
@@ -371,13 +565,14 @@ impl Canvas {
         let (bg_b, bg_g, bg_r) = (bg.b as u32, bg.g as u32, bg.r as u32);
         let dw = doc_rect.w;
         let old_all = &tr.old.bgrx[..total];
+        let new_all = &self.blend_scratch[..total];
 
         unsafe {
             for row in 0..h {
                 let row_off = row * row_bytes;
                 let old_row = &old_all[row_off..row_off + row_bytes];
-                let new_row = &new_buf[row_off..row_off + row_bytes];
-                let dst_ptr = self.bits.add((doc_rect.y as usize + row) * stride + doc_rect.x as usize * 4);
+                let new_row = &new_all[row_off..row_off + row_bytes];
+                let dst_ptr = bits.add((doc_rect.y as usize + row) * stride + doc_rect.x as usize * 4);
                 let dst_row = std::slice::from_raw_parts_mut(dst_ptr, row_bytes);
 
                 for x in 0..dw {
@@ -437,9 +632,7 @@ pub unsafe fn paint_composite(
     let local_doc = Rect::new(doc_rect.x - client.left, doc_rect.y - client.top, doc_rect.w, doc_rect.h);
     let target = canvas.mdc;
 
-    let bg_brush = CreateSolidBrush(colorref(bg));
-    FillRect(target, &local_client, bg_brush);
-    let _ = DeleteObject(bg_brush);
+    FillRect(target, &local_client, gdi.brush(bg));
 
     let mut total = PaintStats::default();
     if local_doc.w > 0 && local_doc.h > 0 {
@@ -458,7 +651,11 @@ pub unsafe fn paint_composite(
 
         if let Some(tr) = transition {
             canvas.blend_transition(local_doc, doc_frame.background, tr);
+        } else {
+            canvas.clear_scratch();
         }
+    } else if transition.is_none() {
+        canvas.clear_scratch();
     }
 
     let st_chrome = paint_items(target, gdi, chrome_frame, local_client, (-client.left, -client.top), false);
@@ -472,6 +669,22 @@ pub unsafe fn paint_composite(
     total
 }
 
+/// Paints `frame` onto `hdc` through a persistent off-screen [`Canvas`], avoiding per-frame
+/// full-window bitmap allocation/destruction during 60fps UI animations (e.g. Settings FLIP drag).
+pub unsafe fn paint_on_canvas(hdc: HDC, canvas: &mut Canvas, gdi: &Gdi, frame: &Frame, client: RECT) -> PaintStats {
+    let (w, h) = (client.right - client.left, client.bottom - client.top);
+    if w <= 0 || h <= 0 {
+        return paint_frame(hdc, gdi, frame, client);
+    }
+    if !canvas.ensure(hdc, w, h) {
+        return paint_frame(hdc, gdi, frame, client);
+    }
+    let local_client = RECT { left: 0, top: 0, right: w, bottom: h };
+    let st = paint_items(canvas.mdc, gdi, frame, local_client, (-client.left, -client.top), true);
+    let _ = BitBlt(hdc, client.left, client.top, w, h, canvas.mdc, 0, 0, SRCCOPY);
+    st
+}
+
 unsafe fn paint_composite_into(
     target: HDC,
     gdi: &Gdi,
@@ -481,9 +694,7 @@ unsafe fn paint_composite_into(
     chrome_frame: &Frame,
     client: RECT,
 ) -> PaintStats {
-    let bg_brush = CreateSolidBrush(colorref(bg));
-    FillRect(target, &client, bg_brush);
-    let _ = DeleteObject(bg_brush);
+    FillRect(target, &client, gdi.brush(bg));
 
     let mut total = PaintStats::default();
     if doc_rect.w > 0 && doc_rect.h > 0 {
@@ -523,42 +734,63 @@ unsafe fn paint_items(
     offset: (i32, i32),
     fill_bg: bool,
 ) -> PaintStats {
+    let timing = super::debug::on();
     let fonts_before = gdi.fonts_created.get();
     let mut st = PaintStats::default();
     let (ox, oy) = offset;
     let shift = |r: Rect| Rect::new(r.x + ox, r.y + oy, r.w, r.h);
-    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
-    let mut brushes: HashMap<Color, HBRUSH> = HashMap::new();
-    let mut brush = |c: Color| *brushes.entry(c).or_insert_with(|| CreateSolidBrush(colorref(c)));
     if fill_bg {
-        FillRect(hdc, &clip_rect, brush(frame.background));
+        FillRect(hdc, &clip_rect, gdi.brush(frame.background));
     }
     SetBkMode(hdc, TRANSPARENT);
     let old_font = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+    let mut active_font: Option<HFONT> = None;
+    let mut utf16_stack = [0u16; UTF16_STACK_CAP];
+    let mut utf16_heap: Vec<u16> = Vec::new();
     // Shapes are drawn with GDI+, which holds the DC until released before GDI draws again.
     let mut canvas = super::gdiplus::Canvas::new(hdc);
     for item in &frame.items {
-        let t = Instant::now();
+        let t = timing.then(Instant::now);
         if !matches!(item, Item::Shape { .. }) {
             canvas.release();
         }
         match item {
             Item::Shape { rect: r, shape } => {
                 canvas.shape(shift(*r), shape);
+                // GDI+ temporarily owns the DC during shapes; force font re-select on next text item.
+                active_font = None;
                 // Counted with fills: both are flat drawing, and the debug log keeps its fields.
-                st.fill_ms += ms(t);
+                if let Some(t) = t {
+                    st.fill_ms += t.elapsed().as_secs_f64() * 1000.0;
+                }
             }
             Item::Fill { rect: r, color } => {
-                FillRect(hdc, &rect(shift(*r)), brush(*color));
-                st.fill_ms += ms(t);
+                FillRect(hdc, &rect(shift(*r)), gdi.brush(*color));
+                if let Some(t) = t {
+                    st.fill_ms += t.elapsed().as_secs_f64() * 1000.0;
+                }
             }
             Item::Text { style, .. } if style.hidden => {}
             Item::Text { rect: r, text, style } => {
                 let r = shift(*r);
                 st.texts += 1;
-                let started = t;
-                let t: Vec<u16> = text.encode_utf16().collect();
-                SelectObject(hdc, gdi.font(style));
+                let units: &[u16] = if text.len() <= UTF16_STACK_MAX_BYTES {
+                    let mut n = 0;
+                    for u in text.encode_utf16() {
+                        utf16_stack[n] = u;
+                        n += 1;
+                    }
+                    &utf16_stack[..n]
+                } else {
+                    utf16_heap.clear();
+                    utf16_heap.extend(text.encode_utf16());
+                    &utf16_heap
+                };
+                let font = gdi.font(style);
+                if active_font != Some(font) {
+                    SelectObject(hdc, font);
+                    active_font = Some(font);
+                }
                 SetTextColor(hdc, colorref(style.color));
                 let (x, y) = if style.angle > 0 {
                     // Rising from the bottom-left corner.
@@ -569,18 +801,30 @@ unsafe fn paint_items(
                 } else {
                     let x = match style.align {
                         Align::Left => r.x,
-                        Align::Center => r.x + (r.w - gdi.extent(hdc, &t, style).cx) / 2,
-                        Align::Right => r.right() - gdi.extent(hdc, &t, style).cx,
+                        Align::Center => {
+                            let mut sz = SIZE::default();
+                            let _ = GetTextExtentPoint32W(hdc, units, &mut sz);
+                            r.x + (r.w - sz.cx) / 2
+                        }
+                        Align::Right => {
+                            let mut sz = SIZE::default();
+                            let _ = GetTextExtentPoint32W(hdc, units, &mut sz);
+                            r.right() - sz.cx
+                        }
                     };
                     (x, r.y)
                 };
                 let clip = rect(r);
-                let _ = ExtTextOutW(hdc, x, y, ETO_CLIPPED, Some(&clip), PCWSTR(t.as_ptr()), t.len() as u32, None);
-                st.text_ms += ms(started);
+                let _ = ExtTextOutW(hdc, x, y, ETO_CLIPPED, Some(&clip), PCWSTR(units.as_ptr()), units.len() as u32, None);
+                if let Some(t) = t {
+                    st.text_ms += t.elapsed().as_secs_f64() * 1000.0;
+                }
             }
             Item::Bitmap { rect: r, bitmap } if bitmap.alpha => {
-                paint_see_through(hdc, shift(*r), bitmap);
-                st.bitmap_ms += ms(t);
+                paint_see_through(hdc, gdi, shift(*r), bitmap);
+                if let Some(t) = t {
+                    st.bitmap_ms += t.elapsed().as_secs_f64() * 1000.0;
+                }
             }
             Item::Bitmap { bitmap, .. } if !whole(bitmap) => {}
             Item::Bitmap { rect: r, bitmap } => {
@@ -619,17 +863,16 @@ unsafe fn paint_items(
                         SRCCOPY,
                     );
                 }
-                st.bitmap_ms += ms(t);
+                if let Some(t) = t {
+                    st.bitmap_ms += t.elapsed().as_secs_f64() * 1000.0;
+                }
             }
         }
     }
     canvas.release();
     SelectObject(hdc, old_font);
     if !frame.marks.is_empty() {
-        paint_marks(hdc, &frame.marks, offset);
-    }
-    for b in brushes.into_values() {
-        let _ = DeleteObject(b);
+        paint_marks(hdc, gdi, &frame.marks, offset);
     }
     st.fonts_created = gdi.fonts_created.get() - fonts_before;
     st
@@ -637,32 +880,25 @@ unsafe fn paint_items(
 
 /// Selected text: the system highlight colour laid over the rects, see-through so text and
 /// page images under it still show.
-unsafe fn paint_marks(hdc: HDC, marks: &[Rect], offset: (i32, i32)) {
+unsafe fn paint_marks(hdc: HDC, gdi: &Gdi, marks: &[Rect], offset: (i32, i32)) {
     let (ox, oy) = offset;
     let c = GetSysColor(COLOR_HIGHLIGHT);
     // One premultiplied BGRA pixel, stretched over each rect.
     const ALPHA: u32 = 0x60;
     let (r, g, b) = (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF);
     let px: u32 = (ALPHA << 24) | ((r * ALPHA / 255) << 16) | ((g * ALPHA / 255) << 8) | (b * ALPHA / 255);
-    let mdc = CreateCompatibleDC(hdc);
-    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-    let Ok(bmp) = CreateDIBSection(hdc, &bitmap_info(1, 1), DIB_RGB_COLORS, &mut bits, None, 0) else {
-        let _ = DeleteDC(mdc);
+    let mut scratch = gdi.alpha_scratch.borrow_mut();
+    if !scratch.ensure(hdc, 1, 1, false) {
         return;
-    };
-    if !bits.is_null() {
-        *(bits as *mut u32) = px;
     }
-    let old = SelectObject(mdc, bmp);
+    let _ = GdiFlush();
+    *(scratch.bits as *mut u32) = px;
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
     for m in marks {
         if m.w > 0 && m.h > 0 {
-            let _ = AlphaBlend(hdc, m.x + ox, m.y + oy, m.w, m.h, mdc, 0, 0, 1, 1, blend);
+            let _ = AlphaBlend(hdc, m.x + ox, m.y + oy, m.w, m.h, scratch.mdc, 0, 0, 1, 1, blend);
         }
     }
-    SelectObject(mdc, old);
-    let _ = DeleteObject(bmp);
-    let _ = DeleteDC(mdc);
 }
 
 /// Whether `bitmap` holds all the pixels its size says (positive sides, worked out without
@@ -672,25 +908,30 @@ fn whole(bitmap: &qlite::documents::Bitmap) -> bool {
 }
 
 /// A picture with premultiplied alpha, blended over what is already drawn.
-unsafe fn paint_see_through(hdc: HDC, r: Rect, bitmap: &qlite::documents::Bitmap) {
+unsafe fn paint_see_through(hdc: HDC, gdi: &Gdi, r: Rect, bitmap: &qlite::documents::Bitmap) {
     if r.w <= 0 || r.h <= 0 || !whole(bitmap) {
         return;
     }
-    let mdc = CreateCompatibleDC(hdc);
-    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-    let Ok(bmp) = CreateDIBSection(hdc, &bitmap_info(bitmap.width, bitmap.height), DIB_RGB_COLORS, &mut bits, None, 0) else {
-        let _ = DeleteDC(mdc);
+    let mut scratch = gdi.alpha_scratch.borrow_mut();
+    if !scratch.ensure(hdc, bitmap.width, bitmap.height, true) {
         return;
-    };
-    if !bits.is_null() {
-        std::ptr::copy_nonoverlapping(bitmap.bgrx.as_ptr(), bits as *mut u8, bitmap.width as usize * bitmap.height as usize * 4);
     }
-    let old = SelectObject(mdc, bmp);
+    let _ = GdiFlush();
+    let row_bytes = bitmap.width as usize * 4;
+    if scratch.width == bitmap.width {
+        std::ptr::copy_nonoverlapping(bitmap.bgrx.as_ptr(), scratch.bits, row_bytes * bitmap.height as usize);
+    } else {
+        let dst_stride = scratch.width as usize * 4;
+        for row in 0..bitmap.height as usize {
+            std::ptr::copy_nonoverlapping(
+                bitmap.bgrx.as_ptr().add(row * row_bytes),
+                scratch.bits.add(row * dst_stride),
+                row_bytes,
+            );
+        }
+    }
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-    let _ = AlphaBlend(hdc, r.x, r.y, r.w, r.h, mdc, 0, 0, bitmap.width, bitmap.height, blend);
-    SelectObject(mdc, old);
-    let _ = DeleteObject(bmp);
-    let _ = DeleteDC(mdc);
+    let _ = AlphaBlend(hdc, r.x, r.y, r.w, r.h, scratch.mdc, 0, 0, bitmap.width, bitmap.height, blend);
 }
 
 fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {

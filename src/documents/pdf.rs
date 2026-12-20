@@ -10,6 +10,7 @@ use std::{
     fs::File,
     io::Cursor,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use pdfium_render::prelude::{
@@ -22,7 +23,7 @@ use super::{
     media,
     outline::OutlineItem,
     page_stack::{self, PageSource, PageStack, PagedDocument, PlacedPage, TextLine, TileCache},
-    show_all, theme, Bitmap, Color, Document, Format, Frame, Measure, OpenContext, Rect, Selectable,
+    show_all, theme, Bitmap, Color, Document, Format, Frame, Item, Measure, OpenContext, Rect, SearchHit, Selectable,
     Size, TextStyle, Viewport, Wrapped,
 };
 
@@ -46,6 +47,27 @@ const MAX_TITLE_BYTES: usize = 4096;
 /// Soft paper colour used behind PDF pages in dark mode (matches v6 prototype).
 const DARK_PAPER: Color = Color::hex(0xEDEDED);
 
+/// Cap on `Ctrl+F` matches scanned across a PDF so single-letter queries on huge files stay snappy.
+const MAX_SEARCH_HITS: usize = 500;
+
+#[derive(Clone, Debug)]
+struct PdfMatch {
+    page: usize,
+    /// Line-grouped bounding boxes `(left, top, right, bottom)` in PDF page points (origin bottom-left).
+    rects: Vec<(f32, f32, f32, f32)>,
+}
+
+fn highlight_bitmap(active: bool) -> Arc<Bitmap> {
+    let bgrx = if active {
+        // Vivid translucent amber (#FF9800 @ alpha 132), premultiplied BGRA.
+        vec![0, 78, 132, 132]
+    } else {
+        // Soft translucent yellow (#FFE650 @ alpha 96), premultiplied BGRA.
+        vec![30, 86, 96, 96]
+    };
+    Arc::new(Bitmap { alpha: true, width: 1, height: 1, bgrx })
+}
+
 pub struct PdfPages {
     pdfium: &'static Pdfium,
     doc: PdfDocument<'static>,
@@ -55,6 +77,15 @@ pub struct PdfPages {
     words: Vec<(usize, Vec<Word>)>,
     /// Last theme mode used for cached tiles; a change clears the tile cache.
     last_dark: bool,
+    /// Active `Ctrl+F` query (lowercased, trimmed).
+    search_query: String,
+    /// Matches for `search_query` across pages in document order.
+    search_matches: Vec<PdfMatch>,
+    /// Active match index in `search_matches`.
+    search_active: Option<usize>,
+    /// Shared 1x1 translucent highlight bitmaps for inactive / active search hits.
+    hl_match: Arc<Bitmap>,
+    hl_active: Arc<Bitmap>,
 }
 
 /// Thin wrapper around `PagedDocument<PdfPages>` that exposes extracted PDF bookmarks/outline
@@ -127,6 +158,10 @@ impl Document for PdfDocumentView {
         self.inner.stop_before_exit()
     }
 
+    fn page_count(&self) -> Option<usize> {
+        self.inner.page_count()
+    }
+
     fn page_at(&self, vp: &Viewport) -> Option<usize> {
         self.inner.page_at(vp)
     }
@@ -171,6 +206,47 @@ impl Document for PdfDocumentView {
             }
         }
         Some(active)
+    }
+
+    fn search(&mut self, query: &str, vp: &Viewport, _measure: &dyn Measure) -> Vec<SearchHit> {
+        let count = self.inner.stack().len();
+        self.inner.source_mut().run_search(query, count);
+        let stack = self.inner.stack();
+        let scale = stack.scale(vp);
+        let top_pad = vp.zoomed(1.0).px(80);
+        self.inner
+            .source()
+            .search_matches
+            .iter()
+            .map(|m| {
+                let y = if let Some(&(_, top_pt, _, _)) = m.rects.first() {
+                    let page_top = stack.page_top_y(vp, m.page).unwrap_or(0.0);
+                    let page_h = stack.page_size(m.page).map_or(0.0, |(_, h)| h as f64);
+                    let match_y = (page_top + (page_h - top_pt as f64) * scale).round() as i32;
+                    (match_y - top_pad).max(0)
+                } else {
+                    stack.page_scroll(vp, m.page).unwrap_or(0)
+                };
+                SearchHit {
+                    y,
+                    page: Some(m.page),
+                    label: Some(format!("第 {} 页", m.page + 1)),
+                }
+            })
+            .collect()
+    }
+
+    fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        let count = self.inner.stack().len();
+        let src = self.inner.source_mut();
+        if query.trim().is_empty() {
+            src.search_query.clear();
+            src.search_matches.clear();
+            src.search_active = None;
+        } else {
+            src.run_search(query, count);
+            src.search_active = active;
+        }
     }
 }
 
@@ -291,6 +367,31 @@ fn pdfium(ctx: &OpenContext) -> Result<&'static Pdfium, String> {
 }
 
 impl PdfPages {
+    /// Runs case-insensitive search across PDF pages via PDFium's text layer (cached by query).
+    fn run_search(&mut self, query: &str, page_count: usize) {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            self.search_query.clear();
+            self.search_matches.clear();
+            self.search_active = None;
+            return;
+        }
+        if needle == self.search_query {
+            return;
+        }
+        self.search_query = needle.clone();
+        self.search_matches.clear();
+        let b = self.pdfium.bindings();
+        for p in 0..page_count {
+            if self.search_matches.len() >= MAX_SEARCH_HITS {
+                break;
+            }
+            if let Ok(page) = self.doc.pages().get(p as PdfPageIndex) {
+                find_page_matches(b, b.get_handle_from_page(&page), p, &needle, MAX_SEARCH_HITS, &mut self.search_matches);
+            }
+        }
+    }
+
     /// Extracts PDF bookmarks (up to depth 3, max 200 items), falling back to clean per-page
     /// entries ("第 1 页" ..) on multi-page PDFs with fewer than 2 bookmarks.
     pub fn extract_outline(&self, page_count: usize) -> Vec<OutlineItem> {
@@ -314,6 +415,69 @@ impl PdfPages {
         }
         out
     }
+}
+
+fn find_page_matches(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    page_index: usize,
+    needle: &str,
+    limit: usize,
+    out: &mut Vec<PdfMatch>,
+) {
+    if out.len() >= limit || needle.is_empty() {
+        return;
+    }
+    // SAFETY: `page` is valid for this call; `tp` is closed before returning.
+    let tp = unsafe { b.FPDFText_LoadPage(page) };
+    if tp.is_null() {
+        return;
+    }
+    let n = unsafe { b.FPDFText_CountChars(tp) }.max(0);
+    if n == 0 {
+        unsafe { b.FPDFText_ClosePage(tp) };
+        return;
+    }
+    let mut hay = String::with_capacity(n as usize);
+    let mut byte_to_char: Vec<(usize, i32)> = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let u = unsafe { b.FPDFText_GetUnicode(tp, i) };
+        let c = if u == 2 { '-' } else { char::from_u32(u).unwrap_or(' ') };
+        for lc in c.to_lowercase() {
+            byte_to_char.push((hay.len(), i));
+            hay.push(lc);
+        }
+    }
+    let mut pos = 0usize;
+    while out.len() < limit {
+        let Some(rel) = hay[pos..].find(needle) else { break };
+        let start_byte = pos + rel;
+        let end_byte = start_byte + needle.len();
+        let i0_pos = byte_to_char.partition_point(|&(off, _)| off < start_byte);
+        let i1_pos = byte_to_char.partition_point(|&(off, _)| off < end_byte).saturating_sub(1);
+        if let (Some(&(_, ci0)), Some(&(_, ci1))) = (byte_to_char.get(i0_pos), byte_to_char.get(i1_pos)) {
+            let mut rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+            for ci in ci0..=ci1 {
+                let mut r = FS_RECTF { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
+                if unsafe { b.FPDFText_GetLooseCharBox(tp, ci, &mut r) } != 0 && r.top > r.bottom {
+                    if let Some(last) = rects.last_mut() {
+                        let mid = (r.top + r.bottom) * 0.5;
+                        if mid < last.1 && mid > last.3 {
+                            last.0 = last.0.min(r.left);
+                            last.1 = last.1.max(r.top);
+                            last.2 = last.2.max(r.right);
+                            last.3 = last.3.min(r.bottom);
+                            continue;
+                        }
+                    }
+                    rects.push((r.left, r.top, r.right, r.bottom));
+                }
+            }
+            out.push(PdfMatch { page: page_index, rects });
+        }
+        pos = end_byte;
+    }
+    unsafe { b.FPDFText_ClosePage(tp) };
 }
 
 fn walk_bookmarks(
@@ -408,6 +572,11 @@ pub fn open_from_file(file: File, ctx: &OpenContext) -> Result<Box<dyn Document>
         cache: TileCache::new(CACHE_BYTES),
         words: Vec::new(),
         last_dark: theme::is_dark(),
+        search_query: String::new(),
+        search_matches: Vec::new(),
+        search_active: None,
+        hl_match: highlight_bitmap(false),
+        hl_active: highlight_bitmap(true),
     };
     let outline = pages.extract_outline(sizes.len());
     let inner = PagedDocument::new(stack, pages);
@@ -466,8 +635,10 @@ fn render_tile(b: &dyn PdfiumLibraryBindings, page: FPDF_PAGE, scale: f64, src: 
 impl PageSource for PdfPages {
     const KIND: &'static str = "pdf";
     const VIEW_KEY: &'static str = "pdf";
+    const PAPER_SHADOW: bool = true;
 
     fn draw_page(&mut self, f: &mut Frame, placed: &PlacedPage, scale: f64, window: Size, _m: &dyn Measure) {
+        self.cache.set_budget(page_stack::tile_cache_budget(window));
         let dark = theme::is_dark();
         if dark != self.last_dark {
             self.cache.clear();
@@ -475,16 +646,49 @@ impl PageSource for PdfPages {
         }
         // Paper colour under the page, so a tile that fails or is still missing shows cleanly.
         f.fill(placed.rect, if dark { DARK_PAPER } else { Color::WHITE });
-        let PdfPages { pdfium, doc, cache, .. } = self;
-        let b = pdfium.bindings();
-        let mut page = None;
-        page_stack::draw_tiled(f, cache, placed, window, |src| {
-            // Load (parse) the page once per paint, only if a tile is missing.
-            if page.is_none() {
-                page = doc.pages().get(placed.index as PdfPageIndex).ok();
+        {
+            let PdfPages { pdfium, doc, cache, .. } = self;
+            let b = pdfium.bindings();
+            let mut page = None;
+            page_stack::draw_tiled(f, cache, placed, window, |src| {
+                // Load (parse) the page once per paint, only if a tile is missing.
+                if page.is_none() {
+                    page = doc.pages().get(placed.index as PdfPageIndex).ok();
+                }
+                page.as_ref().and_then(|p| render_tile(b, b.get_handle_from_page(p), scale, src, dark))
+            });
+        }
+        if !self.search_matches.is_empty() {
+            let r = placed.rect;
+            let page_h = r.h as f64 / scale.max(1e-6);
+            let win = Rect::new(0, 0, window.width, window.height);
+            for (idx, m) in self.search_matches.iter().enumerate() {
+                if m.page != placed.index {
+                    continue;
+                }
+                let bmp = if self.search_active == Some(idx) {
+                    self.hl_active.clone()
+                } else {
+                    self.hl_match.clone()
+                };
+                for &(left, top, right, bottom) in &m.rects {
+                    let x0 = r.x + (left as f64 * scale).round() as i32;
+                    let y0 = r.y + ((page_h - top as f64) * scale).round() as i32;
+                    let x1 = r.x + (right as f64 * scale).round() as i32;
+                    let y1 = r.y + ((page_h - bottom as f64) * scale).round() as i32;
+                    let cx0 = x0.max(win.x);
+                    let cy0 = y0.max(win.y);
+                    let cx1 = x1.min(win.right());
+                    let cy1 = y1.min(win.bottom());
+                    if cx1 > cx0 && cy1 > cy0 {
+                        f.items.push(Item::Bitmap {
+                            rect: Rect::new(cx0, cy0, cx1 - cx0, cy1 - cy0),
+                            bitmap: bmp.clone(),
+                        });
+                    }
+                }
             }
-            page.as_ref().and_then(|p| render_tile(b, b.get_handle_from_page(p), scale, src, dark))
-        });
+        }
     }
 
     fn end_frame(&mut self) {

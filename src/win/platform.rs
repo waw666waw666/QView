@@ -20,11 +20,44 @@ use qlite::documents::{
     Bitmap, Color, Size,
 };
 use windows::Win32::{
-    Foundation::{HWND, SYSTEMTIME},
+    Foundation::{HWND, LPARAM, SYSTEMTIME, WPARAM},
     Graphics::Gdi::InvalidateRect,
     Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS},
     System::Time::SystemTimeToTzSpecificLocalTime,
+    UI::WindowsAndMessaging::{PostMessageW, WM_APP},
 };
+
+/// Posted to the Viewer window whenever a document queues a deferred side effect
+/// (copy text, look up hash, open URL, FileCard action) so IPC never runs inside `STATE.borrow_mut()`.
+pub const WM_APP_DEFERRED_ACTION: u32 = WM_APP + 19;
+
+/// Side effects requested from inside `Document::click` / `Preview::press`, executed by the
+/// Viewer after releasing `STATE.borrow_mut()` to prevent Win32 message reentrancy aborts.
+#[derive(Clone, Debug)]
+pub enum DeferredAction {
+    CopyText(String),
+    LookUpHash(String),
+    OpenUrl(String),
+    ViewerAction(String),
+}
+
+static DEFERRED_ACTIONS: Mutex<Vec<DeferredAction>> = Mutex::new(Vec::new());
+
+fn enqueue_deferred(action: DeferredAction) {
+    DEFERRED_ACTIONS.lock().unwrap_or_else(|e| e.into_inner()).push(action);
+    let h = WINDOW.load(Ordering::Acquire);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut _), WM_APP_DEFERRED_ACTION, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Drains all queued document side effects. Must be called by the Viewer only when `STATE` is NOT borrowed.
+pub fn take_deferred_actions() -> Vec<DeferredAction> {
+    let mut g = DEFERRED_ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *g)
+}
 
 use super::wic;
 
@@ -32,6 +65,7 @@ use super::wic;
 /// opens.
 pub fn install() {
     locale::install(Locale { local_time, ansi_decode, codepage_decode });
+    qlite::documents::file_card::install_action_hook(trigger_action);
 }
 
 /// What documents get from Windows.
@@ -53,6 +87,8 @@ pub static WINDOWS: Platform = Platform {
     copy_out: super::copy_out::start,
     on_network: |p| super::on_network(p.as_os_str()),
     request_word_pdf,
+    open_url,
+    trigger_action,
 };
 
 /// How the Viewer's documents reach outside themselves: threads, this window, Windows.
@@ -149,19 +185,24 @@ pub(crate) fn wake() {
 }
 
 fn copy_text(text: &str) {
-    super::viewer::put_on_clipboard(HWND(WINDOW.load(Ordering::Acquire) as *mut _), text);
+    enqueue_deferred(DeferredAction::CopyText(text.to_string()));
 }
 
 /// Through the Helper when there is one: it runs at the user's own integrity, where a
 /// sandboxed Viewer may not be allowed to start a browser. It opens only VirusTotal's page.
 fn look_up_hash(hex: &str) {
-    let Some(url) = qlite::handover::virustotal_url(hex) else { return };
-    if let Some(helper) = super::instance::helper_window() {
-        if super::instance::send(helper, qlite::handover::LOOK_UP_HASH, Some(Path::new(hex))) {
-            return;
-        }
+    enqueue_deferred(DeferredAction::LookUpHash(hex.to_string()));
+}
+
+fn open_url(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        enqueue_deferred(DeferredAction::OpenUrl(trimmed.to_string()));
     }
-    super::update::open_url(&url);
+}
+
+fn trigger_action(action: &str) {
+    enqueue_deferred(DeferredAction::ViewerAction(action.to_string()));
 }
 
 fn request_word_pdf(path: &Path) -> bool {

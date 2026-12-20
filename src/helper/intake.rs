@@ -13,10 +13,11 @@ use std::path::{Path, PathBuf};
 
 use super::Event;
 use crate::handover::{
-    parse_copy_out, parse_decoder_request, parse_file_request, parse_save, parse_word_pdf_request, virustotal_url,
-    CopyOutRequest, DecoderRequest, FileRequest, WordPdfRequest, COPY_OUT, COPY_TEXT, FILE_REQUEST, LOOK_UP_HASH,
-    OPEN_EXTERNAL, OPEN_SETTINGS, PINNED, PIN_REFUSED, RELOAD_SETTINGS, RETIRED, REVEAL_EXPLORER, SAVE_SETTING,
-    SPAWN_DECODER, UNPINNED, WORD_PDF_REQUEST,
+    parse_copy_out, parse_decoder_request, parse_file_request, parse_query_default_app, parse_save,
+    parse_viewer_path_request, parse_word_pdf_request, virustotal_url, CopyOutRequest, DecoderRequest, FileRequest,
+    ViewerPathRequest, WordPdfRequest, COPY_OUT, COPY_TEXT, FILE_REQUEST, LOOK_UP_HASH, OPEN_EXTERNAL, OPEN_SETTINGS,
+    PINNED, PIN_REFUSED, QUERY_DEFAULT_APP, RELOAD_SETTINGS, RETIRED, REVEAL_EXPLORER, SAVE_SETTING, SPAWN_DECODER,
+    UNPINNED, WORD_PDF_REQUEST,
 };
 
 /// Which of the Helper's windows the message reached.
@@ -42,12 +43,14 @@ pub enum Request {
     CopyOut(CopyOutRequest),
     /// Put text on the clipboard for a Viewer that may not (Copy text in an AppContainer).
     CopyText(String),
-    /// Open a previewed file in its default Windows application (for sandboxed Viewers).
-    OpenExternal(PathBuf),
-    /// Open Windows Explorer and select a previewed file (for sandboxed Viewers).
-    RevealExplorer(PathBuf),
+    /// Open a previewed file in its default Windows application (verified caller + anchor).
+    OpenExternal(ViewerPathRequest),
+    /// Open Windows Explorer and select a previewed file (verified caller + anchor).
+    RevealExplorer(ViewerPathRequest),
     /// Open the QView settings and layout customizer window.
     OpenSettings,
+    /// Query the friendly default application name for an extension and reply to `hwnd`.
+    QueryDefaultApp { hwnd: isize, ext: String },
     /// Start a photo decoder. Which process the handles may come from is the broker's check.
     SpawnDecoder(DecoderRequest),
     /// Open a file for a Viewer in an AppContainer. What it may have is the broker's check.
@@ -75,9 +78,10 @@ pub fn read(window: Window, tag: usize, data: Option<&str>) -> Option<Request> {
             LOOK_UP_HASH => virustotal_url(data?).map(Request::LookUp),
             COPY_OUT => parse_copy_out(data?).map(Request::CopyOut),
             COPY_TEXT => data.filter(|t| !t.is_empty() && t.len() <= crate::documents::select::COPY_CAP).map(|t| Request::CopyText(t.to_string())),
-            OPEN_EXTERNAL => preview_path(data?).map(Request::OpenExternal),
-            REVEAL_EXPLORER => preview_path(data?).map(Request::RevealExplorer),
+            OPEN_EXTERNAL => parse_viewer_path_request(data?).map(Request::OpenExternal),
+            REVEAL_EXPLORER => parse_viewer_path_request(data?).map(Request::RevealExplorer),
             OPEN_SETTINGS => Some(Request::OpenSettings),
+            QUERY_DEFAULT_APP => parse_query_default_app(data?).map(|(hwnd, ext)| Request::QueryDefaultApp { hwnd, ext }),
             _ => None,
         },
     }
@@ -104,38 +108,71 @@ pub fn is_preview_path(path: &Path) -> bool {
     path.to_str().is_some_and(|t| preview_path(t).is_some())
 }
 
+/// Extensions that [`OPEN_EXTERNAL`] must never shell-execute (executables, scripts,
+/// installers, shortcuts, control panel applets).
+const BLOCKED_EXTERNAL_EXTS: &[&str] = &[
+    "exe", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "lnk", "scr", "com", "pif",
+    "hta", "cpl",
+];
+
+/// True if `path` has a blocked executable/script extension or an alternate data stream suffix.
+pub fn is_blocked_external_ext(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    // Reject alternate data streams (e.g. `doc.txt:evil.exe` or `a.exe::$DATA`).
+    if text.get(2..).is_some_and(|rest| rest.contains(':')) {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let Some((_, ext)) = trimmed.rsplit_once('.') else {
+        return false;
+    };
+    let ext_lower = ext.to_ascii_lowercase();
+    BLOCKED_EXTERNAL_EXTS.contains(&ext_lower.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handover::word_pdf_request;
+    use crate::handover::{query_default_app, viewer_path_request, word_pdf_request};
 
     #[test]
-    fn open_external_and_reveal_explorer_validate_paths_and_window() {
-        let valid_drive = r"D:\Docs\报告 2026.docx";
-        let valid_unc = r"\\fileserver\share\spec.pdf";
+    fn open_external_and_reveal_explorer_require_structured_payload_and_window() {
+        let valid_drive = Path::new(r"D:\Docs\报告 2026.docx");
+        let valid_unc = Path::new(r"\\fileserver\share\spec.pdf");
+        let open_msg = viewer_path_request(1234, 0x0010_0420, 0x1a4, valid_drive);
+        let reveal_msg = viewer_path_request(1234, 0x0010_0420, 0, valid_unc);
         assert!(matches!(
-            read(Window::Helper, OPEN_EXTERNAL, Some(valid_drive)),
-            Some(Request::OpenExternal(p)) if p == Path::new(valid_drive)
+            read(Window::Helper, OPEN_EXTERNAL, Some(&open_msg)),
+            Some(Request::OpenExternal(req)) if req.pid == 1234 && req.hwnd == 0x0010_0420 && req.anchor == 0x1a4 && req.path == valid_drive
         ));
         assert!(matches!(
-            read(Window::Helper, REVEAL_EXPLORER, Some(valid_unc)),
-            Some(Request::RevealExplorer(p)) if p == Path::new(valid_unc)
+            read(Window::Helper, REVEAL_EXPLORER, Some(&reveal_msg)),
+            Some(Request::RevealExplorer(req)) if req.pid == 1234 && req.hwnd == 0x0010_0420 && req.anchor == 0 && req.path == valid_unc
         ));
 
         // Wrong window refused.
-        assert!(read(Window::DecoderBroker, OPEN_EXTERNAL, Some(valid_drive)).is_none());
-        assert!(read(Window::DecoderBroker, REVEAL_EXPLORER, Some(valid_drive)).is_none());
+        assert!(read(Window::DecoderBroker, OPEN_EXTERNAL, Some(&open_msg)).is_none());
+        assert!(read(Window::DecoderBroker, REVEAL_EXPLORER, Some(&reveal_msg)).is_none());
 
-        // Missing or unsafe paths refused.
+        // Unauthenticated raw paths, bad handles, missing fields, or unsafe paths refused.
         for bad in [
             None,
             Some(""),
-            Some("relative\\a.txt"),
-            Some("C:\\"),
-            Some(r"\\.\pipe\qview"),
-            Some(r"\\?\C:\a.txt"),
-            Some("C:\\a\0b.txt"),
-            Some("--flag"),
+            Some(r"D:\Docs\raw_path_bypass.pdf"),
+            Some(r"\\attacker\share\ntlm.pdf"),
+            Some("0|100|4|C:\\a.txt"),
+            Some("12|0|4|C:\\a.txt"),
+            Some("12|100|-4|C:\\a.txt"),
+            Some("12|100|6|C:\\a.txt"),
+            Some("12|100|4|relative\\a.txt"),
+            Some("12|100|4|C:\\"),
+            Some(r"12|100|4|\\.\pipe\qview"),
+            Some(r"12|100|4|\\?\C:\a.txt"),
+            Some("12|100|4|C:\\a\0b.txt"),
+            Some("12|100|4|--flag"),
         ] {
             assert!(read(Window::Helper, OPEN_EXTERNAL, bad).is_none(), "OPEN_EXTERNAL accepted {bad:?}");
             assert!(read(Window::Helper, REVEAL_EXPLORER, bad).is_none(), "REVEAL_EXPLORER accepted {bad:?}");
@@ -143,31 +180,73 @@ mod tests {
     }
 
     #[test]
-    fn open_settings_only_on_helper() {
+    fn blocked_external_extensions_are_caught() {
+        for blocked in [
+            r"C:\Temp\evil.exe",
+            r"C:\Temp\evil.BAT",
+            r"C:\Temp\evil.cmd",
+            r"C:\Temp\evil.ps1",
+            r"C:\Temp\evil.vbs",
+            r"C:\Temp\evil.vbe",
+            r"C:\Temp\evil.js",
+            r"C:\Temp\evil.jse",
+            r"C:\Temp\evil.wsf",
+            r"C:\Temp\evil.wsh",
+            r"C:\Temp\evil.msi",
+            r"C:\Temp\evil.msp",
+            r"C:\Temp\evil.lnk",
+            r"C:\Temp\evil.scr",
+            r"C:\Temp\evil.com",
+            r"C:\Temp\evil.pif",
+            r"C:\Temp\evil.hta",
+            r"C:\Temp\evil.cpl",
+            r"C:\Temp\evil.exe. ",
+            r"C:\Temp\safe.txt:evil.exe",
+        ] {
+            assert!(is_blocked_external_ext(Path::new(blocked)), "must block {blocked}");
+        }
+        for safe in [r"D:\Docs\report.pdf", r"D:\Docs\notes.md", r"D:\Docs\sheet.xlsx", r"D:\Docs\README"] {
+            assert!(!is_blocked_external_ext(Path::new(safe)), "must allow {safe}");
+        }
+    }
+
+    #[test]
+    fn open_settings_and_query_default_app_only_on_helper() {
         assert!(matches!(read(Window::Helper, OPEN_SETTINGS, None), Some(Request::OpenSettings)));
         assert!(matches!(read(Window::Helper, OPEN_SETTINGS, Some("")), Some(Request::OpenSettings)));
         assert!(read(Window::DecoderBroker, OPEN_SETTINGS, None).is_none());
+
+        let q = query_default_app(0x1234, ".md");
+        assert!(matches!(
+            read(Window::Helper, QUERY_DEFAULT_APP, Some(&q)),
+            Some(Request::QueryDefaultApp { hwnd: 0x1234, ext }) if ext == "md"
+        ));
+        assert!(read(Window::DecoderBroker, QUERY_DEFAULT_APP, Some(&q)).is_none());
+        assert!(read(Window::Helper, QUERY_DEFAULT_APP, Some("0|md")).is_none());
     }
 
     #[test]
     fn word_pdf_only_on_broker_and_refuses_bad_handles_or_paths() {
         let path = Path::new(r"C:\Work\设计文档.docx");
-        let msg = word_pdf_request(4321, 0x0020_1000, path);
+        let msg = word_pdf_request(4321, 0x0020_1000, 0x1a4, path);
         assert!(matches!(
             read(Window::DecoderBroker, WORD_PDF_REQUEST, Some(&msg)),
-            Some(Request::WordPdf(req)) if req.pid == 4321 && req.hwnd == 0x0020_1000 && req.path == path
+            Some(Request::WordPdf(req)) if req.pid == 4321 && req.hwnd == 0x0020_1000 && req.anchor == 0x1a4 && req.path == path
         ));
         assert!(read(Window::Helper, WORD_PDF_REQUEST, Some(&msg)).is_none());
 
         for bad in [
             None,
             Some(""),
-            Some("0|100|C:\\a.docx"),
-            Some("12|0|C:\\a.docx"),
-            Some("12|100|relative.docx"),
-            Some(r"12|100|\\.\pipe\x"),
-            Some("12|100|C:\\a\0.docx"),
-            Some("abc|100|C:\\a.docx"),
+            Some("12|100|C:\\a.docx"),
+            Some("0|100|4|C:\\a.docx"),
+            Some("12|0|4|C:\\a.docx"),
+            Some("12|100|-4|C:\\a.docx"),
+            Some("12|100|6|C:\\a.docx"),
+            Some("12|100|4|relative.docx"),
+            Some(r"12|100|4|\\.\pipe\x"),
+            Some("12|100|4|C:\\a\0.docx"),
+            Some("abc|100|4|C:\\a.docx"),
         ] {
             assert!(read(Window::DecoderBroker, WORD_PDF_REQUEST, bad).is_none(), "WORD_PDF_REQUEST accepted {bad:?}");
         }

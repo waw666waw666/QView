@@ -115,6 +115,12 @@ impl Package {
         Node::parse(&self.read_capped(name, cap)?).ok_or(PartError::Unreadable)
     }
 
+    /// Estimated "Show all" cost for a main XML part that exceeded [`MAX_XML_PART`].
+    pub fn main_xml_cost(&mut self, name: &str) -> crate::documents::show_all::AllCost {
+        let size = self.size(name).unwrap_or(ALL_XML_PART).min(ALL_XML_PART);
+        crate::documents::show_all::AllCost::About(size.saturating_mul(XML_PART_COST))
+    }
+
     /// The main part `name` of a document (Word, OpenDocument) parsed as XML, up to
     /// [`MAX_XML_PART`] or with `show_all` [`ALL_XML_PART`]. One too large to preview quickly
     /// is answered with a File card offering "Show all" (`Err(Ok(card))`); other failures
@@ -124,9 +130,8 @@ impl Package {
         match self.xml_part_up_to(name, cap) {
             Ok(node) => Ok(node),
             Err(PartError::TooLarge) if !show_all => {
-                let size = self.size(name).unwrap_or(ALL_XML_PART).min(ALL_XML_PART);
                 let card = crate::documents::file_card::open(path, Some("This document is too large to preview quickly"));
-                let cost = crate::documents::show_all::AllCost::About(size.saturating_mul(XML_PART_COST));
+                let cost = self.main_xml_cost(name);
                 Err(Ok(crate::documents::show_all::offering(card, cost)))
             }
             Err(e) => Err(Err(e.reason().to_string())),

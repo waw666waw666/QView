@@ -1,9 +1,12 @@
 //! Links a previewed file makes to other files (`documents::linked`), through real folders:
 //! symbolic links on the way are judged by where they lead.
 
+#[cfg(unix)]
 mod support;
 
+#[cfg(unix)]
 use qlite::documents::linked::{Check, Target, Trusted};
+#[cfg(unix)]
 use support::TempDir;
 
 #[cfg(unix)]

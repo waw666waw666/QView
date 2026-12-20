@@ -21,8 +21,9 @@ use windows::{
             },
         },
         UI::WindowsAndMessaging::{
-            FindWindowExW, GetPropW, GetWindowThreadProcessId, RemovePropW, SendMessageTimeoutW, SetPropW, HWND_MESSAGE,
-            SMTO_ABORTIFHUNG, WM_CLOSE, WM_COPYDATA,
+            FindWindowExW, GetClassNameW, GetPropW, GetWindowThreadProcessId, IsWindow, RemovePropW,
+            SendMessageTimeoutW, SetPropW, HWND_MESSAGE, SEND_MESSAGE_TIMEOUT_FLAGS, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+            WM_CLOSE, WM_COPYDATA,
         },
     },
 };
@@ -191,6 +192,46 @@ pub fn set_pinned(hwnd: HWND, pinned: bool) {
     }
 }
 
+/// Whether `hwnd` is a live Preview window (`VIEWER_WINDOW_CLASS`) owned by a process other
+/// than this one running the same executable (and matching `expected_pid`, if provided).
+/// Returns the owning PID on success.
+pub fn our_preview_pid(hwnd: HWND, expected_pid: Option<u32>) -> Option<u32> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        let mut name = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut name) as usize;
+        if String::from_utf16_lossy(&name[..n]) != VIEWER_WINDOW_CLASS {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        if expected_pid.is_some_and(|want| pid != want) {
+            return None;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let same = same_exe(process);
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+        same.then_some(pid)
+    }
+}
+
+/// Whether `hwnd` is the Helper's message window (`HELPER_WINDOW_CLASS`).
+fn is_helper_window(hwnd: HWND) -> bool {
+    let mut name = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut name) } as usize;
+    n > 0 && String::from_utf16_lossy(&name[..n]) == HELPER_WINDOW_CLASS
+}
+
 /// The Helper's message-only window, where Viewers report pin changes.
 pub fn helper_window() -> Option<HWND> {
     let class = wide(HELPER_WINDOW_CLASS);
@@ -215,6 +256,12 @@ pub fn send(hwnd: HWND, tag: usize, path: Option<&Path>) -> bool {
     send_answer(hwnd, tag, path) == Answer::Yes
 }
 
+/// Like [`send`], always setting `SMTO_BLOCK | SMTO_ABORTIFHUNG` so Windows never re-enters
+/// the calling thread's window procedure while waiting on the Helper.
+pub fn send_blocking(hwnd: HWND, tag: usize, path: Option<&Path>) -> bool {
+    matches!(send_value_flags(hwnd, tag, path, SMTO_ABORTIFHUNG | SMTO_BLOCK), Ok(v) if v != 0)
+}
+
 /// [`send`], telling a window that said no from one that said nothing.
 pub fn send_answer(hwnd: HWND, tag: usize, path: Option<&Path>) -> Answer {
     match send_value(hwnd, tag, path) {
@@ -225,7 +272,24 @@ pub fn send_answer(hwnd: HWND, tag: usize, path: Option<&Path>) -> Answer {
 }
 
 /// [`send`], with the window's whole answer; Err (No or Silent) if it gave none.
+/// Calls directed at the Helper automatically use `SMTO_BLOCK | SMTO_ABORTIFHUNG` so
+/// Viewer/Settings windows never re-enter `wndproc` while waiting on outgoing Helper IPC,
+/// while Helper -> Viewer calls keep `SMTO_ABORTIFHUNG` alone to avoid cross-process deadlock.
 pub fn send_value(hwnd: HWND, tag: usize, path: Option<&Path>) -> Result<usize, Answer> {
+    let flags = if is_helper_window(hwnd) {
+        SMTO_ABORTIFHUNG | SMTO_BLOCK
+    } else {
+        SMTO_ABORTIFHUNG
+    };
+    send_value_flags(hwnd, tag, path, flags)
+}
+
+fn send_value_flags(
+    hwnd: HWND,
+    tag: usize,
+    path: Option<&Path>,
+    flags: SEND_MESSAGE_TIMEOUT_FLAGS,
+) -> Result<usize, Answer> {
     let data: Vec<u16> = path.map(|p| p.as_os_str().encode_wide().collect()).unwrap_or_default();
     let cds = COPYDATASTRUCT {
         dwData: tag,
@@ -239,7 +303,7 @@ pub fn send_value(hwnd: HWND, tag: usize, path: Option<&Path>) -> Result<usize, 
             WM_COPYDATA,
             WPARAM(0),
             LPARAM(&cds as *const COPYDATASTRUCT as isize),
-            SMTO_ABORTIFHUNG,
+            flags,
             3000,
             Some(&mut result),
         );

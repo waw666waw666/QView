@@ -43,10 +43,10 @@ use std::{
 };
 
 use super::{
-    file_card::{self, date_text, size_text},
+    file_card::{self, date_text, display_size},
     locale::CivilTime,
     platform::Host,
-    theme, ui_icons, Align, Color, Dash, Document, Frame, Measure, OpenContext, Pen, Rect, Seg, Selectable, Size, Steps, TextStyle, Vector, Viewport,
+    theme, ui_icons, Align, Bitmap, Color, Dash, Document, Frame, Measure, OpenContext, Pen, Rect, SearchHit, Seg, Selectable, Size, Steps, TextStyle, Vector, Viewport,
 };
 use crate::handover::CopyOutcome;
 use crate::host_frame::mix;
@@ -138,6 +138,9 @@ pub enum Cost {
 
 /// Least time between two wakes while entries come in: about seven paints a second.
 pub const NEWS_EVERY: Duration = Duration::from_millis(150);
+
+/// Throttle interval for wakes and full re-sorts while "Show all" streams large directories.
+const SHOW_ALL_REBUILD_EVERY: Duration = Duration::from_millis(500);
 
 /// A job that finds the real size of the one file in a [`single`] listing (by decompressing
 /// it), giving up with `None` when the flag is set or the data is damaged.
@@ -308,21 +311,26 @@ fn start(bg: Host, job: impl FnOnce() + Send + 'static) {
     let _ = (bg.spawn)("listing", Box::new(job));
 }
 
-/// Wakes the window when a listing's thread has news, at most every [`NEWS_EVERY`].
+/// Wakes the window when a listing's thread has news, at most once per `interval`.
 struct News {
     wake: fn(),
+    interval: Duration,
     last: Option<Instant>,
 }
 
 impl News {
     fn new(wake: fn()) -> News {
-        News { wake, last: None }
+        News { wake, interval: NEWS_EVERY, last: None }
+    }
+
+    fn with_interval(wake: fn(), interval: Duration) -> News {
+        News { wake, interval, last: None }
     }
 
     /// Something changed: wake the window unless it was woken very recently.
     fn tell(&mut self) {
         let now = Instant::now();
-        if self.last.is_none_or(|t| now.duration_since(t) >= NEWS_EVERY) {
+        if self.last.is_none_or(|t| now.duration_since(t) >= self.interval) {
             self.last = Some(now);
             (self.wake)();
         }
@@ -459,9 +467,9 @@ struct Row {
     name: String,
     depth: usize,
     is_dir: bool,
-    /// A file's size; for a folder, what the files under it add up to, when every entry was
-    /// read (else empty).
-    size: String,
+    /// A file's size in bytes; for a folder, what the files under it add up to when every entry
+    /// was read (else `None`). Formatted at paint time to match the active chrome units.
+    size_bytes: Option<u64>,
     date: String,
     /// A folder's path inside the archive ("a/b"), which keeps it open or closed when the rows
     /// are rebuilt; a file's name as the archive gives it, to copy it out by.
@@ -552,6 +560,14 @@ struct Listing {
     hover_show_all: bool,
     /// Bottom multi-select bar button under the mouse pointer (`1` = copy, `2` = clear/ok).
     hover_bar: Option<u8>,
+    /// Timestamp of the last full `rows()` rebuild (throttles `show_all` streaming re-sorts).
+    last_rebuild: Option<Instant>,
+    /// Active `Ctrl+F` query (lowercased, trimmed).
+    search_query: String,
+    /// Row indices (into `self.rows`) matching `search_query` in `self.shown` order.
+    search_hits: Vec<usize>,
+    /// Active match index into `search_hits`.
+    search_active: Option<usize>,
 }
 
 /// A "Copy to..." in progress: the files are unpacked into a staging folder on a thread,
@@ -690,6 +706,10 @@ impl Listing {
             focus_row: None,
             hover_show_all: false,
             hover_bar: None,
+            last_rebuild: None,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_active: None,
         }
     }
 
@@ -1065,7 +1085,7 @@ fn rows(entries: &[Entry], complete: bool) -> (Vec<Row>, Tally) {
             tally.dirs += 1;
             sizes.push(Some(0));
             let path = folders[..=k].join("/");
-            rows.push(Row { name: part.to_string(), depth: open.len() - 1, is_dir: true, size: String::new(), date: if own { date(e) } else { String::new() }, path });
+            rows.push(Row { name: part.to_string(), depth: open.len() - 1, is_dir: true, size_bytes: None, date: if own { date(e) } else { String::new() }, path });
         }
         if *is_dir {
             continue;
@@ -1085,12 +1105,10 @@ fn rows(entries: &[Entry], complete: bool) -> (Vec<Row>, Tally) {
             }
         }
         sizes.push(size);
-        rows.push(Row { name: p[p.len() - 1].to_string(), depth: open.len(), is_dir: false, size: String::new(), date: date(e), path: e.name.clone() });
+        rows.push(Row { name: p[p.len() - 1].to_string(), depth: open.len(), is_dir: false, size_bytes: None, date: date(e), path: e.name.clone() });
     }
     for (row, size) in rows.iter_mut().zip(sizes) {
-        if let Some(n) = size.filter(|_| complete || !row.is_dir) {
-            row.size = size_text(n);
-        }
+        row.size_bytes = size.filter(|_| complete || !row.is_dir);
     }
     (rows, tally)
 }
@@ -1131,16 +1149,22 @@ impl Listing {
         if self.settled {
             drop(first);
         } else {
-            let done = shared.phase.load(Relaxed) == DONE;
+            let phase = shared.phase.load(Relaxed);
+            let done = phase == DONE;
             let complete = done && shared.more.load(Relaxed) == 0 && !shared.uncounted.load(Relaxed) && shared.end() == End::Complete;
             // Rebuilt when entries came in, and once more at the end, for the folders' sizes.
-            // While "Show all" reads again, the rows shown stay until it has read past them.
-            let behind = first.len() < self.floor && shared.phase.load(Relaxed) == READING;
-            if !behind && (first.len() != self.read || complete != self.whole) {
+            // While "Show all" streams large directories, throttle full re-sort/row-rebuilds to at
+            // most once every 500ms (plus immediately once streaming finishes).
+            let behind = first.len() < self.floor && phase == READING;
+            let throttled = self.all
+                && phase == READING
+                && self.last_rebuild.is_some_and(|t| t.elapsed() < SHOW_ALL_REBUILD_EVERY);
+            if !behind && !throttled && (first.len() != self.read || complete != self.whole) {
                 self.read = first.len();
                 self.whole = complete;
                 (self.rows, self.tally) = rows(&first, complete);
                 self.shown();
+                self.last_rebuild = Some(Instant::now());
             }
             // Once read (and counted) for good, the entries are only kept as rows. (Not for a
             // single file, whose row gets its size below.)
@@ -1153,7 +1177,7 @@ impl Listing {
         if self.late_size && self.shared.phase.load(Relaxed) == DONE {
             self.late_size = false;
             if let (Some(row), n) = (self.rows.iter_mut().find(|r| !r.is_dir), self.shared.size.load(Relaxed)) {
-                row.size = if n == u64::MAX { String::new() } else { size_text(n) };
+                row.size_bytes = (n != u64::MAX).then_some(n);
                 self.tally.bytes = if n == u64::MAX { 0 } else { n };
             }
         }
@@ -1181,10 +1205,11 @@ impl Listing {
         self.whole = false;
         self.show_all = None;
         self.settled = false;
+        self.last_rebuild = None;
         self.clear_hover_and_press();
         let wake = self.bg.wake;
         start(self.bg, move || match again() {
-            Ok(entries) => read(entries, &shared, &mut News::new(wake), ALL_CAP, true),
+            Ok(entries) => read(entries, &shared, &mut News::with_interval(wake, SHOW_ALL_REBUILD_EVERY), ALL_CAP, true),
             Err(_) => {
                 shared.finish(End::Damaged);
                 wake();
@@ -1234,6 +1259,23 @@ impl Listing {
         if self.focus_row.is_some_and(|at| !self.shown.contains(&at)) {
             self.focus_row = None;
         }
+        if !self.search_query.is_empty() {
+            self.rebuild_search_hits();
+        }
+    }
+
+    fn rebuild_search_hits(&mut self) {
+        self.search_hits.clear();
+        if self.search_query.is_empty() {
+            return;
+        }
+        for &at in &self.shown {
+            if let Some(r) = self.rows.get(at) {
+                if r.name.to_lowercase().contains(&self.search_query) {
+                    self.search_hits.push(at);
+                }
+            }
+        }
     }
 
     /// The line above the column names: how many files and folders, and their size.
@@ -1252,7 +1294,7 @@ impl Listing {
         };
         let bytes = self.tally.bytes + self.shared.more_bytes.load(Relaxed);
         if bytes > 0 && !self.late_size {
-            s = format!("{s}，{}{plus}", size_text(bytes));
+            s = format!("{s}，{}{plus}", display_size(bytes));
         }
         s
     }
@@ -1340,7 +1382,8 @@ impl Document for Listing {
         let size_x = (date_x - gap - size_w).max(pad);
         let name_w = (size_x - gap - pad).max(0);
         let indent = vp.px(20);
-        let arrow_w = vp.px(16);
+        let has_dirs = self.rows.iter().any(|r| r.is_dir);
+        let arrow_w = if has_dirs { vp.px(16) } else { 0 };
         let icon_w = vp.px(18);
         let icon_gap = vp.px(8);
         let dark = theme::is_dark();
@@ -1390,11 +1433,14 @@ impl Document for Listing {
         let row_w = (vp.width - 2 * row_inset).max(0);
         let first = ((vp.scroll_y - top).max(0) / row_h) as usize;
         let last = ((vp.scroll_y + vp.height - top).max(0) / row_h) as usize + 1;
+        let active_hit_row = self.search_active.and_then(|idx| self.search_hits.get(idx)).copied();
+        let is_search_hit = |at: usize| !self.search_hits.is_empty() && self.search_hits.binary_search(&at).is_ok();
         let is_highlighted = |at: usize| -> bool {
             self.pressed_row == Some(at)
                 || self.hover_row == Some(at)
                 || self.focus_row == Some(at)
                 || self.selected.contains(&self.rows[at].key())
+                || is_search_hit(at)
         };
         for i in first..last.min(count) {
             let y = top + i as i32 * row_h - vp.scroll_y;
@@ -1404,6 +1450,8 @@ impl Document for Listing {
                     let hovered = self.hover_row == Some(at);
                     let focused = self.focus_row == Some(at);
                     let selected = self.selected.contains(&r.key());
+                    let active_hit = active_hit_row == Some(at);
+                    let search_hit = active_hit || is_search_hit(at);
                     let row_rect = Rect::new(row_inset, y + vp.px(1), row_w, (row_h - vp.px(2)).max(1));
                     if !vp.text_only {
                         if pressed {
@@ -1422,12 +1470,28 @@ impl Document for Listing {
                                 Some(ui.accent_soft),
                                 Some((ui.accent, stroke_w, Dash::Solid)),
                             );
+                        } else if active_hit {
+                            ui_icons::rounded_box(
+                                &mut f,
+                                row_rect,
+                                row_radius,
+                                Some(ui.flash_bg),
+                                Some((ui.accent, stroke_w, Dash::Solid)),
+                            );
                         } else if focused {
                             ui_icons::rounded_box(&mut f, row_rect, row_radius, Some(ui.accent_soft), None);
                         } else if hovered {
                             ui_icons::rounded_box(&mut f, row_rect, row_radius, Some(ui.surface_hover), None);
+                        } else if search_hit {
+                            ui_icons::rounded_box(
+                                &mut f,
+                                row_rect,
+                                row_radius,
+                                Some(mix(bg, ui.flash_bg, 0.72)),
+                                None,
+                            );
                         }
-                        if focused {
+                        if focused || active_hit {
                             let bar_w = vp.px(3).max(2);
                             let bar_pad_y = vp.px(6);
                             let bar_h = (row_rect.h - 2 * bar_pad_y).max(vp.px(12));
@@ -1439,14 +1503,14 @@ impl Document for Listing {
                             );
                             ui_icons::rounded_box(&mut f, bar_rect, bar_w as f32 * 0.5, Some(ui.accent), None);
                         }
-                        let highlighted = pressed || selected || focused || hovered;
+                        let highlighted = pressed || selected || focused || hovered || search_hit;
                         if !highlighted && self.shown.get(i + 1).is_some_and(|&next_at| !is_highlighted(next_at)) {
                             let div_h = vp.px(1).max(1);
                             f.fill(Rect::new(pad, y + row_h - div_h, (vp.width - 2 * pad).max(0), div_h), divider);
                         }
                     }
                     let x = pad + r.depth.min(32) as i32 * indent;
-                    if r.is_dir {
+                    if r.is_dir && arrow_w > 0 {
                         arrow(&mut f, x + arrow_w / 2, y + row_h / 2, vp.px(4), self.opens[at], ui.text_muted);
                     }
                     let x = x + arrow_w;
@@ -1455,9 +1519,10 @@ impl Document for Listing {
                     let text_x = x + icon_w + icon_gap;
                     let s = if r.is_dir { dir_style } else { style };
                     f.text(Rect::new(text_x, y + text_off, (pad + name_w - text_x).max(0), text_lh), r.name.clone(), s);
-                    let size = if self.late_size && !r.is_dir { "\u{2026}" } else { r.size.as_str() };
-                    if !size.is_empty() {
-                        f.text(Rect::new(size_x, y + text_off, size_w, text_lh), size.to_string(), TextStyle { align: Align::Right, ..dim });
+                    if self.late_size && !r.is_dir {
+                        f.text(Rect::new(size_x, y + text_off, size_w, text_lh), "\u{2026}", TextStyle { align: Align::Right, ..dim });
+                    } else if let Some(n) = r.size_bytes {
+                        f.text(Rect::new(size_x, y + text_off, size_w, text_lh), display_size(n), TextStyle { align: Align::Right, ..dim });
                     }
                     if !r.date.is_empty() {
                         f.text(Rect::new(date_x, y + text_off, date_w, text_lh), r.date.clone(), dim);
@@ -1876,6 +1941,88 @@ impl Document for Listing {
         let back = inside.back;
         self.close_inside();
         Some(back)
+    }
+
+    fn go_back_to(&mut self, depth: usize) -> Option<Viewport> {
+        let inside = self.inside.as_mut()?;
+        if depth == 0 {
+            let back = inside.back;
+            self.close_inside();
+            Some(back)
+        } else {
+            inside.doc.go_back_to(depth - 1)
+        }
+    }
+
+    fn page_count(&self) -> Option<usize> {
+        self.inside.as_ref().and_then(|i| i.doc.page_count())
+    }
+
+    fn copy_image(&mut self) -> Option<Bitmap> {
+        self.inside.as_mut().and_then(|i| i.doc.copy_image())
+    }
+
+    fn toggle_wrap(&mut self) -> Option<bool> {
+        self.inside.as_mut().and_then(|i| i.doc.toggle_wrap())
+    }
+
+    fn encoding_label(&self) -> Option<&'static str> {
+        self.inside.as_ref().and_then(|i| i.doc.encoding_label())
+    }
+
+    fn force_text_available(&self) -> bool {
+        self.inside.as_ref().is_some_and(|i| i.doc.force_text_available())
+    }
+
+    fn search(&mut self, query: &str, vp: &Viewport, m: &dyn Measure) -> Vec<SearchHit> {
+        if let Some(i) = self.inside.as_mut() {
+            return i.doc.search(query, vp, m);
+        }
+        self.catch_up();
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            self.search_query.clear();
+            self.search_hits.clear();
+            self.search_active = None;
+            return Vec::new();
+        }
+        if needle != self.search_query {
+            self.search_query = needle;
+            self.rebuild_search_hits();
+        }
+        let Layout { row_h, top, .. } = self.layout(vp, m);
+        let mut out = Vec::with_capacity(self.search_hits.len());
+        for (shown_idx, &at) in self.shown.iter().enumerate() {
+            if self.search_hits.binary_search(&at).is_ok() {
+                let row_y = top + shown_idx as i32 * row_h;
+                let scroll_y = (row_y - (vp.height / 3).max(row_h)).max(0);
+                out.push(SearchHit {
+                    y: scroll_y,
+                    page: None,
+                    label: Some(self.rows[at].name.clone()),
+                });
+            }
+        }
+        out
+    }
+
+    fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        if let Some(i) = self.inside.as_mut() {
+            i.doc.set_search_highlight(query, active);
+            return;
+        }
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            self.search_query.clear();
+            self.search_hits.clear();
+            self.search_active = None;
+        } else {
+            if needle != self.search_query {
+                self.search_query = needle;
+                self.rebuild_search_hits();
+            }
+            self.search_active = active;
+        }
     }
 }
 

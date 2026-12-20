@@ -21,7 +21,10 @@ pub use document::{FlowDocument, NoPictures, PictureSource};
 
 pub use style::{family_for, hex_color, placeholder, RunStyle, DEFAULT_COLOR, DEFAULT_PT};
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use super::file_icons::rounded_rect_segs;
 use super::outline::OutlineItem;
@@ -29,7 +32,7 @@ use super::pictures::{Picture, Pictures};
 use super::rich::{self, Atom};
 use super::theme::{self, Palette, Scheme, UiColors};
 use super::ui_icons;
-use super::{Align, Brush, Color, Dash, Family, Frame, Host, Item, Measure, Pen, Rect, Seg, Size, Steps, TextStyle, Vector, Viewport, Wrapped};
+use super::{Align, Brush, Color, Dash, Family, Frame, Host, Item, Measure, Pen, Rect, SearchHit, Seg, Size, Steps, TextStyle, Vector, Viewport, Wrapped};
 
 /// Table cell padding at 96 dpi.
 const CELL_PAD: i32 = 5;
@@ -113,6 +116,8 @@ pub struct Para {
     pub bg: Option<Color>,
     /// Bottom hairline rule color (e.g. under Markdown H1).
     pub rule_below: Option<Color>,
+    /// External HTTP(S) URLs attached to specific `inlines` indices (sorted ascending by index).
+    pub links: Vec<(usize, String)>,
 }
 
 pub enum Inline {
@@ -151,6 +156,10 @@ struct Layout {
     width: i32,
     factor: f32,
     items: Vec<Placed>,
+    /// Monotonically non-decreasing prefix max of `items[i].rect().bottom()` for O(log N) culling.
+    prefix_max_bottom: Vec<i32>,
+    /// `(item_start, min_y)` per laid-out top-level block, kept monotonically non-decreasing in `min_y`.
+    block_spans: Vec<(usize, i32)>,
     outline: Vec<OutlineItem>,
     hits: Vec<HitTarget>,
     /// The first block not laid out yet, the y it starts from and the space after the block
@@ -163,17 +172,24 @@ struct Layout {
 }
 
 /// How long a view spends laying out blocks it doesn't show, while the rest is still to do.
-const LAYOUT_SLICE: std::time::Duration = std::time::Duration::from_millis(12);
+const LAYOUT_SLICE: Duration = Duration::from_millis(12);
+/// How long a CodeBox copy pill stays in the `"已复制"` state before auto-resetting to `"复制"`.
+const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
+/// Maximum matches returned by in-document `Ctrl+F` search.
+const SEARCH_MAX_HITS: usize = 500;
 
 enum HitTarget {
     CopyCode { rect: Rect, raw: String, id: usize },
     ToggleThink { rect: Rect, id: usize },
+    OpenUrl { rect: Rect, url: String },
 }
 
 impl HitTarget {
     fn rect(&self) -> Rect {
         match self {
-            HitTarget::CopyCode { rect, .. } | HitTarget::ToggleThink { rect, .. } => *rect,
+            HitTarget::CopyCode { rect, .. }
+            | HitTarget::ToggleThink { rect, .. }
+            | HitTarget::OpenUrl { rect, .. } => *rect,
         }
     }
 }
@@ -312,14 +328,63 @@ impl Flow<'_> {
             let lh = self.m.line_height(&style);
             let lead = (rich::line_advance(first, spacing) - first.height) / 2;
             let lx = (col_x - self.tw(p.hanging)).max(inner_left);
-            let lw = self.m.text_width(label, &style);
-            let rect = Rect::new(lx, text_y + lead + (first.height - lh).max(0), lw, lh);
-            self.out.push(Placed::Item(Item::Text { rect, text: label.clone(), style }));
+            if label == "\u{2611}" || label == "\u{2610}" {
+                let checked = label == "\u{2611}";
+                let ui = ui_for(self.pal);
+                let side = (lh * 72 / 100).max(self.px(13)).min(lh).max(8);
+                let box_y = text_y + lead + ((first.height - side) / 2).max(0);
+                let box_rect = Rect::new(lx, box_y, side, side);
+                let stroke = (1.35 * self.factor).max(1.2);
+                let inset = stroke * 0.5;
+                let s = side as f32;
+                let radius = (s * 0.22).max(2.0);
+                if checked {
+                    self.out.push(Placed::Item(Item::Shape {
+                        rect: box_rect,
+                        shape: Arc::new(Vector {
+                            segs: rounded_rect_segs(inset, inset, (s - stroke).max(1.0), (s - stroke).max(1.0), radius),
+                            fill: Some(Brush::Solid(ui.accent)),
+                            pen: Some(Pen { color: ui.accent, width: stroke, dash: Dash::Solid }),
+                        }),
+                    }));
+                    let check_pen = Pen { color: ui.accent_fg, width: (1.7 * self.factor).max(1.4), dash: Dash::Solid };
+                    self.out.push(Placed::Item(Item::Shape {
+                        rect: box_rect,
+                        shape: Arc::new(Vector {
+                            segs: vec![
+                                Seg::Move(s * 0.23, s * 0.52),
+                                Seg::Line(s * 0.42, s * 0.72),
+                                Seg::Line(s * 0.78, s * 0.30),
+                            ],
+                            fill: None,
+                            pen: Some(check_pen),
+                        }),
+                    }));
+                } else {
+                    self.out.push(Placed::Item(Item::Shape {
+                        rect: box_rect,
+                        shape: Arc::new(Vector {
+                            segs: rounded_rect_segs(inset, inset, (s - stroke).max(1.0), (s - stroke).max(1.0), radius),
+                            fill: Some(Brush::Solid(self.pal.paper)),
+                            pen: Some(Pen { color: ui.text_muted, width: stroke, dash: Dash::Solid }),
+                        }),
+                    }));
+                }
+                // Hidden text preserves copy/selection without drawing unbalanced system glyphs.
+                let hidden_style = TextStyle { hidden: true, ..style };
+                self.out.push(Placed::Item(Item::Text { rect: box_rect, text: label.clone(), style: hidden_style }));
+            } else {
+                let lw = self.m.text_width(label, &style);
+                let rect = Rect::new(lx, text_y + lead + (first.height - lh).max(0), lw, lh);
+                self.out.push(Placed::Item(Item::Text { rect, text: label.clone(), style }));
+            }
         }
 
         let mut items = Vec::new();
         let mut boxes = Vec::new();
+        let mut link_hits = Vec::new();
         let factor = self.factor;
+        let links_ref = &p.links;
         let text_end = rich::emit_with(
             &lines,
             col_x,
@@ -341,9 +406,15 @@ impl Flow<'_> {
                         });
                     }
                 }
+                if !links_ref.is_empty() {
+                    if let Ok(pos) = links_ref.binary_search_by_key(&atom_idx, |(i, _)| *i) {
+                        link_hits.push(HitTarget::OpenUrl { rect, url: links_ref[pos].1.clone() });
+                    }
+                }
             },
             |rect, id| boxes.push((rect, id)),
         );
+        self.hits.extend(link_hits);
         self.out.extend(items.into_iter().map(Placed::Item));
         for (rect, id) in boxes {
             self.out.push(match &p.inlines[id] {
@@ -420,6 +491,7 @@ impl Flow<'_> {
         let base_size = ((10.0 * 96.0 / 72.0 * self.factor).round() as i32).max(1);
         let base_style = TextStyle { size: base_size, family: Family::Mono, color: self.pal.text, ..TextStyle::default() };
         let raw_lh = self.m.line_height(&base_style).max(1);
+        let char_w = self.m.text_width("M", &base_style).max(1);
         let line_step = ((raw_lh as f32 * 1.3).round() as i32).max(raw_lh);
         let lead = (line_step - raw_lh) / 2;
 
@@ -447,26 +519,21 @@ impl Flow<'_> {
                             ..base_style
                         };
                         let avail = (code_x + code_w - cx).max(1);
-                        let full_w = self.m.text_width(rest, &style);
-                        if full_w <= avail {
-                            code_items.push(Placed::Item(Item::Text {
-                                rect: Rect::new(cx, cy + lead, full_w, raw_lh),
-                                text: rest.to_string(),
-                                style,
-                            }));
-                            cx += full_w;
-                            break;
-                        }
-                        // Fit as many characters as possible on the current line.
-                        let mut cut = 0;
-                        for (idx, ch) in rest.char_indices() {
-                            let next = idx + ch.len_utf8();
-                            if self.m.text_width(&rest[..next], &style) <= avail {
-                                cut = next;
-                            } else {
+                        let est_bytes = ((avail / char_w).max(1) as usize).saturating_mul(4);
+                        if rest.len() <= est_bytes {
+                            let full_w = self.m.text_width(rest, &style);
+                            if full_w <= avail {
+                                code_items.push(Placed::Item(Item::Text {
+                                    rect: Rect::new(cx, cy + lead, full_w, raw_lh),
+                                    text: rest.to_string(),
+                                    style,
+                                }));
+                                cx += full_w;
                                 break;
                             }
                         }
+                        // Fit as many characters as possible in O(log N) over char boundaries.
+                        let mut cut = fit_prefix_bytes(rest, avail, &style, char_w, self.m);
                         if cut == 0 {
                             if cx > code_x {
                                 cx = code_x;
@@ -752,6 +819,51 @@ impl Flow<'_> {
     }
 }
 
+/// Largest UTF-8 prefix of `s` whose measured width is `<= avail`, found via exponential
+/// probing + O(log N) binary search over char boundaries.
+fn fit_prefix_bytes(s: &str, avail: i32, style: &TextStyle, char_w: i32, m: &dyn Measure) -> usize {
+    if s.is_empty() || avail <= 0 {
+        return 0;
+    }
+    let est = ((avail / char_w.max(1)).max(1) as usize).saturating_mul(2).saturating_add(16);
+    let mut ends: Vec<usize> = Vec::with_capacity(est.min(s.len()) + 1);
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+    let mut found_hi = false;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        ends.push(next);
+        let n = ends.len();
+        if n == est || (n > est && n.is_power_of_two()) {
+            if m.text_width(&s[..next], style) > avail {
+                hi = n;
+                found_hi = true;
+                break;
+            } else {
+                lo = n;
+            }
+        }
+    }
+    if ends.is_empty() {
+        return 0;
+    }
+    if !found_hi {
+        hi = ends.len();
+        if m.text_width(&s[..ends[hi - 1]], style) <= avail {
+            return ends[hi - 1];
+        }
+    }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if m.text_width(&s[..ends[mid - 1]], style) <= avail {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 { 0 } else { ends[lo - 1] }
+}
+
 fn collect_headings(b: &Block, est_y: i32, out: &mut Vec<OutlineItem>) {
     match b {
         Block::Para(p) => {
@@ -901,10 +1013,16 @@ pub struct FlowView {
     layout: Option<Layout>,
     /// Viewed before: later views spend a time slice on the layout still to do.
     viewed: bool,
-    /// CodeBox id whose copy pill was just clicked (shows `"已复制"`).
-    copied_code: Option<usize>,
+    /// CodeBox id whose copy pill was clicked, with click timestamp for 1.5s auto-reset.
+    copied_code: Option<(usize, Instant)>,
     /// Index into `Layout::hits` currently hovered by the mouse pointer.
     hover_hit: Option<usize>,
+    /// Active `Ctrl+F` search query and hit state.
+    search_query: String,
+    search_query_lower: String,
+    search_active: Option<usize>,
+    /// Cached `(item_index, byte_start, byte_end)` in current `Layout::items`.
+    search_hits: Vec<(usize, usize, usize)>,
 }
 
 impl FlowView {
@@ -923,7 +1041,22 @@ impl FlowView {
             viewed: false,
             copied_code: None,
             hover_hit: None,
+            search_query: String::new(),
+            search_query_lower: String::new(),
+            search_active: None,
+            search_hits: Vec::new(),
         }
+    }
+
+    fn active_copied_code(&self) -> Option<usize> {
+        self.copied_code
+            .filter(|(_, at)| at.elapsed() < COPY_FEEDBACK_DURATION)
+            .map(|(id, _)| id)
+    }
+
+    /// Requests a lightweight repaint timer while a CodeBox copy pill shows `"已复制"`.
+    pub fn repaint_after(&self) -> Option<u32> {
+        self.active_copied_code().map(|_| 300)
     }
 
     /// Configures centered reading column width and line spacing percentage.
@@ -939,6 +1072,7 @@ impl FlowView {
             self.layout = None;
             self.viewed = false;
             self.hover_hit = None;
+            self.search_hits.clear();
         }
     }
 
@@ -949,6 +1083,7 @@ impl FlowView {
             self.layout = None;
             self.viewed = false;
             self.hover_hit = None;
+            self.search_hits.clear();
         }
     }
 
@@ -968,6 +1103,7 @@ impl FlowView {
         self.viewed = false;
         self.copied_code = None;
         self.hover_hit = None;
+        self.search_hits.clear();
         self.pictures.clear();
     }
 
@@ -983,6 +1119,7 @@ impl FlowView {
         self.viewed = false;
         self.copied_code = None;
         self.hover_hit = None;
+        self.search_hits.clear();
     }
 
     /// Document outline items (laid-out heading positions, falling back to scanning any
@@ -1039,15 +1176,18 @@ impl FlowView {
         enum Action {
             Copy(String, usize),
             ToggleThink(usize),
+            OpenUrl(String),
         }
         let action = match &self.layout.as_ref()?.hits[idx] {
             HitTarget::CopyCode { raw, id, .. } => Action::Copy(raw.clone(), *id),
             HitTarget::ToggleThink { id, .. } => Action::ToggleThink(*id),
+            HitTarget::OpenUrl { url, .. } => Action::OpenUrl(url.clone()),
         };
         match action {
             Action::Copy(raw, id) => {
                 (self.host.platform.copy_text)(&raw);
-                self.copied_code = Some(id);
+                (self.host.platform.trigger_action)("toast:已复制代码块");
+                self.copied_code = Some((id, Instant::now()));
                 Some(*vp)
             }
             Action::ToggleThink(id) => {
@@ -1056,24 +1196,31 @@ impl FlowView {
                     self.viewed = false;
                     self.copied_code = None;
                     self.hover_hit = None;
+                    self.search_hits.clear();
                 }
+                Some(*vp)
+            }
+            Action::OpenUrl(url) => {
+                (self.host.platform.open_url)(&url);
                 Some(*vp)
             }
         }
     }
 
-    /// The layout at `vp`'s width and zoom, carried on until it reaches `until_y` (or the end),
-    /// then for up to `slice` more.
-    fn layout(&mut self, vp: &Viewport, m: &dyn Measure, until_y: i32, slice: Option<std::time::Duration>) -> &Layout {
+    /// Ensures `self.layout` exists for `(vp.width, vp.factor())`.
+    fn ensure_layout(&mut self, vp: &Viewport) {
         let factor = vp.factor();
         let fresh = matches!(&self.layout, Some(l) if l.width == vp.width && l.factor == factor);
         if !fresh {
             self.pictures.clear();
             self.hover_hit = None;
+            self.search_hits.clear();
             self.layout = Some(Layout {
                 width: vp.width,
                 factor,
                 items: Vec::new(),
+                prefix_max_bottom: Vec::new(),
+                block_spans: Vec::new(),
                 outline: Vec::new(),
                 hits: Vec::new(),
                 next: 0,
@@ -1083,44 +1230,149 @@ impl FlowView {
                 next_think_id: 0,
             });
         }
+    }
+
+    /// Advances layout by blocks while `should_continue(layout_y, laid_out_this_call)` holds.
+    fn layout_step(
+        &mut self,
+        vp: &Viewport,
+        m: &dyn Measure,
+        mut should_continue: impl FnMut(i32, usize) -> bool,
+    ) {
+        self.ensure_layout(vp);
         let l = self.layout.as_mut().expect("set above");
-        if l.next < self.blocks.len() {
-            let mx = vp.px(self.margin_x);
-            let avail = (vp.width - 2 * mx).max(1);
-            let (col_x, width) = match self.max_content_width {
-                Some(max_w) => {
-                    let target = vp.px(max_w).min(avail);
-                    (((vp.width - target) / 2).max(mx), target)
-                }
-                None => (mx, avail),
-            };
-            let mut flow = Flow {
-                factor,
-                line_spacing_pct: self.line_spacing_pct,
-                pal: &self.pal,
-                m,
-                out: std::mem::take(&mut l.items),
-                outline: std::mem::take(&mut l.outline),
-                hits: std::mem::take(&mut l.hits),
-                next_code_id: l.next_code_id,
-                next_think_id: l.next_think_id,
-            };
-            let started = std::time::Instant::now();
-            while let Some(b) = self.blocks.get(l.next) {
-                let more_time = slice.is_some_and(|s| started.elapsed() < s);
-                if l.y >= until_y && !more_time {
-                    break;
-                }
-                (l.y, l.prev_after) = flow.block(b, col_x, l.y, width, l.prev_after);
-                l.next += 1;
-            }
-            l.items = flow.out;
-            l.outline = flow.outline;
-            l.hits = flow.hits;
-            l.next_code_id = flow.next_code_id;
-            l.next_think_id = flow.next_think_id;
+        if l.next >= self.blocks.len() {
+            return;
         }
+        let factor = vp.factor();
+        let mx = vp.px(self.margin_x);
+        let avail = (vp.width - 2 * mx).max(1);
+        let (col_x, width) = match self.max_content_width {
+            Some(max_w) => {
+                let target = vp.px(max_w).min(avail);
+                (((vp.width - target) / 2).max(mx), target)
+            }
+            None => (mx, avail),
+        };
+        let mut flow = Flow {
+            factor,
+            line_spacing_pct: self.line_spacing_pct,
+            pal: &self.pal,
+            m,
+            out: std::mem::take(&mut l.items),
+            outline: std::mem::take(&mut l.outline),
+            hits: std::mem::take(&mut l.hits),
+            next_code_id: l.next_code_id,
+            next_think_id: l.next_think_id,
+        };
+        let mut laid = 0usize;
+        while let Some(b) = self.blocks.get(l.next) {
+            if !should_continue(l.y, laid) {
+                break;
+            }
+            let start_idx = flow.out.len();
+            (l.y, l.prev_after) = flow.block(b, col_x, l.y, width, l.prev_after);
+            let mut block_min_y = i32::MAX;
+            let mut max_b = l.prefix_max_bottom.last().copied().unwrap_or(i32::MIN);
+            for p in &flow.out[start_idx..] {
+                let r = p.rect();
+                max_b = max_b.max(r.bottom());
+                l.prefix_max_bottom.push(max_b);
+                block_min_y = block_min_y.min(r.y);
+            }
+            if start_idx < flow.out.len() {
+                for prev in l.block_spans.iter_mut().rev() {
+                    if prev.1 > block_min_y {
+                        prev.1 = block_min_y;
+                    } else {
+                        break;
+                    }
+                }
+                l.block_spans.push((start_idx, block_min_y));
+            }
+            l.next += 1;
+            laid += 1;
+        }
+        l.items = flow.out;
+        l.outline = flow.outline;
+        l.hits = flow.hits;
+        l.next_code_id = flow.next_code_id;
+        l.next_think_id = flow.next_think_id;
+    }
+
+    /// The layout at `vp`'s width and zoom, carried on until it reaches `until_y` (or the end),
+    /// then for up to `slice` more.
+    fn layout(&mut self, vp: &Viewport, m: &dyn Measure, until_y: i32, slice: Option<Duration>) -> &Layout {
+        let started = Instant::now();
+        self.layout_step(vp, m, |y, _| y < until_y || slice.is_some_and(|s| started.elapsed() < s));
         self.layout.as_ref().expect("set above")
+    }
+
+    /// In-document text search (`Ctrl+F`): lays out incrementally until all blocks are covered
+    /// or [`SEARCH_MAX_HITS`] matches are found.
+    pub fn search(&mut self, query: &str, vp: &Viewport, m: &dyn Measure) -> Vec<SearchHit> {
+        self.search_hits.clear();
+        if query.is_empty() {
+            self.search_query.clear();
+            self.search_query_lower.clear();
+            self.search_active = None;
+            return Vec::new();
+        }
+        self.search_query = query.to_string();
+        self.search_query_lower = query.to_lowercase();
+        let q_lower = self.search_query_lower.clone();
+        self.ensure_layout(vp);
+
+        let mut hits = Vec::new();
+        let mut found = Vec::new();
+        let mut scanned_items = 0usize;
+        loop {
+            let (total_items, more_blocks) = {
+                let l = self.layout.as_ref().expect("ensured");
+                for (item_idx, p) in l.items.iter().enumerate().skip(scanned_items) {
+                    if let Placed::Item(Item::Text { rect, text, style }) = p {
+                        if style.hidden {
+                            continue;
+                        }
+                        for mr in super::text::find_matches_ci(text, &q_lower) {
+                            found.push((item_idx, mr.start, mr.end));
+                            hits.push(SearchHit { y: rect.y.max(0), page: None, label: None });
+                            if hits.len() >= SEARCH_MAX_HITS {
+                                break;
+                            }
+                        }
+                        if hits.len() >= SEARCH_MAX_HITS {
+                            break;
+                        }
+                    }
+                }
+                (l.items.len(), l.next < self.blocks.len())
+            };
+            scanned_items = total_items;
+            if hits.len() >= SEARCH_MAX_HITS || !more_blocks {
+                break;
+            }
+            self.layout_step(vp, m, |_, laid| laid < 64);
+        }
+        self.search_hits = found;
+        hits
+    }
+
+    /// Updates active `Ctrl+F` search highlight state (empty query clears).
+    pub fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        if query.is_empty() {
+            self.search_query.clear();
+            self.search_query_lower.clear();
+            self.search_active = None;
+            self.search_hits.clear();
+            return;
+        }
+        if self.search_query != query {
+            self.search_query = query.to_string();
+            self.search_query_lower = query.to_lowercase();
+            self.search_hits.clear();
+        }
+        self.search_active = active;
     }
 
     /// Height of the laid-out flow, or a guess from the blocks done so far.
@@ -1168,7 +1420,18 @@ impl FlowView {
         let label_style = RunStyle { size_pt: Some(9.0), ..RunStyle::default() }.text_style_in(vp.factor(), self.pal.text);
         let (top, bottom) = (vp.scroll_y, vp.scroll_y.saturating_add(vp.height));
         let shift = |r: Rect| Rect::new(r.x - vp.scroll_x, r.y - vp.scroll_y, r.w, r.h);
-        let FlowView { pictures, layout, pal, copied_code, hover_hit, .. } = self;
+        let active_copied = self.active_copied_code();
+        if self.copied_code.is_some() && active_copied.is_none() {
+            self.copied_code = None;
+        }
+        let active_hit = self.search_active.and_then(|i| self.search_hits.get(i).copied());
+        let search_on = !vp.text_only && !self.search_query_lower.is_empty();
+        let (hl_normal, hl_active) = if self.pal.dark {
+            (Color::hex(0x5C4B16), Color::hex(0x8C6818))
+        } else {
+            (Color::hex(0xFFF0A6), Color::hex(0xFFBF47))
+        };
+        let FlowView { pictures, layout, pal, hover_hit, search_query_lower, .. } = self;
         let l = layout.as_ref().expect("laid out above");
         let hovered_hit = hover_hit.and_then(|idx| l.hits.get(idx));
         let hovered_code = match hovered_hit {
@@ -1179,7 +1442,13 @@ impl FlowView {
             Some(HitTarget::ToggleThink { id, .. }) => Some(*id),
             _ => None,
         };
-        for p in &l.items {
+        // O(log N) viewport culling via monotonic prefix-max-bottom and block-level min-Y spans.
+        let first = l.prefix_max_bottom.partition_point(|&b| b <= top);
+        let end_block = l.block_spans.partition_point(|&(_, min_y)| min_y < bottom);
+        let last = l.block_spans.get(end_block).map_or(l.items.len(), |&(idx, _)| idx);
+        let visible_start = first.min(last);
+        for (rel_idx, p) in l.items[visible_start..last].iter().enumerate() {
+            let item_idx = visible_start + rel_idx;
             let r = p.rect();
             if r.bottom() <= top || r.y >= bottom {
                 continue;
@@ -1191,19 +1460,46 @@ impl FlowView {
                 continue;
             }
             match p {
-                Placed::Item(item) => f.items.push(match item.clone() {
-                    Item::Fill { rect, color } => Item::Fill { rect: shift(rect), color },
-                    Item::Text { rect, text, style } => Item::Text { rect: shift(rect), text, style },
-                    Item::Bitmap { rect, bitmap } => Item::Bitmap { rect: shift(rect), bitmap },
-                    Item::Shape { rect, shape } => Item::Shape { rect: shift(rect), shape },
-                }),
+                Placed::Item(item) => {
+                    if search_on {
+                        if let Item::Text { rect, text, style } = item {
+                            if !style.hidden {
+                                let matches = super::text::find_matches_ci(text, search_query_lower);
+                                if !matches.is_empty() {
+                                    let sr = shift(*rect);
+                                    let base_x = match style.align {
+                                        Align::Left => sr.x,
+                                        Align::Center => sr.x + (sr.w - m.text_width(text, style)) / 2,
+                                        Align::Right => sr.right() - m.text_width(text, style),
+                                    };
+                                    for mr in matches {
+                                        let hx = base_x + m.text_width(&text[..mr.start], style);
+                                        let hw = m.text_width(&text[mr.start..mr.end], style).max(2);
+                                        let color = if active_hit == Some((item_idx, mr.start, mr.end)) {
+                                            hl_active
+                                        } else {
+                                            hl_normal
+                                        };
+                                        f.fill(Rect::new(hx, sr.y, hw, sr.h), color);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    f.items.push(match item.clone() {
+                        Item::Fill { rect, color } => Item::Fill { rect: shift(rect), color },
+                        Item::Text { rect, text, style } => Item::Text { rect: shift(rect), text, style },
+                        Item::Bitmap { rect, bitmap } => Item::Bitmap { rect: shift(rect), bitmap },
+                        Item::Shape { rect, shape } => Item::Shape { rect: shift(rect), shape },
+                    });
+                }
                 Placed::UiText { rect, text, style } => {
                     f.items.push(Item::Text { rect: shift(*rect), text: text.clone(), style: *style });
                 }
                 Placed::CopyButton { rect, id, style } => {
                     let r = shift(*rect);
                     let ui = ui_for(pal);
-                    let copied = *copied_code == Some(*id);
+                    let copied = active_copied == Some(*id);
                     let hovered = hovered_code == Some(*id);
                     let stroke = (1.0 * vp.factor()).max(1.0);
                     let radius = r.h as f32 * 0.5;
@@ -1270,12 +1566,17 @@ mod tests {
     use std::sync::Mutex;
 
     static COPIED: Mutex<Option<String>> = Mutex::new(None);
+    static ACTION: Mutex<Option<String>> = Mutex::new(None);
 
     fn fake_copy(s: &str) {
         *COPIED.lock().unwrap() = Some(s.to_string());
     }
 
-    static TEST_PLATFORM: Platform = Platform { copy_text: fake_copy, ..PORTABLE };
+    fn fake_action(a: &str) {
+        *ACTION.lock().unwrap() = Some(a.to_string());
+    }
+
+    static TEST_PLATFORM: Platform = Platform { copy_text: fake_copy, trigger_action: fake_action, ..PORTABLE };
     const TEST_HOST: Host = Host { platform: &TEST_PLATFORM, ..Host::INLINE };
 
     #[test]
@@ -1374,6 +1675,8 @@ mod tests {
         assert!(view.clickable_at(&vp, &FixedMeasure, cx, cy));
         assert!(view.click(&vp, &FixedMeasure, cx, cy).is_some());
         assert_eq!(COPIED.lock().unwrap().as_deref(), Some("fn main() {}\n"));
+        assert_eq!(ACTION.lock().unwrap().as_deref(), Some("toast:已复制代码块"));
+        assert_eq!(view.repaint_after(), Some(300));
 
         let f2 = view.view(&vp, &FixedMeasure, &mut |_| None);
         assert!(f2.texts().contains(&"已复制"));
@@ -1486,5 +1789,34 @@ mod tests {
 
         assert!(view.hover(&vp, &FixedMeasure, -1, -1));
         assert!(!view.hover(&vp, &FixedMeasure, -1, -1));
+    }
+
+    #[test]
+    fn binary_search_prefix_wrap_and_viewport_culling_match_exact_results() {
+        let style = TextStyle { family: Family::Mono, ..TextStyle::sized(10) };
+        let cw = FixedMeasure.text_width("M", &style).max(1);
+        let long = "abcdefghij".repeat(500);
+        let cut = fit_prefix_bytes(&long, 120, &style, cw, &FixedMeasure);
+        assert!(FixedMeasure.text_width(&long[..cut], &style) <= 120);
+        if cut < long.len() {
+            let next = cut + long[cut..].chars().next().unwrap().len_utf8();
+            assert!(FixedMeasure.text_width(&long[..next], &style) > 120);
+        }
+
+        let blocks: Vec<Block> = (0..400)
+            .map(|i| {
+                Block::Para(Para {
+                    inlines: vec![Inline::Text(format!("段落编号 {i}"), RunStyle::default())],
+                    ..Para::default()
+                })
+            })
+            .collect();
+        let mut view = FlowView::new(blocks, Palette::LIGHT, 28, 20, Host::INLINE);
+        let vp = Viewport::new(800, 300);
+        let hits = view.search("段落编号 350", &vp, &FixedMeasure);
+        assert_eq!(hits.len(), 1);
+        let scrolled = view.view(&vp.scrolled(0, hits[0].y), &FixedMeasure, &mut |_| None);
+        assert!(scrolled.texts().iter().any(|t| t.contains("段落编号 350")));
+        assert!(!scrolled.texts().iter().any(|t| t.contains("段落编号 0")));
     }
 }

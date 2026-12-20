@@ -9,7 +9,10 @@ use crate::documents::select::{Kind, Selection, TextLayer};
 use crate::documents::pin_button::PinButton;
 use crate::documents::show_all::{self, ShowAllBar};
 use crate::documents::toggle::ViewToggle;
-use crate::documents::{set_hover_tab, view_with_tabs, Document, Frame, Measure, Nav, Rect, Size, Steps, TabStrip, ViewMode, Viewport};
+use crate::documents::{
+    outline::OutlineItem, set_hover_tab, view_with_tabs, Bitmap, Document, Frame, Measure, Nav, Rect, SearchHit, Size, Steps, TabStrip, ViewMode,
+    Viewport,
+};
 
 /// Which of the buttons drawn over the content the mouse is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +68,8 @@ pub struct Preview {
     swapped: bool,
     /// The Preview selection (text or cells), see [`select`](crate::documents::select).
     selection: Selection,
+    /// True once a non-empty text selection has been made (avoids reporting a bare click as a selection).
+    text_selected: bool,
     /// The Fill / Fit toggle as last drawn (empty for documents without one).
     toggle: ViewToggle,
     /// The Pin button as last drawn (empty when there is none).
@@ -110,6 +115,7 @@ impl Preview {
             painted: false,
             swapped: false,
             selection: Selection::None,
+            text_selected: false,
             toggle: ViewToggle::default(),
             pin_button: PinButton::default(),
             pin: None,
@@ -136,9 +142,38 @@ impl Preview {
         self.extent
     }
 
+    pub fn steps(&self) -> Steps {
+        self.steps
+    }
+
     /// Jump vertical scroll directly to `y` (used by outline clicks and the 6px scrollbar).
     pub fn scroll_to_y(&mut self, y: i32) {
         self.vp = self.vp.scrolled(self.vp.scroll_x, y).clamped(self.extent);
+    }
+
+    /// Jump horizontal scroll directly to `x` (used by the 6px horizontal scrollbar).
+    pub fn scroll_to_x(&mut self, x: i32) {
+        self.vp = self.vp.scrolled(x, self.vp.scroll_y).clamped(self.extent);
+    }
+
+    /// Smooth vertical pixel scroll (for high-resolution wheel and precision touchpad gestures).
+    /// Returns true if the viewport scroll position changed.
+    pub fn scroll_pixels_y(&mut self, dy: i32) -> bool {
+        if dy == 0 {
+            return false;
+        }
+        let next = self.vp.scrolled(self.vp.scroll_x, self.vp.scroll_y.saturating_add(dy)).clamped(self.extent);
+        std::mem::replace(&mut self.vp, next) != next
+    }
+
+    /// Smooth horizontal pixel scroll (for tilt wheel, Shift+wheel, and precision touchpad swipes).
+    /// Returns true if the viewport scroll position changed.
+    pub fn scroll_pixels_x(&mut self, dx: i32) -> bool {
+        if dx == 0 || self.extent.width <= self.vp.width {
+            return false;
+        }
+        let next = self.vp.scrolled(self.vp.scroll_x.saturating_add(dx), self.vp.scroll_y).clamped(self.extent);
+        std::mem::replace(&mut self.vp, next) != next
     }
 
     /// Pops one level of drilled-in folder/archive subview, restoring its saved scroll position.
@@ -146,8 +181,135 @@ impl Preview {
         let Some(back) = self.doc.go_back() else { return false };
         self.vp = back;
         self.selection = Selection::None;
+        self.text_selected = false;
         self.text_lines = None;
         true
+    }
+
+    /// Jumps back to breadcrumb `depth` (`0` = root listing, `1` = first nested subview, etc.).
+    pub fn go_back_to(&mut self, depth: usize) -> bool {
+        let Some(back) = self.doc.go_back_to(depth) else { return false };
+        self.vp = back;
+        self.selection = Selection::None;
+        self.text_selected = false;
+        self.text_lines = None;
+        true
+    }
+
+    /// True if the active document exposes a bottom tab strip (e.g. Excel workbook sheets).
+    pub fn has_tabs(&self) -> bool {
+        !self.doc.tabs().is_empty()
+    }
+
+    /// Number of bottom tabs in the active document.
+    pub fn tab_count(&self) -> usize {
+        self.doc.tabs().len()
+    }
+
+    /// True if document-local `y` sits on or below the bottom sheet tab strip.
+    pub fn is_over_tabs(&self, y: i32) -> bool {
+        self.tabs.below(y)
+    }
+
+    /// Routes mouse-wheel notches over an overflowing bottom sheet tab strip.
+    pub fn scroll_tab_wheel(&self, y: i32, notches: i32) -> bool {
+        self.tabs.scroll_wheel(y, notches)
+    }
+
+    /// Cycles to the next (`forward = true`) or previous sheet tab, wrapping around.
+    /// Returns the newly active tab's name when the sheet switched.
+    pub fn cycle_tab(&mut self, forward: bool) -> Option<String> {
+        let tabs = self.doc.tabs();
+        if tabs.len() < 2 {
+            return None;
+        }
+        let cur = self.doc.active_tab();
+        let next = if forward {
+            (cur + 1) % tabs.len()
+        } else {
+            (cur + tabs.len() - 1) % tabs.len()
+        };
+        if next != cur && self.doc.select_tab(next) {
+            self.vp = self.vp.scrolled(0, 0);
+            self.selection.clear();
+            self.text_selected = false;
+            self.text_lines = None;
+            tabs.get(next).cloned()
+        } else {
+            None
+        }
+    }
+
+    /// True when the user has a live text or cell selection ready to copy.
+    pub fn has_selection(&self) -> bool {
+        self.selection != Selection::None && (self.selection.cells().is_some() || self.text_selected)
+    }
+
+    /// Returns the currently displayed image pixels (BGRA) for clipboard bitmap copy (`Ctrl+C`).
+    pub fn copy_image(&mut self) -> Option<Bitmap> {
+        self.doc.copy_image()
+    }
+
+    /// Toggles line wrapping (e.g. `Alt+Z` in text/code documents). Returns new wrap state if supported.
+    pub fn toggle_wrap(&mut self) -> Option<bool> {
+        let state = self.doc.toggle_wrap()?;
+        self.selection.clear();
+        self.text_selected = false;
+        self.text_lines = None;
+        self.vp = self.vp.scrolled(0, self.vp.scroll_y);
+        Some(state)
+    }
+
+    /// Encoding label for text/code documents (e.g. `"UTF-8"`, `"GBK / ANSI"`).
+    pub fn encoding_label(&self) -> Option<&'static str> {
+        self.doc.encoding_label()
+    }
+
+    /// Runs an in-document search (`Ctrl+F`) at the current viewport.
+    pub fn search(&mut self, query: &str, measure: &dyn Measure) -> Vec<SearchHit> {
+        self.doc.search(query, &self.vp, measure)
+    }
+
+    /// Updates active search query and focused match highlight inside the document.
+    pub fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        self.doc.set_search_highlight(query, active);
+    }
+
+    /// Document outline items (Markdown/DOCX headings or PDF bookmarks).
+    pub fn outline(&self) -> Vec<OutlineItem> {
+        self.doc.outline()
+    }
+
+    /// Computes the active outline entry for the current viewport from an already-fetched slice,
+    /// avoiding redundant `Document::outline()` clones on every paint frame.
+    pub fn active_outline_in(&self, items: &[OutlineItem]) -> Option<usize> {
+        if items.is_empty() {
+            return None;
+        }
+        if let Some(cur_page) = self.doc.page_at(&self.vp) {
+            if items.iter().any(|it| it.page.is_some()) {
+                let mut active = 0;
+                for (i, it) in items.iter().enumerate() {
+                    if it.page.is_some_and(|p| p <= cur_page) {
+                        active = i;
+                    }
+                }
+                return Some(active);
+            }
+        }
+        let y = self.vp.scroll_y + 48;
+        let mut active = 0;
+        for (i, it) in items.iter().enumerate() {
+            if it.target_y <= y {
+                active = i;
+            }
+        }
+        Some(active)
+    }
+
+    /// O(1) total page count for paged documents, if supported.
+    pub fn page_count(&self) -> Option<usize> {
+        self.doc.page_count()
     }
 
     /// Current vertical scroll ratio `[0.0, 1.0]` for preserving position across DOCX mode hot-swaps.
@@ -182,6 +344,7 @@ impl Preview {
     pub fn swap(&mut self, doc: Box<dyn Document>) {
         self.doc = doc;
         self.selection.clear();
+        self.text_selected = false;
         self.pan = None;
         self.text_lines = None;
         self.asking_all = false;
@@ -196,6 +359,7 @@ impl Preview {
     pub fn reload(&mut self, doc: Box<dyn Document>) {
         self.doc = doc;
         self.selection.clear();
+        self.text_selected = false;
         self.pan = None;
         self.text_lines = None;
         self.asking_all = false;
@@ -248,6 +412,7 @@ impl Preview {
         let top = page.and_then(|p| self.doc.page_scroll(&self.vp, p)).unwrap_or(0);
         self.vp = self.vp.scrolled(0, top);
         self.selection = Selection::None;
+        self.text_selected = false;
         self.view_change = Some((key, mode));
         true
     }
@@ -331,6 +496,7 @@ impl Preview {
         let Some(next) = self.doc.list_key(&self.vp, measure, cmd) else { return false };
         self.vp = next.clamped(self.extent);
         self.selection = Selection::None;
+        self.text_selected = false;
         self.text_lines = None;
         true
     }
@@ -368,6 +534,23 @@ impl Preview {
         self.vp = self.vp.zoom_wheel(notches, x, y);
     }
 
+    /// Keyboard zoom (`Ctrl+=` / `Ctrl+-`): zooms around the center of the viewport.
+    pub fn zoom_step(&mut self, notches: i32) {
+        let (cx, cy) = (self.vp.width / 2, self.vp.height / 2);
+        self.vp = self.vp.zoom_wheel(notches, cx, cy);
+    }
+
+    /// Keyboard zoom reset (`Ctrl+0`) or zoom pill click: restores 100% zoom around viewport center.
+    /// Returns true if zoom changed.
+    pub fn zoom_reset(&mut self) -> bool {
+        if (self.vp.zoom - 1.0).abs() <= 0.001 {
+            return false;
+        }
+        let (cx, cy) = (self.vp.width / 2, self.vp.height / 2);
+        self.vp = self.vp.zoom_at(1.0, cx, cy);
+        true
+    }
+
     /// A click at client point (`x`, `y`). On a sheet tab other than the active one, switches
     /// to that sheet, scrolled to its top-left corner; off the tab strip, the document decides
     /// (an email's attachment name scrolls to that attachment). True when the window repaints.
@@ -377,10 +560,14 @@ impl Preview {
 
     /// [`click`](Self::click) with Ctrl and/or Shift held.
     fn click_with(&mut self, x: i32, y: i32, ctrl: bool, shift: bool, measure: &dyn Measure) -> bool {
+        if self.tabs.scroll_on_click(x, y) {
+            return true;
+        }
         match self.tabs.hit(x, y) {
             Some(i) if i != self.doc.active_tab() && self.doc.select_tab(i) => {
                 self.vp = self.vp.scrolled(0, 0);
                 self.selection.clear();
+                self.text_selected = false;
                 true
             }
             Some(_) => false,
@@ -422,15 +609,23 @@ impl Preview {
         }
         if self.click_with(x, y, false, extend, measure) {
             self.selection.clear();
+            self.text_selected = false;
             return true;
         }
         if !extend && self.pans_from(x, y, measure) {
             self.pan_press(x, y);
             let had = self.selection != Selection::None;
             self.selection.clear();
+            self.text_selected = false;
             return had;
         }
-        self.selection.press(self.doc.as_mut(), &self.vp, x, y, extend, measure)
+        let changed = self.selection.press(self.doc.as_mut(), &self.vp, x, y, extend, measure);
+        if !extend {
+            self.text_selected = false;
+        } else if changed && self.selection.cells().is_none() && self.selection != Selection::None {
+            self.text_selected = true;
+        }
+        changed
     }
 
     /// A middle-button press at client point (`x`, `y`), or a left press where
@@ -503,7 +698,7 @@ impl Preview {
             Pointer::Grab
         } else if self.over_button(x, y) {
             Pointer::Arrow
-        } else if self.tabs.hit(x, y).is_some() || self.doc.clickable_at(&self.vp, measure, x, y) {
+        } else if self.tabs.hit(x, y).is_some() || self.tabs.hit_scroll(x, y).is_some() || self.doc.clickable_at(&self.vp, measure, x, y) {
             Pointer::Link
         } else if ctrl && self.can_pan() {
             Pointer::Hand
@@ -547,7 +742,11 @@ impl Preview {
             Some(r) => r.y.min(self.vp.height),
             None => self.vp.height,
         };
-        self.selection.drag(self.doc.as_mut(), &self.vp, x, y, bottom, measure)
+        let changed = self.selection.drag(self.doc.as_mut(), &self.vp, x, y, bottom, measure);
+        if changed && self.selection.cells().is_none() && self.selection != Selection::None {
+            self.text_selected = true;
+        }
+        changed
     }
 
     /// A volume the user set on the document since the last call (see
@@ -567,12 +766,20 @@ impl Preview {
         if self.over_pin(x, y) || self.show_all.hit(x, y).is_some() {
             return false;
         }
-        self.selection.double_click(self.doc.as_mut(), &self.vp, x, y, measure)
+        let changed = self.selection.double_click(self.doc.as_mut(), &self.vp, x, y, measure);
+        if changed {
+            self.text_selected = true;
+        }
+        changed
     }
 
     /// Ctrl+A. True when the window repaints.
     pub fn select_all(&mut self) -> bool {
-        self.selection.select_all(self.doc.as_mut(), &self.vp)
+        let changed = self.selection.select_all(self.doc.as_mut(), &self.vp);
+        if self.selection.cells().is_none() && self.selection != Selection::None {
+            self.text_selected = true;
+        }
+        changed
     }
 
     /// Ctrl+C: the selected cells or text, or `None` if nothing is selected.
@@ -613,6 +820,11 @@ impl Preview {
         }
         self.tabs = tabs;
         frame.marks = self.selection.marks(self.doc.as_mut(), &self.vp, measure);
+        if self.selection == Selection::None {
+            self.text_selected = false;
+        } else if !frame.marks.is_empty() {
+            self.text_selected = true;
+        }
         self.steps = frame.steps;
         self.extent = frame.extent;
         if self.legacy_overlays {

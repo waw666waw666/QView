@@ -76,7 +76,7 @@ impl Refusal {
 pub fn grant(kind: FileKind, request: &str, anchor: Option<Anchor<'_>>, given_by_us: bool) -> Grant {
     use Refusal::*;
     match kind {
-        FileKind::File | FileKind::Folder | FileKind::Any if given_by_us => Grant::Open(PathBuf::from(request)),
+        FileKind::File | FileKind::Folder | FileKind::WatchFolder | FileKind::Any if given_by_us => Grant::Open(PathBuf::from(request)),
         // One question where a file and then a folder would be two waits: the file's rule,
         // and where that refuses, the folder's.
         FileKind::Any => match grant(FileKind::File, request, anchor, false) {
@@ -86,7 +86,7 @@ pub fn grant(kind: FileKind, request: &str, anchor: Option<Anchor<'_>>, given_by
         FileKind::File => {
             let Some(anchor) = anchor else { return Grant::Refuse(NoAnchor) };
             if anchor.is_dir {
-                return match child_under_dir(anchor.real, request) {
+                return match child_file_under_dir(anchor.real, request) {
                     Some(joined) => Grant::OpenBeside(PathBuf::from(joined)),
                     None => Grant::Refuse(NotBeside),
                 };
@@ -99,7 +99,7 @@ pub fn grant(kind: FileKind, request: &str, anchor: Option<Anchor<'_>>, given_by
             }
             Grant::OpenBeside(PathBuf::from(join(dir, name)))
         }
-        FileKind::Folder => {
+        FileKind::Folder | FileKind::WatchFolder => {
             let Some(anchor) = anchor else { return Grant::Refuse(NoAnchor) };
             if anchor.is_dir {
                 if let Some(joined) = child_under_dir(anchor.real, request) {
@@ -210,6 +210,20 @@ pub fn child_under_dir(anchor_dir: &str, request: &str) -> Option<String> {
     Some(out)
 }
 
+/// Like [`child_under_dir`], but for read-only file requests under a folder anchor also allows
+/// the exact `:Zone.Identifier` Mark-of-the-Web Alternate Data Stream on a child file (when the
+/// base path before `:` is strictly inside `anchor_dir` with no other `:` and no trailing slash).
+fn child_file_under_dir(anchor_dir: &str, request: &str) -> Option<String> {
+    if let Some(base) = request.strip_suffix(crate::copy_out::ZONE_STREAM) {
+        if base.ends_with(is_sep) {
+            return None;
+        }
+        let joined = child_under_dir(anchor_dir, base)?;
+        return Some(format!("{joined}{}", crate::copy_out::ZONE_STREAM));
+    }
+    child_under_dir(anchor_dir, request)
+}
+
 /// The Viewer's side: which of its given files (`given`, newest last) to name as the anchor
 /// for request `kind` of `path`, as an index into `given`. The one the Helper's rule judges
 /// from: the file itself; an ancestor folder holding `path`; for a folder, a file directly
@@ -222,15 +236,15 @@ pub fn anchor_for(given: &[&Path], kind: FileKind, path: &Path) -> Option<usize>
     let newest = |f: &dyn Fn(&str) -> bool| texts.iter().rposition(|t| f(t));
     let parent = |p: &str| split(p).map(|(d, _)| d.to_string());
     let itself = newest(&|t| same(t, &path));
-    let ancestor = || {
-        matches!(kind, FileKind::File | FileKind::Folder | FileKind::Any | FileKind::Picture)
-            .then(|| newest(&|t| child_under_dir(t, &path).is_some()))
-            .flatten()
+    let ancestor = || match kind {
+        FileKind::File | FileKind::Any => newest(&|t| child_file_under_dir(t, &path).is_some()),
+        FileKind::Folder | FileKind::WatchFolder | FileKind::Picture => newest(&|t| child_under_dir(t, &path).is_some()),
+        FileKind::AllowServers => None,
     };
     let inside = || newest(&|t| parent(t).is_some_and(|d| same(&d, &path)));
     let beside = || newest(&|t| parent(t).zip(parent(&path)).is_some_and(|(a, b)| same(&a, &b)));
     let near = match kind {
-        FileKind::Folder => inside(),
+        FileKind::Folder | FileKind::WatchFolder => inside(),
         FileKind::File => beside(),
         FileKind::Any => beside().or_else(inside),
         _ => None,
@@ -405,5 +419,36 @@ mod tests {
         assert_eq!(anchor_for(&given, FileKind::Folder, Path::new(r"C:\Users\u\17_测试子文件夹\sub")), Some(0));
         assert_eq!(anchor_for(&given, FileKind::Any, Path::new(r"C:\Users\u\17_测试子文件夹\sub")), Some(0));
         assert_eq!(anchor_for(&given, FileKind::Picture, Path::new(r"C:\Users\u\17_测试子文件夹\说明.md")), Some(0));
+        assert_eq!(anchor_for(&given, FileKind::File, Path::new(r"C:\Users\u\17_测试子文件夹\sub\tool.exe:Zone.Identifier")), Some(0));
+    }
+
+    #[test]
+    fn dir_anchor_allows_exact_zone_identifier_ads_only() {
+        let a = dir(r"C:\Users\u\Docs");
+        assert_eq!(
+            grant(FileKind::File, r"C:\Users\u\Docs\tool.exe:Zone.Identifier", a, false),
+            Grant::OpenBeside(PathBuf::from(r"C:\Users\u\Docs\tool.exe:Zone.Identifier"))
+        );
+        assert_eq!(
+            grant(FileKind::File, r"c:/users/u/docs/sub/readme.md:Zone.Identifier", a, false),
+            Grant::OpenBeside(PathBuf::from(r"C:\Users\u\Docs\sub\readme.md:Zone.Identifier"))
+        );
+        for bad in [
+            r"C:\Users\u\Docs\tool.exe:zone.identifier",
+            r"C:\Users\u\Docs\tool.exe:Zone.Identifier:$DATA",
+            r"C:\Users\u\Docs\tool.exe:OtherStream",
+            r"C:\Users\u\Docs\tool.exe:foo:Zone.Identifier",
+            r"C:\Users\u\Docs\sub\:Zone.Identifier",
+            r"C:\Users\u\Docs:Zone.Identifier",
+            r"C:\Users\u\Docs\:Zone.Identifier",
+            r"C:\Users\u\Docs\..\secret.txt:Zone.Identifier",
+        ] {
+            assert_eq!(grant(FileKind::File, bad, a, false), Grant::Refuse(Refusal::NotBeside), "must reject: {bad}");
+        }
+        // Folder and Picture kinds never accept ADS.
+        assert_eq!(
+            grant(FileKind::Folder, r"C:\Users\u\Docs\sub:Zone.Identifier", a, false),
+            Grant::Refuse(Refusal::OtherFolder)
+        );
     }
 }

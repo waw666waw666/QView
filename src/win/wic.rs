@@ -264,22 +264,9 @@ impl Image<'_> {
             _ => Err("No such page".to_string()),
         }
     }
-}
 
-impl Source for Image<'_> {
-    fn size(&self) -> Size {
-        self.orientation.displayed(self.stored)
-    }
-
-    fn pages(&self) -> usize {
-        self.pages.as_ref().map_or(1, |(_, n)| *n)
-    }
-
-    fn page_size(&mut self, index: usize) -> Size {
-        self.page(index).map(|f| square_pixels(&f)).unwrap_or(Size { width: 1, height: 1 })
-    }
-
-    fn render_page(&mut self, index: usize, full: Size, src: Rect, bg: Color) -> Result<Bitmap, String> {
+    /// Decodes a single tile as premultiplied 32bpp BGRA (`Bitmap::alpha = true`) without flattening.
+    fn render_page_pbgra(&mut self, index: usize, full: Size, src: Rect) -> Result<Bitmap, String> {
         // A single photo (Fill) is turned upright like `decode`; TIFF pages are shown as stored.
         let orientation = if self.pages.is_none() { self.orientation } else { Orientation::UPRIGHT };
         let (full, src) = (orientation.displayed(full), orientation.stored_rect(src, full));
@@ -304,11 +291,12 @@ impl Source for Image<'_> {
         let mut pixels = vec![0u8; (stride * src.h as u32) as usize];
         let rect = WICRect { X: src.x, Y: src.y, Width: src.w, Height: src.h };
         unsafe { source.CopyPixels(&rect, stride, &mut pixels) }.map_err(unreadable)?;
-        let flat = composite(src.w, src.h, pixels, bg);
-        Ok(if orientation == Orientation::UPRIGHT { flat } else { orientation.apply(&flat) })
+        let pbgra = Bitmap { alpha: true, width: src.w, height: src.h, bgrx: pixels };
+        Ok(if orientation == Orientation::UPRIGHT { pbgra } else { orientation.apply(&pbgra) })
     }
 
-    fn decode(&mut self, max: Size, bg: Color) -> Result<Bitmap, String> {
+    /// Decodes the first frame upright as premultiplied 32bpp BGRA (`Bitmap::alpha = true`).
+    fn decode_pbgra(&mut self, max: Size) -> Result<Bitmap, String> {
         // Scale in stored orientation, then turn the (small) result upright.
         let target = self.orientation.displayed(fit_within(self.size(), max));
         let (w, h) = (target.width as u32, target.height as u32);
@@ -341,6 +329,38 @@ impl Source for Image<'_> {
             }
         }
         let upright = self.orientation.displayed(target);
-        Ok(composite(upright.width, upright.height, pixels, bg))
+        Ok(Bitmap { alpha: true, width: upright.width, height: upright.height, bgrx: pixels })
+    }
+}
+
+impl Source for Image<'_> {
+    fn size(&self) -> Size {
+        self.orientation.displayed(self.stored)
+    }
+
+    fn pages(&self) -> usize {
+        self.pages.as_ref().map_or(1, |(_, n)| *n)
+    }
+
+    fn page_size(&mut self, index: usize) -> Size {
+        self.page(index).map(|f| square_pixels(&f)).unwrap_or(Size { width: 1, height: 1 })
+    }
+
+    fn render_page(&mut self, index: usize, full: Size, src: Rect, bg: Color) -> Result<Bitmap, String> {
+        let b = self.render_page_pbgra(index, full, src)?;
+        Ok(composite(b.width, b.height, b.bgrx, bg))
+    }
+
+    fn render_page_alpha(&mut self, index: usize, full: Size, src: Rect, _bg: Color) -> Result<Bitmap, String> {
+        self.render_page_pbgra(index, full, src)
+    }
+
+    fn decode(&mut self, max: Size, bg: Color) -> Result<Bitmap, String> {
+        let b = self.decode_pbgra(max)?;
+        Ok(composite(b.width, b.height, b.bgrx, bg))
+    }
+
+    fn decode_alpha(&mut self, max: Size, _bg: Color) -> Result<Bitmap, String> {
+        self.decode_pbgra(max)
     }
 }

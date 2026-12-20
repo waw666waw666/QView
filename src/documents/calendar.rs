@@ -107,11 +107,11 @@ pub fn parse_with(src: &[u8], pal: &Palette, show_all: bool) -> Result<Cards, St
         }
     }
     if !seen_calendar {
-        return Err("This isn't a calendar file, or it is damaged".to_string());
+        return Err("不是有效的日历文件，或文件已损坏".to_string());
     }
     if shown == 0 {
-        cards.start(None, "No events");
-        cards.subtitle("This calendar file has no events or tasks in it.");
+        cards.start(None, "无日程事件");
+        cards.subtitle("此日历文件中不包含任何日程事件或待办事项。");
     }
     if more {
         cards.footer(&format!("Only the first {} events are shown", locale::thousands(cap as u64)));
@@ -169,25 +169,25 @@ fn person(p: &Prop, src: &[u8]) -> String {
 fn card(cards: &mut Cards, e: &Event, method: &str) {
     let cancelled = e.status == "CANCELLED" || method == "CANCEL";
     let kicker = match (cancelled, method, e.task) {
-        (true, _, _) => Some("CANCELLED"),
+        (true, _, _) => Some("已取消"),
         (_, "REQUEST", false) => Some("MEETING INVITATION"),
-        (_, "REPLY", _) => Some("REPLY"),
-        (_, _, true) => Some("TASK"),
+        (_, "REPLY", _) => Some("回复"),
+        (_, _, true) => Some("待办任务"),
         _ => None,
     };
-    let title = if e.summary.trim().is_empty() { "(No title)" } else { e.summary.trim() };
+    let title = if e.summary.trim().is_empty() { "（无标题）" } else { e.summary.trim() };
     cards.start(kicker, title);
     if let Some(start) = &e.start {
-        cards.row("When", &when_text(start, e.end.as_ref()));
+        cards.row("时间", &when_text(start, e.end.as_ref()));
     }
     if let Some(due) = &e.due {
-        cards.row("Due", &due.text(true));
+        cards.row("截止时间", &due.text(true));
     }
-    cards.row("Repeats", &repeats(&e.rrule));
-    cards.row("Where", &e.location);
-    cards.row("Organiser", &e.organizer);
-    cards.row(if e.attendees.len() == 1 { "Attendee" } else { "Attendees" }, &e.attendees.join("\n"));
-    cards.row("Link", &e.url);
+    cards.row("重复规则", &repeats(&e.rrule));
+    cards.row("地点", &e.location);
+    cards.row("组织者", &e.organizer);
+    cards.row("参与者", &e.attendees.join("\n"));
+    cards.row("链接", &e.url);
     cards.note(&e.description);
 }
 

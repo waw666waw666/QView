@@ -167,4 +167,67 @@ mod tests {
         drop(doc);
         assert!(txt.exists() && md.exists() && sub.exists() && deep.exists());
     }
+
+    #[test]
+    fn breadcrumb_jump_flat_alignment_and_listing_search() {
+        let dir = TempDir::new("folder-u10-u12");
+        let flat_a = dir.0.join("alpha.txt");
+        let flat_b = dir.0.join("Report_2026.txt");
+        std::fs::write(&flat_a, "a").unwrap();
+        std::fs::write(&flat_b, "b").unwrap();
+
+        let ctx = OpenContext { host: Host::INLINE, ..OpenContext::default() };
+        let vp = Viewport::new(800, 600);
+
+        // Flat folder (no subdirs): file icon aligns flush with "名称" header (arrow_w == 0).
+        let mut flat_doc = documents::open(&dir.0, &ctx);
+        let f = flat_doc.view(&vp, &FixedMeasure);
+        let header_x = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "名称" => Some(rect.x),
+                _ => None,
+            })
+            .expect("header");
+        let alpha_x = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "alpha.txt" => Some(rect.x),
+                _ => None,
+            })
+            .expect("alpha");
+        // icon_w (18) + icon_gap (8) = 26 without any 16px empty arrow gutter.
+        assert_eq!(alpha_x - header_x, 26, "flat folder icons must sit flush with header");
+
+        // Case-insensitive Ctrl+F search matches Report_2026.txt and highlights it.
+        let hits = flat_doc.search("report", &vp, &FixedMeasure);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].label.as_deref(), Some("Report_2026.txt"));
+        flat_doc.set_search_highlight("report", Some(0));
+        let fh = flat_doc.view(&vp, &FixedMeasure);
+        assert!(fh.items.iter().any(|i| matches!(i, Item::Shape { rect, .. } if rect.w > 200)));
+
+        // Nested breadcrumb go_back_to(depth): depth 2 -> depth 1 -> depth 0.
+        let sub1 = dir.0.join("level1");
+        let sub2 = sub1.join("level2");
+        std::fs::create_dir_all(&sub2).unwrap();
+        std::fs::write(sub2.join("leaf.txt"), "leaf").unwrap();
+        let mut doc = documents::open(&dir.0, &ctx);
+        let (x, y) = spot(&mut doc, &vp, "level1");
+        assert!(doc.click(&vp, &FixedMeasure, x, y).is_some());
+        let (x, y) = spot(&mut doc, &vp, "level2");
+        assert!(doc.click(&vp, &FixedMeasure, x, y).is_some());
+        let (x, y) = spot(&mut doc, &vp, "leaf.txt");
+        assert!(doc.click(&vp, &FixedMeasure, x, y).is_some());
+        assert_eq!(doc.subview_trail(), vec!["level1", "level2", "leaf.txt"]);
+
+        assert!(doc.go_back_to(3).is_none());
+        assert!(doc.go_back_to(1).is_some());
+        assert_eq!(doc.subview_trail(), vec!["level1"]);
+        assert!(doc.go_back_to(0).is_some());
+        assert!(!doc.in_subview());
+        assert!(doc.go_back_to(0).is_none());
+    }
 }

@@ -44,6 +44,7 @@ struct Api {
     SetSmoothingMode: unsafe extern "system" fn(G, i32) -> Status,
     SetPixelOffsetMode: unsafe extern "system" fn(G, i32) -> Status,
     CreatePath: unsafe extern "system" fn(i32, *mut G) -> Status,
+    ResetPath: unsafe extern "system" fn(G) -> Status,
     DeletePath: unsafe extern "system" fn(G) -> Status,
     StartPathFigure: unsafe extern "system" fn(G) -> Status,
     ClosePathFigure: unsafe extern "system" fn(G) -> Status,
@@ -52,10 +53,13 @@ struct Api {
     FillPath: unsafe extern "system" fn(G, G, G) -> Status,
     DrawPath: unsafe extern "system" fn(G, G, G) -> Status,
     CreateSolidFill: unsafe extern "system" fn(u32, *mut G) -> Status,
+    SetSolidFillColor: unsafe extern "system" fn(G, u32) -> Status,
     CreateLineBrush: unsafe extern "system" fn(*const PointF, *const PointF, u32, u32, i32, *mut G) -> Status,
     SetLinePresetBlend: unsafe extern "system" fn(G, *const u32, *const f32, i32) -> Status,
     DeleteBrush: unsafe extern "system" fn(G) -> Status,
     CreatePen1: unsafe extern "system" fn(u32, f32, i32, *mut G) -> Status,
+    SetPenColor: unsafe extern "system" fn(G, u32) -> Status,
+    SetPenWidth: unsafe extern "system" fn(G, f32) -> Status,
     SetPenDashStyle: unsafe extern "system" fn(G, i32) -> Status,
     DeletePen: unsafe extern "system" fn(G) -> Status,
     CreateMetafileFromEmf: unsafe extern "system" fn(HENHMETAFILE, i32, *mut G) -> Status,
@@ -91,6 +95,7 @@ unsafe fn load() -> Option<Api> {
         SetSmoothingMode: f!("GdipSetSmoothingMode"),
         SetPixelOffsetMode: f!("GdipSetPixelOffsetMode"),
         CreatePath: f!("GdipCreatePath"),
+        ResetPath: f!("GdipResetPath"),
         DeletePath: f!("GdipDeletePath"),
         StartPathFigure: f!("GdipStartPathFigure"),
         ClosePathFigure: f!("GdipClosePathFigure"),
@@ -99,10 +104,13 @@ unsafe fn load() -> Option<Api> {
         FillPath: f!("GdipFillPath"),
         DrawPath: f!("GdipDrawPath"),
         CreateSolidFill: f!("GdipCreateSolidFill"),
+        SetSolidFillColor: f!("GdipSetSolidFillColor"),
         CreateLineBrush: f!("GdipCreateLineBrush"),
         SetLinePresetBlend: f!("GdipSetLinePresetBlend"),
         DeleteBrush: f!("GdipDeleteBrush"),
         CreatePen1: f!("GdipCreatePen1"),
+        SetPenColor: f!("GdipSetPenColor"),
+        SetPenWidth: f!("GdipSetPenWidth"),
         SetPenDashStyle: f!("GdipSetPenDashStyle"),
         DeletePen: f!("GdipDeletePen"),
         CreateMetafileFromEmf: f!("GdipCreateMetafileFromEmf"),
@@ -129,15 +137,34 @@ const WRAP_TILE_FLIP_XY: i32 = 3;
 const UNIT_PIXEL: i32 = 2;
 
 /// A GDI+ drawing surface over a DC, made when the first shape of a run is drawn and
-/// released (which flushes it) before plain GDI draws on the DC again.
+/// released (which flushes it) before plain GDI draws on the DC again. Reuses a single
+/// device-independent `GpPath`, `GpSolidFill`, and `GpPen` across the whole frame to avoid
+/// per-shape GDI+ object allocation/deletion churn during 60fps UI paints.
 pub struct Canvas {
     hdc: HDC,
     g: G,
+    path: G,
+    solid_brush: G,
+    solid_argb: u32,
+    pen: G,
+    pen_argb: u32,
+    pen_width: f32,
+    pen_dash: i32,
 }
 
 impl Canvas {
     pub fn new(hdc: HDC) -> Self {
-        Canvas { hdc, g: std::ptr::null_mut() }
+        Canvas {
+            hdc,
+            g: std::ptr::null_mut(),
+            path: std::ptr::null_mut(),
+            solid_brush: std::ptr::null_mut(),
+            solid_argb: 0,
+            pen: std::ptr::null_mut(),
+            pen_argb: 0,
+            pen_width: 0.0,
+            pen_dash: -1,
+        }
     }
 
     /// Draws `v` with its points relative to `r`'s top-left corner.
@@ -151,10 +178,15 @@ impl Canvas {
             (a.SetSmoothingMode)(self.g, SMOOTHING_ANTIALIAS);
             (a.SetPixelOffsetMode)(self.g, PIXEL_OFFSET_HALF);
         }
-        let mut path: G = std::ptr::null_mut();
-        if (a.CreatePath)(FILL_MODE_ALTERNATE, &mut path) != OK {
+        if self.path.is_null() {
+            if (a.CreatePath)(FILL_MODE_ALTERNATE, &mut self.path) != OK {
+                self.path = std::ptr::null_mut();
+                return;
+            }
+        } else if (a.ResetPath)(self.path) != OK {
             return;
         }
+        let path = self.path;
         let (ox, oy) = (r.x as f32, r.y as f32);
         let mut cur = (0.0, 0.0);
         for s in &v.segs {
@@ -179,16 +211,71 @@ impl Canvas {
             }
         }
         if let Some(b) = &v.fill {
-            let brush = brush(a, b, ox, oy);
-            if !brush.is_null() {
-                (a.FillPath)(self.g, brush, path);
-                (a.DeleteBrush)(brush);
+            match b {
+                Brush::Solid(c) => {
+                    let col = argb(*c);
+                    if self.solid_brush.is_null() {
+                        if (a.CreateSolidFill)(col, &mut self.solid_brush) == OK {
+                            self.solid_argb = col;
+                        } else {
+                            self.solid_brush = std::ptr::null_mut();
+                        }
+                    } else if self.solid_argb != col && (a.SetSolidFillColor)(self.solid_brush, col) == OK {
+                        self.solid_argb = col;
+                    }
+                    if !self.solid_brush.is_null() {
+                        (a.FillPath)(self.g, self.solid_brush, path);
+                    }
+                }
+                Brush::Linear { .. } => {
+                    let grad = brush(a, b, ox, oy);
+                    if !grad.is_null() {
+                        (a.FillPath)(self.g, grad, path);
+                        (a.DeleteBrush)(grad);
+                    }
+                }
             }
         }
         if let Some(p) = &v.pen {
-            draw_line(a, self.g, path, p);
+            self.draw_pen_path(a, path, p);
         }
-        (a.DeletePath)(path);
+    }
+
+    unsafe fn draw_pen_path(&mut self, a: &Api, path: G, p: &Pen) {
+        let col = argb(p.color);
+        let dash = match p.dash {
+            Dash::Solid => 0,
+            Dash::Dash => 1,
+            Dash::Dot => 2,
+            Dash::DashDot => 3,
+        };
+        if self.pen.is_null() {
+            if (a.CreatePen1)(col, p.width, UNIT_PIXEL, &mut self.pen) != OK {
+                self.pen = std::ptr::null_mut();
+                return;
+            }
+            self.pen_argb = col;
+            self.pen_width = p.width;
+            self.pen_dash = 0;
+            if dash != 0 {
+                let _ = (a.SetPenDashStyle)(self.pen, dash);
+                self.pen_dash = dash;
+            }
+        } else {
+            if self.pen_argb != col {
+                let _ = (a.SetPenColor)(self.pen, col);
+                self.pen_argb = col;
+            }
+            if (self.pen_width - p.width).abs() > f32::EPSILON {
+                let _ = (a.SetPenWidth)(self.pen, p.width);
+                self.pen_width = p.width;
+            }
+            if self.pen_dash != dash {
+                let _ = (a.SetPenDashStyle)(self.pen, dash);
+                self.pen_dash = dash;
+            }
+        }
+        (a.DrawPath)(self.g, self.pen, path);
     }
 
     /// Releases GDI+'s hold on the DC so plain GDI can draw on it.
@@ -204,7 +291,23 @@ impl Canvas {
 
 impl Drop for Canvas {
     fn drop(&mut self) {
-        unsafe { self.release() }
+        unsafe {
+            self.release();
+            if let Some(a) = api() {
+                if !self.path.is_null() {
+                    (a.DeletePath)(self.path);
+                    self.path = std::ptr::null_mut();
+                }
+                if !self.solid_brush.is_null() {
+                    (a.DeleteBrush)(self.solid_brush);
+                    self.solid_brush = std::ptr::null_mut();
+                }
+                if !self.pen.is_null() {
+                    (a.DeletePen)(self.pen);
+                    self.pen = std::ptr::null_mut();
+                }
+            }
+        }
     }
 }
 
@@ -245,22 +348,6 @@ unsafe fn brush(a: &Api, b: &Brush, ox: f32, oy: f32) -> G {
         }
     }
     out
-}
-
-unsafe fn draw_line(a: &Api, g: G, path: G, p: &Pen) {
-    let mut pen: G = std::ptr::null_mut();
-    if (a.CreatePen1)(argb(p.color), p.width, UNIT_PIXEL, &mut pen) != OK {
-        return;
-    }
-    let dash = match p.dash {
-        Dash::Solid => 0,
-        Dash::Dash => 1,
-        Dash::Dot => 2,
-        Dash::DashDot => 3,
-    };
-    (a.SetPenDashStyle)(pen, dash);
-    (a.DrawPath)(g, pen, path);
-    (a.DeletePen)(pen);
 }
 
 /// The part `src` of a WMF or EMF picture drawn at `full` size: premultiplied BGRA, starting

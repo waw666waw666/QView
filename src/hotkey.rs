@@ -25,12 +25,18 @@ pub mod vk {
     pub const RIGHT: u16 = 0x27;
     pub const DOWN: u16 = 0x28;
     pub const INSERT: u16 = 0x2D;
+    pub const ZERO: u16 = 0x30;
+    pub const NUMPAD0: u16 = 0x60;
+    pub const ADD: u16 = 0x6B;
+    pub const SUBTRACT: u16 = 0x6D;
     pub const F1: u16 = 0x70;
     pub const A: u16 = 0x41;
     pub const C: u16 = 0x43;
     pub const F: u16 = 0x46;
     pub const P: u16 = 0x50;
     pub const F5: u16 = 0x74;
+    pub const OEM_PLUS: u16 = 0xBB;
+    pub const OEM_MINUS: u16 = 0xBD;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +181,9 @@ pub enum Action {
     /// Fill or fit.
     ToggleView,
     Reload,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     /// Audio and video only; other documents ignore it.
     Play(PlayKey),
     /// Audio and video take `play` when it is set; everything else moves by `nav`.
@@ -191,6 +200,8 @@ enum Held {
     None,
     /// Ctrl and nothing else.
     Ctrl,
+    /// Ctrl, with or without Shift (e.g. `Ctrl+=` and `Ctrl++`).
+    CtrlOrCtrlShift,
     /// Any mix of Ctrl, Shift and Win. Alt turns a press into a system key, which the
     /// Preview leaves to Windows (Alt+Space opens the window menu).
     AnyButAlt,
@@ -215,6 +226,12 @@ const KEYS: &[Entry] = &[
     Entry { vk: vk::P, held: Held::None, action: Action::Pin, does: "pins it" },
     Entry { vk: vk::F, held: Held::None, action: Action::ToggleView, does: "switches between fill and fit" },
     Entry { vk: vk::F5, held: Held::None, action: Action::Reload, does: "reloads the file" },
+    Entry { vk: vk::OEM_PLUS, held: Held::CtrlOrCtrlShift, action: Action::ZoomIn, does: "zooms in" },
+    Entry { vk: vk::ADD, held: Held::CtrlOrCtrlShift, action: Action::ZoomIn, does: "zooms in" },
+    Entry { vk: vk::OEM_MINUS, held: Held::CtrlOrCtrlShift, action: Action::ZoomOut, does: "zooms out" },
+    Entry { vk: vk::SUBTRACT, held: Held::CtrlOrCtrlShift, action: Action::ZoomOut, does: "zooms out" },
+    Entry { vk: vk::ZERO, held: Held::Ctrl, action: Action::ZoomReset, does: "resets the zoom" },
+    Entry { vk: vk::NUMPAD0, held: Held::Ctrl, action: Action::ZoomReset, does: "resets the zoom" },
     Entry { vk: vk::ENTER, held: Held::AnyButAlt, action: Action::Play(PlayKey::Toggle), does: "plays and pauses audio and video" },
     Entry { vk: vk::LEFT, held: Held::AnyButAlt, action: Action::Move { play: Some(PlayKey::Back), nav: Nav::LineLeft }, does: "moves" },
     Entry { vk: vk::RIGHT, held: Held::AnyButAlt, action: Action::Move { play: Some(PlayKey::Forward), nav: Nav::LineRight }, does: "moves" },
@@ -233,6 +250,7 @@ fn map_entry(vk: u16, held: Modifiers) -> Option<&'static Entry> {
             && match e.held {
                 Held::None => !held.any(),
                 Held::Ctrl => held == ctrl_only,
+                Held::CtrlOrCtrlShift => held.ctrl && !held.alt && !held.win,
                 Held::AnyButAlt => !held.alt,
             }
     })

@@ -17,6 +17,8 @@ use crate::documents::{
     theme::{Accent, Choice, Scheme},
     OpenContext, ViewMode,
 };
+/// Re-export of [`Scheme`] for IPC/helper callers referencing `settings::ColorScheme`.
+pub use crate::documents::theme::Scheme as ColorScheme;
 use crate::file_managers::{self, spec, FileManager, Switches};
 use crate::hotkey::Hotkey;
 
@@ -1236,9 +1238,9 @@ pub fn known_keys() -> Vec<(&'static str, &'static str)> {
     FIELDS.iter().flat_map(|f| f.keys.each().into_iter().map(move |k| (f.section, k))).collect()
 }
 
-/// The settings file: `settings.toml` beside qlite.exe if there is one (portable use, say
-/// from a USB stick), else `%APPDATA%\qlite\settings.toml` (roaming, so it follows the user
-/// between Shared hosts).
+/// The settings file: `settings.toml` beside the executable if there is one (portable use, say
+/// from a USB stick), else `%APPDATA%\QView\settings.toml` (roaming, with one-time
+/// non-destructive migration from legacy `%APPDATA%\qlite\settings.toml`).
 ///
 /// Worked out once per process. The Helper passes its answer to the processes it starts
 /// (`launch::Launch::settings_path`), so a Viewer doesn't look in the exe's folder again: on a Shared host
@@ -1250,33 +1252,90 @@ pub fn default_path() -> Option<PathBuf> {
             return Some(p.clone());
         }
         let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-        choose_path(exe_dir.as_deref(), std::env::var_os("APPDATA").map(PathBuf::from).as_deref())
+        choose_qview_path(exe_dir.as_deref(), std::env::var_os("APPDATA").map(PathBuf::from).as_deref())
     })
     .clone()
 }
 
-/// [`default_path`], given qlite.exe's folder and `%APPDATA%`.
+/// Legacy path chooser kept for backward-compatible tests (`%APPDATA%\qlite\settings.toml`).
 pub fn choose_path(exe_dir: Option<&Path>, appdata: Option<&Path>) -> Option<PathBuf> {
     let beside = exe_dir.map(|d| d.join(PORTABLE_FILE));
     beside.filter(|p| p.is_file()).or_else(|| appdata.map(|d| d.join("qlite").join("settings.toml")))
 }
 
-/// The settings file's name beside qlite.exe that makes qlite portable.
-pub const PORTABLE_FILE: &str = "settings.toml";
-
-/// `%LOCALAPPDATA%\qlite`: the user's own folder for the debug log and the logs of every
-/// process but the Viewer, which writes in `AppData\LocalLow\qlite` (`win::low_dir`). The
-/// exe's folder is shared (and often read-only) on a Shared host.
-pub fn log_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("qlite"))
+/// QView roaming settings path chooser (`settings.toml` beside the exe when portable, else
+/// `%APPDATA%\QView\settings.toml`), automatically copying a legacy
+/// `%APPDATA%\qlite\settings.toml` once if the new file does not exist yet (never deleting
+/// the legacy file).
+pub fn choose_qview_path(exe_dir: Option<&Path>, appdata: Option<&Path>) -> Option<PathBuf> {
+    let beside = exe_dir.map(|d| d.join(PORTABLE_FILE));
+    if let Some(portable) = beside.filter(|p| p.is_file()) {
+        return Some(portable);
+    }
+    let roaming = appdata?;
+    let target = roaming.join("QView").join(PORTABLE_FILE);
+    let legacy = roaming.join("qlite").join(PORTABLE_FILE);
+    migrate_legacy_file(&legacy, &target);
+    Some(target)
 }
 
-/// Reads the settings file, creating it with [`DEFAULT_FILE`] if there is none. Never fails:
+/// One-time non-destructive migration: if `target` does not exist yet and `legacy` is a
+/// regular file, copies `legacy` into `target` without ever deleting `legacy`.
+pub fn migrate_legacy_file(legacy: &Path, target: &Path) {
+    if target.exists() || !legacy.is_file() {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(legacy) else { return };
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(target) {
+        let _ = std::io::Write::write_all(&mut file, &bytes);
+    }
+}
+
+fn maybe_migrate_sibling_legacy(path: &Path) {
+    let is_settings_file = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(PORTABLE_FILE));
+    if !is_settings_file {
+        return;
+    }
+    let Some(parent) = path.parent() else { return };
+    let is_qview_dir = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("QView"));
+    if !is_qview_dir {
+        return;
+    }
+    let Some(root) = parent.parent() else { return };
+    let legacy = root.join("qlite").join(PORTABLE_FILE);
+    migrate_legacy_file(&legacy, path);
+}
+
+/// The settings file's name beside the exe that makes QView portable.
+pub const PORTABLE_FILE: &str = "settings.toml";
+
+/// `%LOCALAPPDATA%\QView`: the user's own folder for the debug log, first-launch marker,
+/// cache and the logs of every process except the Viewer, which writes in `AppData\LocalLow\qlite`
+/// (`win::low_dir`). The exe's folder is shared (and often read-only) on a Shared host.
+pub fn log_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("QView"))
+}
+
+/// Reads the settings file, creating it with [`DEFAULT_FILE`] if there is none (after
+/// checking for a legacy `%APPDATA%\qlite\settings.toml` to migrate). Never fails:
 /// a file that can't be read gives the defaults and says why in `problems`.
 pub fn load_or_create(path: &Path) -> Loaded {
     match std::fs::read_to_string(path) {
         Ok(text) => Settings::parse(&text),
         Err(e) if e.kind() == ErrorKind::NotFound => {
+            maybe_migrate_sibling_legacy(path);
+            if let Ok(text) = std::fs::read_to_string(path) {
+                return Settings::parse(&text);
+            }
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
@@ -1292,20 +1351,26 @@ pub fn load_or_create(path: &Path) -> Loaded {
     }
 }
 
-/// The administrator's settings file: `%ProgramData%\qlite\settings.toml`, in the same format
-/// as the user's. Every key it sets overrides the user's value in every qlite process (see
-/// [`merge_admin`]). qlite only reads it: it never writes or creates it. None without
-/// `%ProgramData%`. Any user can create files here, so a caller must only honour the file
-/// when [`admin_file_trusted`] says so (`win::trust` gathers what it needs).
+/// The administrator's settings file: `%ProgramData%\QView\settings.toml` (falling back to
+/// `%ProgramData%\qlite\settings.toml` when an existing legacy administrator file is present),
+/// in the same format as the user's. Every key it sets overrides the user's value in every
+/// process (see [`merge_admin`]). QView only reads it: it never writes or creates it. None
+/// without `%ProgramData%`. Any user can create files here, so a caller must only honour the
+/// file when [`admin_file_trusted`] says so (`win::trust` gathers what it needs).
 pub fn admin_path() -> Option<PathBuf> {
     admin_dir().map(|d| d.join("settings.toml"))
 }
 
-/// `%ProgramData%\qlite`, the folder of the administrator's settings file and (for an
-/// elevated `--admin-update`) the update log.
+/// `%ProgramData%\QView` (with fallback to legacy `%ProgramData%\qlite` if a legacy admin
+/// settings file exists there and `%ProgramData%\QView\settings.toml` does not).
 pub fn admin_dir() -> Option<PathBuf> {
-    let dir = std::env::var_os("PROGRAMDATA").filter(|d| !d.is_empty())?;
-    Some(PathBuf::from(dir).join("qlite"))
+    let root = PathBuf::from(std::env::var_os("PROGRAMDATA").filter(|d| !d.is_empty())?);
+    let qview = root.join("QView");
+    let legacy = root.join("qlite");
+    if !qview.join("settings.toml").exists() && legacy.join("settings.toml").exists() {
+        return Some(legacy);
+    }
+    Some(qview)
 }
 
 /// The owners whose files in `%ProgramData%\qlite` count as the administrator's:
@@ -1845,6 +1910,8 @@ pub enum Change {
     TocWidth(i32),
     /// Whether the outline/TOC sidebar is visible.
     TocVisible(bool),
+    /// Color scheme toggled from the Viewer (`T` hotkey or topbar button); keeps `[view] theme` in sync.
+    Scheme(ColorScheme),
 }
 
 impl Change {
@@ -1861,6 +1928,13 @@ impl Change {
                 value: w.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX).to_string(),
             }],
             Change::TocVisible(v) => vec![Edit::Set { section: "ui", key: "toc_visible", value: v.to_string() }],
+            Change::Scheme(s) => {
+                let theme_choice = if s.is_dark() { Choice::Dark } else { Choice::Light };
+                vec![
+                    Edit::Set { section: "ui", key: "scheme", value: quoted(s.name()) },
+                    Edit::Set { section: "view", key: "theme", value: quoted(theme_choice.name()) },
+                ]
+            }
         }
     }
 
@@ -2140,5 +2214,45 @@ mod ui_tests {
         assert_eq!(loaded.settings.ui.toc_width, 260);
         assert!(!loaded.settings.ui.toc_visible);
         assert_eq!(out.lines().count(), DEFAULT_FILE.lines().count());
+    }
+
+    #[test]
+    fn qview_config_path_migrates_legacy_without_deleting() {
+        let uniq = format!(
+            "qview_migrate_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(uniq);
+        let exe_dir = root.join("bin");
+        let appdata = root.join("appdata");
+        let legacy_dir = appdata.join("qlite");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_file = legacy_dir.join("settings.toml");
+        let legacy_body = "[ui]\nscheme = \"dark-warm\"\ndocx_exact_mode = false\n";
+        std::fs::write(&legacy_file, legacy_body).unwrap();
+
+        let chosen = choose_qview_path(Some(&exe_dir), Some(&appdata)).unwrap();
+        assert_eq!(chosen, appdata.join("QView").join("settings.toml"));
+        assert!(chosen.is_file());
+        assert!(legacy_file.is_file(), "legacy file must never be deleted");
+        assert_eq!(std::fs::read_to_string(&chosen).unwrap(), legacy_body);
+
+        // Subsequent edits to QView config are never overwritten by legacy.
+        let updated = "[ui]\nscheme = \"light-paper\"\n";
+        std::fs::write(&chosen, updated).unwrap();
+        let chosen_again = choose_qview_path(Some(&exe_dir), Some(&appdata)).unwrap();
+        assert_eq!(std::fs::read_to_string(&chosen_again).unwrap(), updated);
+
+        // Portable settings.toml beside exe takes precedence over roaming QView.
+        let portable = exe_dir.join("settings.toml");
+        std::fs::write(&portable, "").unwrap();
+        assert_eq!(choose_qview_path(Some(&exe_dir), Some(&appdata)), Some(portable));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

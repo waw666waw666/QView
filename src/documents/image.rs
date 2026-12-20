@@ -60,6 +60,13 @@ pub trait Source {
     /// The first frame, upright, at [`fit_within`]`(self.size(), max)`, transparency over `bg`.
     fn decode(&mut self, max: Size, bg: Color) -> Result<Bitmap, String>;
 
+    /// Like [`decode`](Self::decode), but preserves premultiplied BGRA alpha (`Bitmap::alpha = true`)
+    /// so transparent pixels reveal an underlying backdrop (e.g. checkerboard). Sources without
+    /// alpha support fall back to opaque [`decode`](Self::decode).
+    fn decode_alpha(&mut self, max: Size, bg: Color) -> Result<Bitmap, String> {
+        self.decode(max, bg)
+    }
+
     /// Pages in the file: a multi-page TIFF's frames. 1 for everything else.
     fn pages(&self) -> usize {
         1
@@ -73,6 +80,12 @@ pub trait Source {
     /// The part `src` of page `index` scaled to `full` pixels, transparency over `bg`.
     fn render_page(&mut self, _index: usize, _full: Size, _src: Rect, _bg: Color) -> Result<Bitmap, String> {
         Err("This image has one page".to_string())
+    }
+
+    /// Like [`render_page`](Self::render_page), preserving premultiplied BGRA alpha
+    /// (`Bitmap::alpha = true`) when supported.
+    fn render_page_alpha(&mut self, index: usize, full: Size, src: Rect, bg: Color) -> Result<Bitmap, String> {
+        self.render_page(index, full, src, bg)
     }
 }
 
@@ -99,6 +112,7 @@ impl PageSource for ImagePages {
     const TEXT: bool = false;
 
     fn draw_page(&mut self, f: &mut Frame, placed: &PlacedPage, _scale: f64, window: Size, _m: &dyn Measure) {
+        self.cache.set_budget(page_stack::tile_cache_budget(window));
         f.fill(placed.rect, Color::WHITE);
         let full = Size { width: placed.rect.w, height: placed.rect.h };
         let ImagePages { src, cache } = self;
@@ -208,26 +222,54 @@ fn rotate_bitmap_cw(b: &Bitmap, steps: u8) -> Bitmap {
     Bitmap { alpha: b.alpha, width: nw as i32, height: nh as i32, bgrx: out }
 }
 
-fn draw_checkerboard(f: &mut Frame, area: Rect, dark: bool) {
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+}
+
+/// Draws a transparent checkerboard strictly inside `area`, with its 16px grid anchored to
+/// `(origin_x, origin_y)` so panning/scrolling never makes the squares swim.
+fn draw_checkerboard(f: &mut Frame, area: Rect, origin_x: i32, origin_y: i32, dark: bool) {
+    if area.w <= 0 || area.h <= 0 {
+        return;
+    }
     let cell = 16;
-    let c1 = if dark { Color::hex(0x282828) } else { Color::hex(0xECEEF1) };
+    let c1 = if dark { Color::hex(0x2A2A2A) } else { Color::hex(0xE4E7EC) };
     let c2 = if dark { Color::hex(0x1E1E1E) } else { Color::hex(0xFFFFFF) };
-    let mut y = area.y;
-    let mut row = 0;
-    while y < area.bottom() {
-        let ch = cell.min(area.bottom() - y);
-        let mut x = area.x;
-        let mut col = row;
-        while x < area.right() {
-            let cw = cell.min(area.right() - x);
-            f.fill(Rect::new(x, y, cw, ch), if col % 2 == 0 { c1 } else { c2 });
-            x += cell;
-            col += 1;
+    f.fill(area, c2);
+    let first_col = (area.x - origin_x).div_euclid(cell);
+    let last_col = (area.right() - 1 - origin_x).div_euclid(cell);
+    let first_row = (area.y - origin_y).div_euclid(cell);
+    let last_row = (area.bottom() - 1 - origin_y).div_euclid(cell);
+    for row in first_row..=last_row {
+        let cy0 = (origin_y + row * cell).max(area.y);
+        let cy1 = (origin_y + (row + 1) * cell).min(area.bottom());
+        let ch = cy1 - cy0;
+        if ch <= 0 {
+            continue;
         }
-        y += cell;
-        row += 1;
+        for col in first_col..=last_col {
+            if (row + col).rem_euclid(2) != 0 {
+                continue;
+            }
+            let cx0 = (origin_x + col * cell).max(area.x);
+            let cx1 = (origin_x + (col + 1) * cell).min(area.right());
+            let cw = cx1 - cx0;
+            if cw > 0 {
+                f.fill(Rect::new(cx0, cy0, cw, ch), c1);
+            }
+        }
     }
 }
+
+/// Maximum edge length when decoding a zoomed rotated image without tiling.
+const ROTATED_MAX_EDGE: i32 = 4096;
+
+/// Maximum edge length for clipboard bitmap copy (`Ctrl+C`), balancing sharpness and memory.
+const COPY_MAX_EDGE: i32 = 2048;
 
 impl Document for ImageDoc {
     fn selectable(&mut self) -> Selectable<'_> {
@@ -255,9 +297,6 @@ impl Document for ImageDoc {
         if vp.width <= 0 || vp.height <= 0 {
             return f;
         }
-        if self.checker {
-            draw_checkerboard(&mut f, Rect::new(0, 0, vp.width, vp.height), theme::is_dark());
-        }
         if self.error.is_none() && !self.no_tiles && self.rotate_steps == 0 {
             let shown = shown_size(self.src.size(), vp, true);
             if shown.width > vp.width || shown.height > vp.height {
@@ -266,14 +305,22 @@ impl Document for ImageDoc {
                 }
                 self.no_tiles = true;
                 f = Frame::new(self.bg, window, Steps::for_viewport(vp));
-                if self.checker {
-                    draw_checkerboard(&mut f, Rect::new(0, 0, vp.width, vp.height), theme::is_dark());
-                }
             }
         }
         self.tiles.clear();
         let eff_native = self.effective_native_size();
-        let target = fit_within(eff_native, window);
+        let shown = shown_size(eff_native, vp, false);
+        // When rotated and zoomed in, allow decoding up to `shown` (capped at 4096px/edge) so
+        // rotated zoomed images remain sharp instead of stretching the unzoomed fit bitmap.
+        let desired_box = if self.rotate_steps != 0 && (shown.width > vp.width || shown.height > vp.height) {
+            Size {
+                width: shown.width.max(window.width).min(ROTATED_MAX_EDGE),
+                height: shown.height.max(window.height).min(ROTATED_MAX_EDGE),
+            }
+        } else {
+            window
+        };
+        let target = fit_within(eff_native, desired_box);
         // Same size or smaller: paint scales the cached pixels. Bigger: decode again, sharp.
         let stale = match &self.cache {
             Some(b) => target.width > b.width || target.height > b.height,
@@ -282,11 +329,16 @@ impl Document for ImageDoc {
         if stale && self.error.is_none() {
             self.cache = None; // free the old pixels before decoding the new ones
             let decode_max = if self.rotate_steps % 2 == 1 {
-                Size { width: window.height, height: window.width }
+                Size { width: desired_box.height, height: desired_box.width }
             } else {
-                window
+                desired_box
             };
-            match self.src.decode(decode_max, self.bg) {
+            let decoded = if self.checker {
+                self.src.decode_alpha(decode_max, self.bg)
+            } else {
+                self.src.decode(decode_max, self.bg)
+            };
+            match decoded {
                 Ok(b) => {
                     let b = if self.rotate_steps != 0 { rotate_bitmap_cw(&b, self.rotate_steps) } else { b };
                     self.cache = Some(Arc::new(b));
@@ -301,14 +353,20 @@ impl Document for ImageDoc {
             return card.view(vp, m);
         }
         if let Some(b) = &self.cache {
-            let shown = shown_size(eff_native, vp, false);
             let (extent, rect) = place(shown, vp);
             f.extent = extent;
+            let win_rect = Rect::new(0, 0, vp.width, vp.height);
             if extent == window {
+                if self.checker {
+                    draw_checkerboard(&mut f, intersect_rect(rect, win_rect), rect.x, rect.y, theme::is_dark());
+                }
                 f.items.push(Item::Bitmap { rect, bitmap: b.clone() });
             } else if let Some((part, on_screen)) = visible_part(b, rect, window) {
+                if self.checker {
+                    draw_checkerboard(&mut f, intersect_rect(on_screen, win_rect), rect.x, rect.y, theme::is_dark());
+                }
                 // Zoomed in on a picture that can't decode tiles (a photo from the decoder
-                // process): the fitted pixels enlarged, only the part in the window.
+                // process, or a rotated image): the cached pixels enlarged, only the part in the window.
                 f.items.push(Item::Bitmap { rect: on_screen, bitmap: Arc::new(part) });
             }
         } else if let Some(e) = &self.error {
@@ -328,11 +386,39 @@ impl Document for ImageDoc {
 
     fn toggle_image_checker(&mut self) -> bool {
         self.checker = !self.checker;
+        self.cache = None;
+        self.tiles.clear();
         true
     }
 
     fn image_checker(&self) -> bool {
         self.checker
+    }
+
+    fn copy_image(&mut self) -> Option<Bitmap> {
+        if self.error.is_some() || self.card.is_some() {
+            return None;
+        }
+        let max = Size { width: COPY_MAX_EDGE, height: COPY_MAX_EDGE };
+        let want = fit_within(self.effective_native_size(), max);
+        if let Some(b) = &self.cache {
+            if b.width >= want.width && b.height >= want.height && !self.checker && !b.alpha && self.bg == Color::WHITE {
+                return Some(Bitmap { alpha: false, width: b.width, height: b.height, bgrx: b.bgrx.clone() });
+            }
+        }
+        match self.src.decode(max, Color::WHITE) {
+            Ok(b) => {
+                let b = if b.alpha { composite(b.width, b.height, b.bgrx, Color::WHITE) } else { b };
+                Some(if self.rotate_steps != 0 { rotate_bitmap_cw(&b, self.rotate_steps) } else { b })
+            }
+            Err(_) => self.cache.as_ref().map(|b| {
+                if b.alpha {
+                    composite(b.width, b.height, b.bgrx.clone(), Color::WHITE)
+                } else {
+                    Bitmap { alpha: false, width: b.width, height: b.height, bgrx: b.bgrx.clone() }
+                }
+            }),
+        }
     }
 }
 
@@ -345,14 +431,27 @@ impl ImageDoc {
         f.extent = extent;
         let placed = PlacedPage { index: 0, rect };
         let window = Size { width: vp.width, height: vp.height };
-        let ImageDoc { src, tiles, bg, .. } = self;
+        self.tiles.set_budget(page_stack::tile_cache_budget(window));
+        if self.checker {
+            let vis = intersect_rect(rect, Rect::new(0, 0, vp.width, vp.height));
+            draw_checkerboard(f, vis, rect.x, rect.y, theme::is_dark());
+        }
+        let ImageDoc { src, tiles, bg, checker, .. } = self;
         let bg = *bg;
+        let checker = *checker;
         let mut failed = false;
-        page_stack::draw_tiled(f, tiles, &placed, window, |tile| match src.render_page(0, full, tile, bg) {
-            Ok(b) => Some(b),
-            Err(_) => {
-                failed = true;
-                None
+        page_stack::draw_tiled(f, tiles, &placed, window, |tile| {
+            let res = if checker {
+                src.render_page_alpha(0, full, tile, bg)
+            } else {
+                src.render_page(0, full, tile, bg)
+            };
+            match res {
+                Ok(b) => Some(b),
+                Err(_) => {
+                    failed = true;
+                    None
+                }
             }
         });
         self.tiles.end_frame();
@@ -511,10 +610,20 @@ impl Source for MetafileSource {
         self.render_page(0, full, Rect::new(0, 0, full.width, full.height), bg)
     }
 
+    fn decode_alpha(&mut self, max: Size, bg: Color) -> Result<Bitmap, String> {
+        let full = fit_within(self.size, max);
+        self.render_page_alpha(0, full, Rect::new(0, 0, full.width, full.height), bg)
+    }
+
     fn render_page(&mut self, _index: usize, full: Size, src: Rect, bg: Color) -> Result<Bitmap, String> {
         let draw = |bytes: &[u8]| (self.platform.draw_metafile)(bytes, full, src);
         let b = super::with_file_bytes(&self.path, draw).map_err(|e| e.to_string())??;
         Ok(composite(b.width, b.height, b.bgrx, bg))
+    }
+
+    fn render_page_alpha(&mut self, _index: usize, full: Size, src: Rect, _bg: Color) -> Result<Bitmap, String> {
+        let draw = |bytes: &[u8]| (self.platform.draw_metafile)(bytes, full, src);
+        super::with_file_bytes(&self.path, draw).map_err(|e| e.to_string())?
     }
 }
 
@@ -758,5 +867,77 @@ mod tests {
     fn enlarge_leaves_smaller_targets_alone() {
         let b = enlarge(grey(4, 3, |x, y| (x + y) as u8), Size { width: 2, height: 2 });
         assert_eq!((b.width, b.height), (4, 3));
+    }
+
+    struct AlphaStub {
+        size: Size,
+    }
+
+    impl Source for AlphaStub {
+        fn size(&self) -> Size {
+            self.size
+        }
+        fn decode(&mut self, max: Size, bg: Color) -> Result<Bitmap, String> {
+            let s = fit_within(self.size, max);
+            Ok(composite(s.width, s.height, vec![0; (s.width * s.height * 4) as usize], bg))
+        }
+        fn decode_alpha(&mut self, max: Size, _bg: Color) -> Result<Bitmap, String> {
+            let s = fit_within(self.size, max);
+            Ok(Bitmap { alpha: true, width: s.width, height: s.height, bgrx: vec![0; (s.width * s.height * 4) as usize] })
+        }
+    }
+
+    #[test]
+    fn checker_decodes_with_alpha_and_stays_strictly_inside_image_rect() {
+        use super::super::FixedMeasure;
+        let mut doc = ImageDoc::new(Box::new(AlphaStub { size: Size { width: 100, height: 80 } }), surround_bg);
+        let vp = Viewport::new(600, 400);
+        let f0 = doc.view(&vp, &FixedMeasure);
+        assert!(f0.items.iter().all(|i| !matches!(i, Item::Fill { .. })), "no checker when off");
+
+        assert!(doc.toggle_image_checker());
+        let f1 = doc.view(&vp, &FixedMeasure);
+        let img_rect = f1
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Bitmap { rect, bitmap } => {
+                    assert!(bitmap.alpha, "checkerboard must preserve alpha");
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("bitmap");
+        assert_eq!(img_rect, Rect::new(250, 160, 100, 80));
+        let fills: Vec<Rect> = f1
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Fill { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert!(!fills.is_empty());
+        assert!(
+            fills.iter().all(|r| r.x >= img_rect.x && r.y >= img_rect.y && r.right() <= img_rect.right() && r.bottom() <= img_rect.bottom()),
+            "checkerboard must stay strictly inside image rect {img_rect:?}: {fills:?}"
+        );
+    }
+
+    #[test]
+    fn copy_image_returns_upright_rotated_opaque_bitmap_and_rotated_zoom_stays_sharp() {
+        use super::super::FixedMeasure;
+        let mut doc = ImageDoc::new(Box::new(AlphaStub { size: Size { width: 3000, height: 1500 } }), surround_bg);
+        assert!(doc.rotate_image_cw());
+        let bmp = doc.copy_image().expect("copied bitmap");
+        assert!(!bmp.alpha, "clipboard copy must be flattened opaque");
+        // 3000x1500 rotated 90 deg CW -> 1500x3000, fitted within 2048x2048 -> 1024x2048.
+        assert_eq!((bmp.width, bmp.height), (1024, 2048));
+
+        // Zoomed rotated view should decode crisper than window size.
+        let vp = Viewport::new(800, 600).zoomed(3.0);
+        let _ = doc.view(&vp, &FixedMeasure);
+        let cached = doc.cache.as_ref().expect("cached");
+        assert!(cached.height > 600, "rotated zoomed image must decode above window height: {}x{}", cached.width, cached.height);
     }
 }

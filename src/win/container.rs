@@ -54,10 +54,12 @@ use windows::{
             TokenIsAppContainer, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
         },
         Storage::FileSystem::{
-            FileAttributeTagInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, GetFileType,
-            GetFinalPathNameByHandleW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-            FILE_TYPE_DISK, GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_DOS, VOLUME_NAME_NONE,
+            CreateFileW, FileAttributeTagInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
+            GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY,
+            FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_TYPE_DISK, GETFINALPATHNAMEBYHANDLE_FLAGS, OPEN_EXISTING, VOLUME_NAME_DOS, VOLUME_NAME_NONE,
         },
         System::{
             Com::CoTaskMemFree,
@@ -471,7 +473,7 @@ fn note_given(path: &Path) {
     GIVEN_BY_US.lock().unwrap_or_else(|p| p.into_inner()).note(&path.to_string_lossy());
 }
 
-fn given_by_us(path: &str) -> bool {
+pub fn given_by_us(path: &str) -> bool {
     GIVEN_BY_US.lock().unwrap_or_else(|p| p.into_inner()).contains(path)
 }
 
@@ -498,6 +500,7 @@ pub fn serve(r: &FileRequest) -> Option<isize> {
             let anchor_dir = anchor
                 .as_ref()
                 .and_then(|(f, p)| f.metadata().is_ok_and(|m| m.is_dir()).then_some(p.as_path()));
+            let overlapped = r.kind == FileKind::WatchFolder;
             let file = match decide(r.kind, r, anchor.as_ref()) {
                 Grant::AskUser { from } => {
                     let (ask, servers) = handover::parse_allow_servers(&r.text)?;
@@ -505,9 +508,9 @@ pub fn serve(r: &FileRequest) -> Option<isize> {
                 }
                 Grant::Refuse(why) => return refused(r, why.reason()),
                 // Either kind: what the file rule grants, and if that can't be opened, the folder.
-                granted if r.kind == FileKind::Any => carry_out(granted, anchor_dir)
-                    .or_else(|| carry_out(decide(FileKind::Folder, r, anchor.as_ref()), anchor_dir)),
-                granted => carry_out(granted, anchor_dir),
+                granted if r.kind == FileKind::Any => carry_out(granted, anchor_dir, false)
+                    .or_else(|| carry_out(decide(FileKind::Folder, r, anchor.as_ref()), anchor_dir, false)),
+                granted => carry_out(granted, anchor_dir, overlapped),
             };
             let Some(file) = file else { return refused(r, "not there, or not opened") };
             let mut theirs = HANDLE::default();
@@ -519,17 +522,43 @@ pub fn serve(r: &FileRequest) -> Option<isize> {
     }
 }
 
+/// Duplicates handle `anchor` out of `viewer_proc` into the current process if it is a
+/// plausible handle value pointing at a disk file or folder.
+pub fn dup_anchor_handle(viewer_proc: HANDLE, anchor: isize) -> Option<File> {
+    if anchor <= 0 || anchor % 4 != 0 {
+        return None;
+    }
+    unsafe {
+        let mut ours = HANDLE::default();
+        DuplicateHandle(
+            viewer_proc,
+            HANDLE(anchor as *mut c_void),
+            GetCurrentProcess(),
+            &mut ours,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+        .ok()?;
+        let file = File::from_raw_handle(ours.0);
+        if GetFileType(ours) != FILE_TYPE_DISK {
+            return None;
+        }
+        Some(file)
+    }
+}
+
 /// The anchor: a copy of handle `value` from the Viewer, if it is a file or folder on a disk,
 /// and where that file really is.
 unsafe fn take_anchor(viewer: HANDLE, value: isize) -> Option<(File, PathBuf)> {
-    let mut ours = HANDLE::default();
-    DuplicateHandle(viewer, HANDLE(value as *mut c_void), GetCurrentProcess(), &mut ours, 0, false, DUPLICATE_SAME_ACCESS).ok()?;
-    let file = File::from_raw_handle(ours.0);
-    if GetFileType(ours) != FILE_TYPE_DISK {
-        return None;
-    }
+    let file = dup_anchor_handle(viewer, value)?;
     let path = final_path(&file)?;
     Some((file, path))
+}
+
+/// The normalized plain path (`C:\...` or `\\server\share\...`) of an already-opened handle.
+pub fn anchor_final_path(anchor_file: &File) -> Option<PathBuf> {
+    final_path(anchor_file)
 }
 
 /// Where the file open in `file` really is, as a plain path (`C:\...` or `\\server\share\...`).
@@ -565,24 +594,46 @@ fn plain(path: &str) -> String {
 fn decide(kind: FileKind, r: &FileRequest, anchor: Option<&(File, PathBuf)>) -> Grant {
     let real = anchor.map(|(file, path)| {
         // Whether it is a folder matters when a folder anchor grants its child files, folders or pictures.
-        let is_dir = matches!(kind, FileKind::File | FileKind::Folder | FileKind::Any | FileKind::Picture)
-            && file.metadata().is_ok_and(|m| m.is_dir());
+        let is_dir = matches!(
+            kind,
+            FileKind::File | FileKind::Folder | FileKind::WatchFolder | FileKind::Any | FileKind::Picture
+        ) && file.metadata().is_ok_and(|m| m.is_dir());
         (path.to_string_lossy(), is_dir)
     });
     let anchor = real.as_ref().map(|(real, is_dir)| Anchor { real, is_dir: *is_dir });
-    let given = matches!(kind, FileKind::File | FileKind::Folder | FileKind::Any) && given_by_us(&r.text);
+    let given = matches!(kind, FileKind::File | FileKind::Folder | FileKind::WatchFolder | FileKind::Any) && given_by_us(&r.text);
     grant::grant(kind, &r.text, anchor, given)
 }
 
 /// Opens what a grant allows (never asks the user).
-fn carry_out(granted: Grant, anchor_dir: Option<&Path>) -> Option<File> {
+fn carry_out(granted: Grant, anchor_dir: Option<&Path>, overlapped: bool) -> Option<File> {
     match granted {
+        Grant::Open(path) if overlapped => open_folder_overlapped_raw(&path),
         Grant::Open(path) => open_shared(&path).ok(),
         Grant::OpenBeside(path) => open_beside(&path, anchor_dir),
-        Grant::OpenDirBeside(path) => open_beside_dir(&path, anchor_dir),
+        Grant::OpenDirBeside(path) => open_beside_dir(&path, anchor_dir, overlapped),
         Grant::Picture { from, link } => open_picture(&from, &link),
         Grant::AskUser { .. } | Grant::Refuse(_) => None,
     }
+}
+
+/// Opens a directory handle with `FILE_FLAG_OVERLAPPED` for cancellable `ReadDirectoryChangesW`.
+fn open_folder_overlapped_raw(path: &Path) -> Option<File> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+            None,
+        )
+    }
+    .ok()?;
+    let file = unsafe { File::from_raw_handle(handle.0) };
+    file.metadata().is_ok_and(|m| m.is_dir()).then_some(file)
 }
 
 /// The picture `link` in document `from` points to, by the link rules, if it still is one.
@@ -601,58 +652,320 @@ fn refused(r: &FileRequest, why: &str) -> Option<isize> {
     None
 }
 
-/// True if `path` is a symbolic link or directory junction (a name-surrogate reparse point).
-/// Other reparse points, like OneDrive placeholders, return `Some(false)`.
-fn is_name_surrogate(path: &Path) -> Option<bool> {
+/// True if the already-opened `file` handle is a symbolic link or directory junction
+/// (a name-surrogate reparse point). Non-surrogate reparse points (such as OneDrive
+/// placeholders) return `Some(false)`.
+fn is_name_surrogate_handle(file: &File) -> Option<bool> {
     const NAME_SURROGATE: u32 = 0x2000_0000;
-    let probe = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES.0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(path)
-        .ok()?;
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
     let size = std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32;
-    unsafe { GetFileInformationByHandleEx(HANDLE(probe.as_raw_handle()), FileAttributeTagInfo, std::ptr::from_mut(&mut tag).cast(), size) }.ok()?;
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileAttributeTagInfo,
+            std::ptr::from_mut(&mut tag).cast(),
+            size,
+        )
+    }
+    .ok()?;
     Some(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && tag.ReparseTag & NAME_SURROGATE != 0)
 }
 
-/// Verifies that `path` (and every intermediate folder below `anchor_dir`, when applicable) has
-/// no symbolic links or junctions.
-fn no_surrogate_steps(path: &Path, anchor_dir: Option<&Path>) -> bool {
-    if let Some(base) = anchor_dir {
-        if let Ok(rel) = path.strip_prefix(base) {
-            let mut cur = base.to_path_buf();
-            let mut checked = false;
-            for comp in rel.components() {
-                cur.push(comp);
-                if is_name_surrogate(&cur) != Some(false) {
-                    return false;
-                }
-                checked = true;
-            }
-            if checked {
-                return true;
-            }
+/// True if `path` is a symbolic link or directory junction (a name-surrogate reparse point).
+/// Other reparse points, like OneDrive placeholders, return `Some(false)`.
+fn is_name_surrogate(path: &Path) -> Option<bool> {
+    let probe = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .ok()?;
+    is_name_surrogate_handle(&probe)
+}
+
+/// Case-insensitive Windows path component comparison.
+fn component_eq_ci(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
+}
+
+/// Strips `base` from `path` using Windows case-insensitive component comparison.
+fn strip_prefix_ci(path: &Path, base: &Path) -> Option<PathBuf> {
+    let mut p_it = path.components();
+    for b_comp in base.components() {
+        let p_comp = p_it.next()?;
+        if !component_eq_ci(p_comp, b_comp) {
+            return None;
         }
     }
-    is_name_surrogate(path) == Some(false)
+    let mut rel = PathBuf::new();
+    for comp in p_it {
+        rel.push(comp.as_os_str());
+    }
+    Some(rel)
 }
 
-/// Opens a file beside or under an anchor, refusing symbolic links or junctions (they could
-/// lead to another computer, which Windows would sign in to).
+/// True if `target` lies strictly inside `base` (case-insensitively on Windows, no `.` or `..`).
+fn is_strictly_inside_ci(target: &Path, base: &Path) -> bool {
+    strip_prefix_ci(target, base).is_some_and(|rel| {
+        !rel.as_os_str().is_empty()
+            && !rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir))
+    })
+}
+
+/// If `path` ends with exact `:Zone.Identifier`, returns the base file path before it.
+fn strip_zone_stream(path: &Path) -> Option<PathBuf> {
+    path.to_str()
+        .and_then(|s| s.strip_suffix(qlite::copy_out::ZONE_STREAM))
+        .map(PathBuf::from)
+}
+
+/// Extracts lowercased `(server, share)` if `path` is a UNC path (`\\server\share\...` or
+/// `\\?\UNC\server\share\...`).
+fn unc_server_share(path: &Path) -> Option<(String, String)> {
+    let raw = path.to_string_lossy();
+    let rest = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+        .or_else(|| {
+            raw.strip_prefix(r"\\")
+                .filter(|r| !r.starts_with(r".\") && !r.starts_with(r"?\"))
+        })?;
+    let mut parts = rest.split(['\\', '/']);
+    let server = parts.next().filter(|s| !s.is_empty())?;
+    let share = parts.next().filter(|s| !s.is_empty())?;
+    Some((server.to_lowercase(), share.to_lowercase()))
+}
+
+/// True if `path` is a UNC network share path (`\\server\share...` or `\\?\UNC\...`).
+pub fn is_unc_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\?\unc\") {
+        return true;
+    }
+    raw.starts_with(r"\\") && !raw.starts_with(r"\\.\") && !raw.starts_with(r"\\?\")
+}
+
+/// Ensures a requested UNC path shares the exact same `\\server\share` as `trusted_base` BEFORE
+/// opening `req_path` on the filesystem, preventing silent SMB NTLM authentication to attacker hosts.
+fn unc_compatible(req_path: &Path, trusted_base: &Path) -> bool {
+    if !is_unc_path(req_path) {
+        return true;
+    }
+    match (unc_server_share(req_path), unc_server_share(trusted_base)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Verifies that every intermediate folder below `anchor_dir` (and the base file itself when
+/// reading a `:Zone.Identifier` stream) has no symbolic links or junctions, using Windows
+/// case-insensitive component comparison.
+fn no_surrogate_steps(path: &Path, anchor_dir: Option<&Path>) -> bool {
+    let zone_base = strip_zone_stream(path);
+    let check_path = zone_base.as_deref().unwrap_or(path);
+    if let Some(base) = anchor_dir {
+        let Some(rel) = strip_prefix_ci(check_path, base) else {
+            return false;
+        };
+        let comps: Vec<_> = rel.components().collect();
+        if comps.is_empty()
+            || comps
+                .iter()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir))
+        {
+            return false;
+        }
+        // Check every intermediate directory (and also the base file when opening a `:Zone.Identifier` ADS).
+        let check_count = if zone_base.is_some() { comps.len() } else { comps.len().saturating_sub(1) };
+        let mut cur = base.to_path_buf();
+        for comp in comps.into_iter().take(check_count) {
+            cur.push(comp.as_os_str());
+            if is_name_surrogate(&cur) != Some(false) {
+                return false;
+            }
+        }
+    } else if let Some(base_file) = zone_base.as_deref() {
+        if is_name_surrogate(base_file) != Some(false) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Opens a file beside or under an anchor in a SINGLE step with `FILE_FLAG_OPEN_REPARSE_POINT`
+/// and without `FILE_SHARE_DELETE` (zero TOCTOU window), verifying on the opened handle that
+/// it is not a name-surrogate reparse point and that its canonical path lies strictly inside
+/// `anchor_dir`.
 fn open_beside(path: &Path, anchor_dir: Option<&Path>) -> Option<File> {
+    if let Some(base) = anchor_dir {
+        if !unc_compatible(path, base) {
+            return None;
+        }
+    }
     if !no_surrogate_steps(path, anchor_dir) {
         return None;
     }
-    File::open(path).ok()
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()?;
+    if is_name_surrogate_handle(&file) != Some(false) {
+        return None;
+    }
+    if file.metadata().is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    if let Some(base) = anchor_dir {
+        let real = final_path(&file)?;
+        if !is_strictly_inside_ci(&real, base) {
+            return None;
+        }
+    }
+    Some(file)
 }
 
-/// Opens a subfolder below a folder anchor, refusing symbolic links or junctions along the way.
-fn open_beside_dir(path: &Path, anchor_dir: Option<&Path>) -> Option<File> {
+/// Opens a subfolder below a folder anchor in a SINGLE step with `FILE_FLAG_OPEN_REPARSE_POINT`
+/// and without `FILE_SHARE_DELETE`, verifying on the opened handle that it is a non-surrogate
+/// directory strictly inside `anchor_dir`.
+fn open_beside_dir(path: &Path, anchor_dir: Option<&Path>, overlapped: bool) -> Option<File> {
+    if let Some(base) = anchor_dir {
+        if !unc_compatible(path, base) {
+            return None;
+        }
+    }
     if !no_surrogate_steps(path, anchor_dir) {
         return None;
     }
-    open_shared(path).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_dir()))
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0;
+    if overlapped {
+        flags |= FILE_FLAG_OVERLAPPED.0;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    if overlapped {
+        opts.access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0);
+    } else {
+        opts.read(true);
+    }
+    let file = opts
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(flags)
+        .open(path)
+        .ok()?;
+    if is_name_surrogate_handle(&file) != Some(false) {
+        return None;
+    }
+    if !file.metadata().is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    if let Some(base) = anchor_dir {
+        let real = final_path(&file)?;
+        if !is_strictly_inside_ci(&real, base) {
+            return None;
+        }
+    }
+    Some(file)
+}
+
+/// Verifies an already-duplicated `anchor_file` handle authorizes `path`:
+/// - Rejects alternate data streams (`:` after drive letter).
+/// - Refuses untrusted UNC hosts before touching the filesystem.
+/// - Opens `path` with `FILE_FLAG_OPEN_REPARSE_POINT` (without `FILE_SHARE_DELETE`), rejects
+///   name-surrogate reparse points, and checks via `GetFinalPathNameByHandleW` that `path`
+///   equals `anchor_file` (or, for a directory anchor, lies strictly inside it with no
+///   intermediate reparse points).
+/// Returns the verified normalized plain path on success.
+pub fn verify_anchor_file(anchor_file: &File, path: &Path, allow_dir_target: bool) -> Option<PathBuf> {
+    let raw = path.to_string_lossy();
+    if raw.get(2..).is_some_and(|rest| rest.contains(':'))
+        || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let anchor_real = final_path(anchor_file)?;
+    let anchor_is_dir = anchor_file.metadata().ok()?.is_dir();
+    if !unc_compatible(path, &anchor_real) {
+        return None;
+    }
+    if anchor_is_dir && !same(path, &anchor_real) {
+        // When `path` is spelled under `anchor_real`, verify no intermediate junctions exist
+        // before opening `path` (blocks symlink traversal to remote SMB hosts).
+        if strip_prefix_ci(path, &anchor_real).is_some() && !no_surrogate_steps(path, Some(&anchor_real)) {
+            return None;
+        }
+    }
+    let probe = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .ok()?;
+    if is_name_surrogate_handle(&probe) != Some(false) {
+        return None;
+    }
+    let target_is_dir = probe.metadata().ok()?.is_dir();
+    if !allow_dir_target && target_is_dir {
+        return None;
+    }
+    let target_real = final_path(&probe)?;
+    let authorized = if anchor_is_dir {
+        if same(&target_real, &anchor_real) {
+            allow_dir_target
+        } else {
+            is_strictly_inside_ci(&target_real, &anchor_real)
+        }
+    } else {
+        same(&target_real, &anchor_real)
+    };
+    authorized.then_some(target_real)
+}
+
+/// Ironclad anchor verification shared by `helper.rs` and `decoder_broker.rs`: duplicates
+/// `anchor` from `viewer_proc`, verifies it is a disk file/folder handle, and confirms `path`
+/// equals the anchor or is strictly inside the folder anchor with no reparse points.
+#[allow(dead_code)]
+pub fn verify_anchor_path(viewer_proc: HANDLE, anchor: isize, path: &Path) -> bool {
+    let Some(anchor_file) = dup_anchor_handle(viewer_proc, anchor) else {
+        return false;
+    };
+    verify_anchor_file(&anchor_file, path, true).is_some()
+}
+
+/// Verifies `path` against a Helper-trusted `base` path (used for non-AppContainer Viewers
+/// where authorization is anchored to Helper's own shown-file history). Checks UNC host
+/// compatibility before touching the filesystem, then applies [`verify_anchor_file`].
+pub fn verify_plain_under(base: &Path, path: &Path, allow_dir_target: bool) -> Option<PathBuf> {
+    if !unc_compatible(path, base) {
+        return None;
+    }
+    let base_file = open_shared(base).ok()?;
+    verify_anchor_file(&base_file, path, allow_dir_target)
+}
+
+/// Verifies `path` is a real non-reparse regular file on disk and returns its normalized plain path.
+pub fn verify_plain_file(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_string_lossy();
+    if raw.get(2..).is_some_and(|rest| rest.contains(':'))
+        || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let probe = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()?;
+    if is_name_surrogate_handle(&probe) != Some(false) {
+        return None;
+    }
+    if probe.metadata().is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    final_path(&probe)
 }
 
 fn allowed_for(from: &Path) -> Vec<String> {
@@ -891,6 +1204,22 @@ fn anchor_near(kind: FileKind, path: &Path) -> Option<File> {
     let paths: Vec<&Path> = given.iter().map(|(p, _)| p.as_path()).collect();
     let at = grant::anchor_for(&paths, kind, path)?;
     given[at].1.try_clone().ok()
+}
+
+/// A cloned anchor handle held by this AppContainer Viewer for `path` (the file/folder itself,
+/// or an ancestor folder containing it), or `None` when unsandboxed.
+pub fn anchor_for(path: &Path) -> Option<File> {
+    if !active() {
+        return None;
+    }
+    given(path).or_else(|| anchor_near(FileKind::Any, path))
+}
+
+/// Opens folder `path` via the Helper broker with `FILE_FLAG_OVERLAPPED` so a pinned
+/// AppContainer Viewer can run cancellable overlapped `ReadDirectoryChangesW`.
+pub fn open_folder_overlapped(path: &Path) -> Option<HANDLE> {
+    let file = ask_file(FileKind::WatchFolder, anchor_near(FileKind::WatchFolder, path), path).ok()?;
+    Some(HANDLE(file.into_raw_handle()))
 }
 
 /// File access in a container Viewer: the handles it was given, and the Helper, which opens

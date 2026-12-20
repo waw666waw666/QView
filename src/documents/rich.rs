@@ -55,7 +55,10 @@ struct Part {
 }
 
 enum Unit {
-    /// Parts that must stay on one line (a word or CJK cluster, possibly spanning style changes).
+    /// A single contiguous part (the common case for CJK characters and single-style words),
+    /// avoiding a heap `Vec` allocation per character.
+    Single(Part),
+    /// Parts that must stay on one line across style changes (e.g. `**bold**er` or `《**重点**》`).
     Word(Vec<Part>),
     Box(usize),
     Break,
@@ -96,11 +99,38 @@ pub fn layout(atoms: &[Atom], width: i32, empty: &TextStyle, m: &dyn Measure) ->
             continue;
         }
         if trim > width && cur.is_empty() {
-            if let Unit::Word(parts) = &units[i] {
-                if let Some(split) = split_chars(parts, atoms, m) {
-                    units.splice(i..=i, split);
-                    continue;
+            match &units[i] {
+                Unit::Single(part) => {
+                    if let Some((head, tail)) = split_first_fit(part, width, atoms, m) {
+                        let next_wrap = if head.full > head.trim { Wrapped::Space } else { Wrapped::Join };
+                        let mut line = finish(vec![Unit::Single(head)], atoms, empty, m);
+                        line.wrapped = wrap_next != Wrapped::No;
+                        line.wrap_kind = wrap_next;
+                        lines.push(line);
+                        wrap_next = next_wrap;
+                        units[i] = Unit::Single(tail);
+                        continue;
+                    }
                 }
+                Unit::Word(parts) if parts.len() == 1 => {
+                    if let Some((head, tail)) = split_first_fit(&parts[0], width, atoms, m) {
+                        let next_wrap = if head.full > head.trim { Wrapped::Space } else { Wrapped::Join };
+                        let mut line = finish(vec![Unit::Single(head)], atoms, empty, m);
+                        line.wrapped = wrap_next != Wrapped::No;
+                        line.wrap_kind = wrap_next;
+                        lines.push(line);
+                        wrap_next = next_wrap;
+                        units[i] = Unit::Single(tail);
+                        continue;
+                    }
+                }
+                Unit::Word(parts) => {
+                    if let Some(split) = split_chars(parts, atoms, m) {
+                        units.splice(i..=i, split);
+                        continue;
+                    }
+                }
+                _ => {}
             }
         }
         cur_w += full;
@@ -271,6 +301,66 @@ fn is_no_end(c: char) -> bool {
     )
 }
 
+/// Fullwidth CJK ideographs and Hangul syllables that share one uniform em-square width
+/// per [`TextStyle`], letting `split_units` measure once per style instead of once per char.
+fn is_uniform_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF   // CJK Extension A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xAC00..=0xD7AF // Hangul Syllables
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+        | 0x20000..=0x2FA1F
+        | 0x30000..=0x323AF
+    )
+}
+
+/// Per-paragraph text width cache avoiding thousands of redundant GDI calls on CJK paragraphs.
+struct WidthCache {
+    cjk: Vec<(TextStyle, i32)>,
+    punct: Vec<(TextStyle, char, i32)>,
+}
+
+impl WidthCache {
+    fn new() -> Self {
+        WidthCache { cjk: Vec::new(), punct: Vec::new() }
+    }
+
+    fn cjk_width(&mut self, style: &TextStyle, m: &dyn Measure) -> i32 {
+        if let Some(&(_, w)) = self.cjk.iter().find(|(s, _)| s == style) {
+            return w;
+        }
+        let w = m.text_width("中", style);
+        self.cjk.push((*style, w));
+        w
+    }
+
+    fn char_width(&mut self, c: char, slice: &str, style: &TextStyle, m: &dyn Measure) -> i32 {
+        if is_uniform_cjk(c) {
+            return self.cjk_width(style, m);
+        }
+        if !c.is_ascii() {
+            if let Some(&(_, _, w)) = self.punct.iter().find(|(s, ch, _)| s == style && *ch == c) {
+                return w;
+            }
+            let w = m.text_width(slice, style);
+            if self.punct.len() < 64 {
+                self.punct.push((*style, c, w));
+            }
+            return w;
+        }
+        m.text_width(slice, style)
+    }
+}
+
+fn push_word(units: &mut Vec<Unit>, word: &mut Vec<Part>) {
+    if word.len() == 1 {
+        units.push(Unit::Single(word.pop().expect("len 1")));
+    } else if !word.is_empty() {
+        units.push(Unit::Word(std::mem::take(word)));
+    }
+}
+
 fn append_non_ws(parts: &mut Vec<Part>, atom: usize, text: &str, style: &TextStyle, range: Range<usize>, m: &dyn Measure) {
     if let Some(last) = parts.last_mut() {
         if last.atom == atom && last.range.end == range.start && last.full == last.trim {
@@ -285,6 +375,18 @@ fn append_non_ws(parts: &mut Vec<Part>, atom: usize, text: &str, style: &TextSty
     parts.push(Part { atom, range, full: w, trim: w });
 }
 
+fn append_non_ws_known(parts: &mut Vec<Part>, atom: usize, range: Range<usize>, cw: i32) {
+    if let Some(last) = parts.last_mut() {
+        if last.atom == atom && last.range.end == range.start && last.full == last.trim {
+            last.range.end = range.end;
+            last.full += cw;
+            last.trim += cw;
+            return;
+        }
+    }
+    parts.push(Part { atom, range, full: cw, trim: cw });
+}
+
 fn append_ws(parts: &mut Vec<Part>, atom: usize, text: &str, style: &TextStyle, range: Range<usize>, m: &dyn Measure) {
     let ws_w = m.text_width(&text[range.clone()], style);
     if let Some(last) = parts.last_mut() {
@@ -297,12 +399,68 @@ fn append_ws(parts: &mut Vec<Part>, atom: usize, text: &str, style: &TextStyle, 
     parts.push(Part { atom, range, full: ws_w, trim: 0 });
 }
 
+fn attach_non_ws_to_prev(units: &mut [Unit], atom: usize, range: Range<usize>, cw: i32) -> bool {
+    let Some(last) = units.last_mut() else {
+        return false;
+    };
+    let promoted = match last {
+        Unit::Single(prev) => {
+            if prev.atom == atom && prev.range.end == range.start && prev.full == prev.trim {
+                prev.range.end = range.end;
+                prev.full += cw;
+                prev.trim += cw;
+                return true;
+            }
+            vec![prev.clone(), Part { atom, range, full: cw, trim: cw }]
+        }
+        Unit::Word(prev) => {
+            append_non_ws_known(prev, atom, range, cw);
+            return true;
+        }
+        _ => return false,
+    };
+    *last = Unit::Word(promoted);
+    true
+}
+
+fn attach_ws_to_prev(units: &mut [Unit], atom: usize, text: &str, style: &TextStyle, range: Range<usize>, m: &dyn Measure) -> bool {
+    let Some(last) = units.last_mut() else {
+        return false;
+    };
+    let ws_w = m.text_width(&text[range.clone()], style);
+    let promoted = match last {
+        Unit::Single(prev) => {
+            if prev.atom == atom && prev.range.end == range.start {
+                prev.range.end = range.end;
+                prev.full += ws_w;
+                return true;
+            }
+            vec![prev.clone(), Part { atom, range, full: ws_w, trim: 0 }]
+        }
+        Unit::Word(prev) => {
+            if let Some(p) = prev.last_mut() {
+                if p.atom == atom && p.range.end == range.start {
+                    p.range.end = range.end;
+                    p.full += ws_w;
+                    return true;
+                }
+            }
+            prev.push(Part { atom, range, full: ws_w, trim: 0 });
+            return true;
+        }
+        _ => return false,
+    };
+    *last = Unit::Word(promoted);
+    true
+}
+
 fn split_units(atoms: &[Atom], m: &dyn Measure) -> Vec<Unit> {
     let mut units = Vec::new();
     let mut word: Vec<Part> = Vec::new();
     let mut word_has_body = false;
     let mut word_is_latin = false;
     let mut prev_ended_ws = true;
+    let mut cache = WidthCache::new();
 
     for (ai, atom) in atoms.iter().enumerate() {
         match atom {
@@ -314,86 +472,74 @@ fn split_units(atoms: &[Atom], m: &dyn Measure) -> Vec<Unit> {
                         let end = text[at..].find(|ch: char| !ch.is_whitespace()).map_or(text.len(), |i| at + i);
                         if !word.is_empty() {
                             append_ws(&mut word, ai, text, style, at..end, m);
-                            units.push(Unit::Word(std::mem::take(&mut word)));
+                            push_word(&mut units, &mut word);
                             word_has_body = false;
                             word_is_latin = false;
-                        } else if !prev_ended_ws {
-                            if let Some(Unit::Word(prev)) = units.last_mut() {
-                                append_ws(prev, ai, text, style, at..end, m);
-                            } else {
-                                let mut ws = Vec::new();
-                                append_ws(&mut ws, ai, text, style, at..end, m);
-                                units.push(Unit::Word(ws));
-                            }
+                        } else if !prev_ended_ws && attach_ws_to_prev(&mut units, ai, text, style, at..end, m) {
+                            // Attached trailing whitespace directly to previous unit.
                         } else {
-                            let mut ws = Vec::new();
-                            append_ws(&mut ws, ai, text, style, at..end, m);
-                            units.push(Unit::Word(ws));
+                            let ws_w = m.text_width(&text[at..end], style);
+                            units.push(Unit::Single(Part { atom: ai, range: at..end, full: ws_w, trim: 0 }));
                         }
                         prev_ended_ws = true;
                         at = end;
                     } else if is_no_start(c) {
                         let end = at + c.len_utf8();
+                        let cw = cache.char_width(c, &text[at..end], style, m);
                         if !word.is_empty() {
-                            append_non_ws(&mut word, ai, text, style, at..end, m);
-                            // Fullwidth/CJK closing punctuation completes the unit so a break can follow;
-                            // ASCII closing/dot punctuation stays attached to a Latin word (e.g. "v0.3.0").
-                            if !c.is_ascii() {
-                                units.push(Unit::Word(std::mem::take(&mut word)));
+                            if c.is_ascii() {
+                                append_non_ws(&mut word, ai, text, style, at..end, m);
+                                word_has_body = true;
+                            } else {
+                                append_non_ws_known(&mut word, ai, at..end, cw);
+                                push_word(&mut units, &mut word);
                                 word_has_body = false;
                                 word_is_latin = false;
                                 prev_ended_ws = false;
-                            } else {
-                                word_has_body = true;
                             }
-                        } else if !prev_ended_ws {
-                            if let Some(Unit::Word(prev)) = units.last_mut() {
-                                append_non_ws(prev, ai, text, style, at..end, m);
-                            } else {
-                                append_non_ws(&mut word, ai, text, style, at..end, m);
-                                if !c.is_ascii() {
-                                    units.push(Unit::Word(std::mem::take(&mut word)));
-                                    prev_ended_ws = false;
-                                } else {
-                                    word_has_body = true;
-                                    word_is_latin = true;
-                                }
-                            }
+                        } else if !prev_ended_ws && attach_non_ws_to_prev(&mut units, ai, at..end, cw) {
+                            // Attached closing punctuation to previous unit.
+                        } else if !c.is_ascii() {
+                            units.push(Unit::Single(Part { atom: ai, range: at..end, full: cw, trim: cw }));
+                            prev_ended_ws = false;
                         } else {
                             append_non_ws(&mut word, ai, text, style, at..end, m);
-                            if !c.is_ascii() {
-                                units.push(Unit::Word(std::mem::take(&mut word)));
-                                prev_ended_ws = false;
-                            } else {
-                                word_has_body = true;
-                                word_is_latin = true;
-                            }
+                            word_has_body = true;
+                            word_is_latin = true;
                         }
                         at = end;
                     } else if is_no_end(c) {
                         let end = at + c.len_utf8();
+                        let cw = cache.char_width(c, &text[at..end], style, m);
                         if !word.is_empty() && word_has_body {
                             if c.is_ascii() && word_is_latin {
                                 // Keep ASCII parens/brackets inside Latin identifiers like "foo(bar)".
                                 append_non_ws(&mut word, ai, text, style, at..end, m);
                             } else {
-                                units.push(Unit::Word(std::mem::take(&mut word)));
+                                push_word(&mut units, &mut word);
                                 prev_ended_ws = false;
-                                append_non_ws(&mut word, ai, text, style, at..end, m);
+                                append_non_ws_known(&mut word, ai, at..end, cw);
                                 word_has_body = false;
                                 word_is_latin = false;
                             }
                         } else {
-                            append_non_ws(&mut word, ai, text, style, at..end, m);
+                            append_non_ws_known(&mut word, ai, at..end, cw);
                         }
                         at = end;
                     } else if is_cjk_breakable(c) {
                         let end = at + c.len_utf8();
-                        if !word.is_empty() && word_has_body {
-                            units.push(Unit::Word(std::mem::take(&mut word)));
+                        let cw = cache.char_width(c, &text[at..end], style, m);
+                        if word.is_empty() {
+                            units.push(Unit::Single(Part { atom: ai, range: at..end, full: cw, trim: cw }));
+                        } else {
+                            if word_has_body {
+                                push_word(&mut units, &mut word);
+                                units.push(Unit::Single(Part { atom: ai, range: at..end, full: cw, trim: cw }));
+                            } else {
+                                append_non_ws_known(&mut word, ai, at..end, cw);
+                                push_word(&mut units, &mut word);
+                            }
                         }
-                        append_non_ws(&mut word, ai, text, style, at..end, m);
-                        units.push(Unit::Word(std::mem::take(&mut word)));
                         word_has_body = false;
                         word_is_latin = false;
                         prev_ended_ws = false;
@@ -411,7 +557,7 @@ fn split_units(atoms: &[Atom], m: &dyn Measure) -> Vec<Unit> {
             }
             Atom::Box { id, .. } => {
                 if !word.is_empty() {
-                    units.push(Unit::Word(std::mem::take(&mut word)));
+                    push_word(&mut units, &mut word);
                     word_has_body = false;
                     word_is_latin = false;
                 }
@@ -420,7 +566,7 @@ fn split_units(atoms: &[Atom], m: &dyn Measure) -> Vec<Unit> {
             }
             Atom::Break => {
                 if !word.is_empty() {
-                    units.push(Unit::Word(std::mem::take(&mut word)));
+                    push_word(&mut units, &mut word);
                     word_has_body = false;
                     word_is_latin = false;
                 }
@@ -429,14 +575,13 @@ fn split_units(atoms: &[Atom], m: &dyn Measure) -> Vec<Unit> {
             }
         }
     }
-    if !word.is_empty() {
-        units.push(Unit::Word(word));
-    }
+    push_word(&mut units, &mut word);
     units
 }
 
 fn ends_with_ws(cur: &[Unit]) -> bool {
     cur.last().is_some_and(|u| match u {
+        Unit::Single(p) => p.full > p.trim,
         Unit::Word(parts) => parts.last().is_some_and(|p| p.full > p.trim),
         _ => false,
     })
@@ -445,6 +590,7 @@ fn ends_with_ws(cur: &[Unit]) -> bool {
 /// (width with trailing whitespace, width without).
 fn unit_width(u: &Unit, atoms: &[Atom]) -> (i32, i32) {
     match u {
+        Unit::Single(p) => (p.full, p.trim),
         Unit::Word(parts) => {
             let before: i32 = parts[..parts.len() - 1].iter().map(|p| p.full).sum();
             let last = parts.last().map_or((0, 0), |p| (p.full, p.trim));
@@ -465,7 +611,80 @@ fn box_of(atoms: &[Atom], id: usize) -> Option<(i32, i32)> {
     })
 }
 
-/// An over-long word as one unit per character. `None` if it is a single character already.
+/// Splits the first line-fitting prefix off an over-long single-part word using exponential
+/// probing + O(log N) binary search over char boundaries (always advancing by >= 1 char).
+fn split_first_fit(part: &Part, width: i32, atoms: &[Atom], m: &dyn Measure) -> Option<(Part, Part)> {
+    let Atom::Text(text, style) = &atoms[part.atom] else { return None };
+    let s = &text[part.range.clone()];
+    let mut first_end = None;
+    let char_w = (style.size / 2).max(1);
+    let est = ((width / char_w).max(1) as usize).saturating_mul(2).saturating_add(8);
+    let mut ends: Vec<usize> = Vec::with_capacity(est.min(s.len()) + 1);
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+    let mut found_hi = false;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if first_end.is_none() {
+            first_end = Some(next);
+        }
+        ends.push(next);
+        let n = ends.len();
+        if n == est || (n > est && n.is_power_of_two()) {
+            if m.text_width(&s[..next], style) > width {
+                hi = n;
+                found_hi = true;
+                break;
+            } else {
+                lo = n;
+            }
+        }
+    }
+    let first_end = first_end?;
+    if ends.len() <= 1 {
+        return None;
+    }
+    if !found_hi {
+        hi = ends.len();
+        if m.text_width(&s[..ends[hi - 1]], style) <= width {
+            return None;
+        }
+    }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if m.text_width(&s[..ends[mid - 1]], style) <= width {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let cut = if lo == 0 { first_end } else { ends[lo - 1] };
+    if cut >= s.len() {
+        return None;
+    }
+    let mid_byte = part.range.start + cut;
+    let head_s = &s[..cut];
+    let head_trim_s = head_s.trim_end();
+    let head_trim = if head_trim_s.is_empty() { 0 } else { m.text_width(head_trim_s, style) };
+    let head_full = if head_trim_s.len() == head_s.len() { head_trim } else { m.text_width(head_s, style) };
+
+    let tail_s = &s[cut..];
+    // Avoid re-measuring a huge tail on every line; measure exactly once short enough to possibly fit.
+    let (tail_full, tail_trim) = if part.trim - head_trim <= width || tail_s.len() <= est.saturating_mul(4) {
+        let tt = tail_s.trim_end();
+        let tw = if tt.is_empty() { 0 } else { m.text_width(tt, style) };
+        let tf = if tt.len() == tail_s.len() { tw } else { m.text_width(tail_s, style) };
+        (tf, tw)
+    } else {
+        ((part.full - head_full).max(width + 1), (part.trim - head_trim).max(width + 1))
+    };
+    Some((
+        Part { atom: part.atom, range: part.range.start..mid_byte, full: head_full, trim: head_trim },
+        Part { atom: part.atom, range: mid_byte..part.range.end, full: tail_full, trim: tail_trim },
+    ))
+}
+
+/// An over-long multi-part word as one unit per character. `None` if it is a single character already.
 fn split_chars(parts: &[Part], atoms: &[Atom], m: &dyn Measure) -> Option<Vec<Unit>> {
     let mut out = Vec::new();
     for p in parts {
@@ -478,7 +697,7 @@ fn split_chars(parts: &[Part], atoms: &[Atom], m: &dyn Measure) -> Option<Vec<Un
             out.push(Part { atom: p.atom, range: r, full: w, trim });
         }
     }
-    (out.len() > 1).then(|| out.into_iter().map(|p| Unit::Word(vec![p])).collect())
+    (out.len() > 1).then(|| out.into_iter().map(Unit::Single).collect())
 }
 
 /// Turns the units of one line into positioned pieces, merging neighbouring parts of the same
@@ -490,14 +709,16 @@ fn finish(units: Vec<Unit>, atoms: &[Atom], empty: &TextStyle, m: &dyn Measure) 
         Box(usize),
     }
     let mut segs: Vec<Seg> = Vec::new();
+    let push_part = |segs: &mut Vec<Seg>, p: Part| match segs.last_mut() {
+        Some(Seg::Text(a, r)) if *a == p.atom && r.end == p.range.start => r.end = p.range.end,
+        _ => segs.push(Seg::Text(p.atom, p.range)),
+    };
     for u in units {
         match u {
+            Unit::Single(p) => push_part(&mut segs, p),
             Unit::Word(parts) => {
                 for p in parts {
-                    match segs.last_mut() {
-                        Some(Seg::Text(a, r)) if *a == p.atom && r.end == p.range.start => r.end = p.range.end,
-                        _ => segs.push(Seg::Text(p.atom, p.range)),
-                    }
+                    push_part(&mut segs, p);
                 }
             }
             Unit::Box(id) => segs.push(Seg::Box(id)),

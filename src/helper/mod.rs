@@ -312,7 +312,7 @@ pub const ISSUES_URL: &str = "https://github.com/davidmoffatt-web/qlite/issues";
 /// The notice when an experimental file manager support is on (see `[apps]` in the settings).
 pub fn experimental_notice(apps: &[&str]) -> String {
     format!(
-        "{} 联动当前属于实验性功能，已自动开启调试日志（%LOCALAPPDATA%\\qlite\\qlite-debug.log）。如遇异常可反馈至 {ISSUES_URL}。",
+        "{} 联动当前属于 QView 实验性功能，已自动开启调试日志（%LOCALAPPDATA%\\qlite\\qlite-debug.log）。如遇异常可反馈至 {ISSUES_URL}。",
         match apps {
             [one] => one.to_string(),
             [rest @ .., last] => format!("{} 和 {last}", rest.join("、")),
@@ -342,9 +342,9 @@ pub enum TrayCommand {
     /// Pause or resume: while paused, Space opens no Preview.
     Pause,
     /// Switch the per-user startup entry (standing in for an installer) on or off.
-    /// `on_now`: whether the entry exists now; `exe`: this qlite.exe.
+    /// `on_now`: whether the entry exists now; `exe`: this `qview.exe`.
     StartWithWindows { on_now: bool, exe: PathBuf },
-    /// Open the settings window (`qlite.exe --settings`).
+    /// Open the settings window (`qview.exe --settings`).
     OpenSettings,
     /// Draw previews light, dark, or as Windows is.
     Theme(Choice),
@@ -353,7 +353,7 @@ pub enum TrayCommand {
 }
 
 /// The name of the per-user startup entry (a value under the user's `Run` key).
-pub const STARTUP_ENTRY_NAME: &str = "qlite";
+pub const STARTUP_ENTRY_NAME: &str = "QView";
 
 /// The command the startup entry runs: this exe, quoted, as the Helper.
 pub fn startup_command(exe: &Path) -> String {

@@ -80,6 +80,11 @@ pub struct Platform {
     /// Asks the Helper's non-sandboxed WordWorker to convert `path` (.docx) into an exact
     /// print-page PDF and deliver a read-only handle back via `WORD_PDF_READY`.
     pub request_word_pdf: fn(&Path) -> bool,
+    /// Opens an external `http://` or `https://` URL in the user's browser (deferred safely outside UI borrows).
+    pub open_url: fn(&str),
+    /// Triggers a named viewer UI action from a document card/link (e.g. `"open_external"`,
+    /// `"reveal_explorer"`, `"open_as_text"`, `"toast:<text>"`), always deferred outside UI borrows.
+    pub trigger_action: fn(&str),
 }
 
 const NO_DECODER: &str = "Images are decoded by Windows Imaging Component, which needs Windows";
@@ -106,6 +111,8 @@ pub const PORTABLE: Platform = Platform {
     copy_out: |_, _, done| done(CopyOutcome::Failed("Copying files out needs Windows".to_string())),
     on_network: |_| false,
     request_word_pdf: |_| false,
+    open_url: |_| {},
+    trigger_action: |_| {},
 };
 
 const NO_FONTS: &str = "Fonts are loaded by Windows, which this isn't";

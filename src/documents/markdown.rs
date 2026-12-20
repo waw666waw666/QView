@@ -538,7 +538,8 @@ struct Builder {
     bold: u32,
     italic: u32,
     strike: u32,
-    links: u32,
+    /// Active nested link stack; `Some(url)` for clickable `http://` / `https://` links.
+    link_urls: Vec<Option<String>>,
     heading: Option<HeadingLevel>,
     /// Inside a picture: its text is the description, kept here.
     image: Option<(String, String)>,
@@ -587,7 +588,7 @@ impl Builder {
         } else if self.quote > 0 {
             r.color = Some(self.pal.muted);
         }
-        if self.links > 0 {
+        if !self.link_urls.is_empty() {
             r.color = Some(self.pal.link);
             r.underline = Some(true);
         }
@@ -636,10 +637,23 @@ impl Builder {
         if s.is_empty() {
             return;
         }
+        let cur_url = self.link_urls.iter().rev().flatten().next().cloned();
         let p = self.para();
+        let same_url = p
+            .inlines
+            .len()
+            .checked_sub(1)
+            .and_then(|idx| p.links.last().filter(|(i, _)| *i == idx).map(|(_, u)| u.as_str()))
+            == cur_url.as_deref();
         match p.inlines.last_mut() {
-            Some(Inline::Text(t, st)) if *st == style => t.push_str(s),
-            _ => p.inlines.push(Inline::Text(s.to_string(), style)),
+            Some(Inline::Text(t, st)) if *st == style && same_url => t.push_str(s),
+            _ => {
+                let idx = p.inlines.len();
+                p.inlines.push(Inline::Text(s.to_string(), style));
+                if let Some(url) = cur_url {
+                    p.links.push((idx, url));
+                }
+            }
         }
     }
 
@@ -799,7 +813,7 @@ impl Builder {
             Tag::Emphasis => self.italic += 1,
             Tag::Strong => self.bold += 1,
             Tag::Strikethrough => self.strike += 1,
-            Tag::Link { .. } => self.links += 1,
+            Tag::Link { dest_url, .. } => self.link_urls.push(external_http_url(&dest_url)),
             Tag::Image { dest_url, .. } => self.image = Some((dest_url.to_string(), String::new())),
             _ => {}
         }
@@ -886,7 +900,9 @@ impl Builder {
             TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
             TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
             TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
-            TagEnd::Link => self.links = self.links.saturating_sub(1),
+            TagEnd::Link => {
+                self.link_urls.pop();
+            }
             _ => {}
         }
     }
@@ -974,6 +990,14 @@ impl Builder {
         let tail = if s.ends_with(char::is_whitespace) { " " } else { "" };
         self.text(&format!("{lead}{collapsed}{tail}"), self.run());
     }
+}
+
+/// Keeps only `http://` and `https://` links for safe external browser opening.
+fn external_http_url(raw: &str) -> Option<String> {
+    let url = raw.trim();
+    let is_http = url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    (is_http && url.len() > 8).then(|| url.to_string())
 }
 
 /// A picture's size in pixels from its header (PNG, GIF, JPEG, BMP, WebP), without decoding.
@@ -1279,6 +1303,70 @@ mod tests {
         assert_eq!(budget_for(false).text("ok"), "ok");
         assert_eq!(DEFAULT_MAX_CHARS, 2_500_000);
         assert!(!budget_for(true).spent());
+    }
+
+    #[test]
+    fn external_links_open_url_and_checkboxes_render_uniform_vectors() {
+        use crate::documents::platform::{Platform, PORTABLE};
+        use std::sync::Mutex;
+
+        static OPENED: Mutex<Option<String>> = Mutex::new(None);
+        fn fake_open(u: &str) {
+            *OPENED.lock().unwrap() = Some(u.to_string());
+        }
+        static LINK_PLATFORM: Platform = Platform { open_url: fake_open, ..PORTABLE };
+        const LINK_HOST: Host = Host { platform: &LINK_PLATFORM, ..Host::INLINE };
+
+        let md = "访问 [官网链接](https://example.com/docs) 与 [脚本](javascript:alert(1))\n\n- [x] 已完成\n- [ ] 待处理\n";
+        let pal = Palette::LIGHT;
+        let flowed = parse_with(md, &dummy_check(), &pal, true);
+        let mut doc = FlowDocument::new("markdown", flowed, NoPictures, LINK_HOST)
+            .with_reading_layout(Some(READING_MAX_WIDTH), READING_LINE_SPACING_PCT);
+        let vp = Viewport::new(900, 800);
+        let f = doc.view(&vp, &FixedMeasure);
+
+        let link_rect = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "官网链接" => Some(*rect),
+                _ => None,
+            })
+            .expect("link text");
+        let (lx, ly) = (link_rect.x + link_rect.w / 2, link_rect.y + link_rect.h / 2);
+        assert!(doc.clickable_at(&vp, &FixedMeasure, lx, ly));
+        assert!(doc.click(&vp, &FixedMeasure, lx, ly).is_some());
+        assert_eq!(OPENED.lock().unwrap().as_deref(), Some("https://example.com/docs"));
+
+        let bad_rect = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "脚本" => Some(*rect),
+                _ => None,
+            })
+            .expect("javascript link text");
+        assert!(!doc.clickable_at(&vp, &FixedMeasure, bad_rect.x + 2, bad_rect.y + 2));
+
+        // Checked and unchecked vector checkboxes have identical square sizes.
+        let boxes: Vec<crate::documents::Rect> = f
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Text { rect, text, style } if style.hidden && (text == "\u{2611}" || text == "\u{2610}") => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(boxes.len(), 2);
+        assert_eq!((boxes[0].w, boxes[0].h), (boxes[1].w, boxes[1].h));
+        assert_eq!(boxes[0].w, boxes[0].h);
+
+        // Ctrl+F search finds Chinese text and highlights matches.
+        let hits = doc.search("已完成", &vp, &FixedMeasure);
+        assert_eq!(hits.len(), 1);
+        doc.set_search_highlight("已完成", Some(0));
+        let hf = doc.view(&vp, &FixedMeasure);
+        assert!(hf.items.iter().any(|i| matches!(i, Item::Fill { color, .. } if *color == crate::documents::Color::hex(0xFFBF47))));
     }
 }
 

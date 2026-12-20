@@ -31,6 +31,8 @@ use windows::{
 /// Startup entries: values under this key run at sign-in, under HKCU for one user and under
 /// HKLM for everyone.
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+/// Per-user startup value name written by QView (legacy `"qlite"` is read/cleaned smoothly).
+const QVIEW_STARTUP_ENTRY: &str = "QView";
 const WM_TRAY: u32 = WM_APP + 1;
 const ICON_ID: u32 = 1;
 const CMD_PAUSE: usize = 1;
@@ -134,8 +136,33 @@ fn add_icon() {
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = load_icon();
     fill(&mut nid.szTip, tip());
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+    if added {
+        maybe_show_welcome();
+    }
+}
+
+/// First-launch onboarding notice: checks `%LOCALAPPDATA%\QView\.welcomed`; if absent,
+/// creates the marker file once and emits a one-time Chinese tray balloon.
+fn maybe_show_welcome() {
+    let Some(dir) = qlite::settings::log_dir() else { return };
+    let marker = dir.join(".welcomed");
+    if marker.exists() {
+        return;
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+        .is_ok();
+    if created {
+        notify_titled(
+            "QView 已在后台运行",
+            "在资源管理器选中文件按空格即可极速预览，右键托盘图标可自定义布局。",
+        );
     }
 }
 
@@ -161,10 +188,14 @@ pub fn set_paused(paused: bool) {
 
 /// A tray notice (balloon / toast). Never waits on the user.
 pub fn notify(text: &str) {
+    notify_titled("QView", text);
+}
+
+fn notify_titled(title: &str, text: &str) {
     let mut nid = icon_data();
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
-    fill(&mut nid.szInfoTitle, "QView");
+    fill(&mut nid.szInfoTitle, title);
     fill(&mut nid.szInfo, text);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -184,53 +215,118 @@ pub fn quit() {
     }
 }
 
-/// Whether the per-user startup entry exists.
+/// Whether the per-user startup entry exists (`"QView"` or legacy `"qlite"`).
 pub fn startup_on() -> bool {
-    let name = wide(STARTUP_ENTRY_NAME);
-    unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None, None, None).is_ok()
-    }
+    has_entry(HKEY_CURRENT_USER, QVIEW_STARTUP_ENTRY)
+        || has_entry(HKEY_CURRENT_USER, STARTUP_ENTRY_NAME)
 }
 
-/// Writes the startup entry with `command`, or removes it.
+/// Writes the per-user startup entry with `command` (under `"QView"`, cleaning any legacy
+/// `"qlite"` entry), or removes both when `None`. Kept compatible with `win::helper`.
 pub fn set_startup(command: Option<&str>) {
-    let _ = write_entry(HKEY_CURRENT_USER, command);
+    let _ = write_user_startup(command);
 }
 
-/// The command of the machine-wide startup entry (HKLM `Run`, value `qlite`), which starts
-/// qlite for every user at sign-in, if an administrator set one. Any user can read it.
+/// Enables or disables per-user Windows startup for `exe`. Writes `"QView"` (cleaning legacy
+/// `"qlite"`) when `on == true`, or removes both `"QView"` and `"qlite"` when `on == false`.
+/// Returns `true` on success.
+pub fn set_startup_enabled(on: bool, exe: &Path) -> bool {
+    let cmd = on.then(|| qlite::helper::startup_command(exe));
+    write_user_startup(cmd.as_deref()).is_ok()
+}
+
+/// The command of the machine-wide startup entry (HKLM `Run`, value `"QView"` or legacy
+/// `"qlite"`), which starts QView for every user at sign-in, if an administrator set one.
 pub fn machine_startup() -> Option<String> {
-    let name = wide(STARTUP_ENTRY_NAME);
-    let mut buf = [0u16; 1024];
-    let mut bytes = (buf.len() * 2) as u32;
-    unsafe {
-        RegGetValueW(HKEY_LOCAL_MACHINE, RUN_KEY, PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut bytes)).ok().ok()?;
-    }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..len]))
+    read_entry(HKEY_LOCAL_MACHINE, QVIEW_STARTUP_ENTRY)
+        .or_else(|| read_entry(HKEY_LOCAL_MACHINE, STARTUP_ENTRY_NAME))
 }
 
 /// Writes the machine-wide startup entry with `command`, or removes it. Needs an elevated
 /// administrator; the error is Windows' own (access denied otherwise).
 pub fn set_machine_startup(command: Option<&str>) -> windows::core::Result<()> {
-    write_entry(HKEY_LOCAL_MACHINE, command)
+    match command {
+        Some(cmd) => write_named_entry(HKEY_LOCAL_MACHINE, STARTUP_ENTRY_NAME, Some(cmd)),
+        None => {
+            let r1 = delete_entry(HKEY_LOCAL_MACHINE, QVIEW_STARTUP_ENTRY);
+            let r2 = delete_entry(HKEY_LOCAL_MACHINE, STARTUP_ENTRY_NAME);
+            r1.and(r2)
+        }
+    }
 }
 
-/// Sets or deletes the `qlite` value under `root`'s `Run` key. Only that one value: nothing
-/// else in the key is read or changed.
-fn write_entry(root: HKEY, command: Option<&str>) -> windows::core::Result<()> {
-    let name = wide(STARTUP_ENTRY_NAME);
+fn has_entry(root: HKEY, entry_name: &str) -> bool {
+    let name = wide(entry_name);
+    unsafe {
+        RegGetValueW(root, RUN_KEY, PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None, None, None).is_ok()
+    }
+}
+
+fn read_entry(root: HKEY, entry_name: &str) -> Option<String> {
+    let name = wide(entry_name);
+    let mut buf = [0u16; 1024];
+    let mut bytes = (buf.len() * 2) as u32;
+    unsafe {
+        RegGetValueW(
+            root,
+            RUN_KEY,
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+        .ok()
+        .ok()?;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+fn delete_entry(root: HKEY, entry_name: &str) -> windows::core::Result<()> {
+    let name = wide(entry_name);
+    unsafe {
+        match RegDeleteKeyValueW(root, RUN_KEY, PCWSTR(name.as_ptr())) {
+            // Already gone is what was asked for.
+            e if e == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND => Ok(()),
+            e => e.ok(),
+        }
+    }
+}
+
+fn write_named_entry(root: HKEY, entry_name: &str, command: Option<&str>) -> windows::core::Result<()> {
+    let name = wide(entry_name);
     unsafe {
         match command {
             Some(cmd) => {
                 let data = wide(cmd);
-                RegSetKeyValueW(root, RUN_KEY, PCWSTR(name.as_ptr()), REG_SZ.0, Some(data.as_ptr().cast()), (data.len() * 2) as u32).ok()
+                RegSetKeyValueW(
+                    root,
+                    RUN_KEY,
+                    PCWSTR(name.as_ptr()),
+                    REG_SZ.0,
+                    Some(data.as_ptr().cast()),
+                    (data.len() * 2) as u32,
+                )
+                .ok()
             }
-            None => match RegDeleteKeyValueW(root, RUN_KEY, PCWSTR(name.as_ptr())) {
-                // Already gone is what was asked for.
-                e if e == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND => Ok(()),
-                e => e.ok(),
-            },
+            None => delete_entry(root, entry_name),
+        }
+    }
+}
+
+fn write_user_startup(command: Option<&str>) -> windows::core::Result<()> {
+    match command {
+        Some(cmd) => {
+            write_named_entry(HKEY_CURRENT_USER, QVIEW_STARTUP_ENTRY, Some(cmd))?;
+            // Clean up legacy "qlite" entry so QView doesn't start twice at sign-in.
+            let _ = delete_entry(HKEY_CURRENT_USER, STARTUP_ENTRY_NAME);
+            Ok(())
+        }
+        None => {
+            let r1 = delete_entry(HKEY_CURRENT_USER, QVIEW_STARTUP_ENTRY);
+            let r2 = delete_entry(HKEY_CURRENT_USER, STARTUP_ENTRY_NAME);
+            r1.and(r2)
         }
     }
 }

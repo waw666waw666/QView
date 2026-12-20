@@ -6,7 +6,7 @@
 //! file. Everything else (layout, drawing, text selection, `busy`, `capped`) lives here.
 
 use super::{Flowed, FlowView};
-use crate::documents::{ooxml::Package, theme::{self, Palette}, Host, Document, Frame, Measure, Viewport};
+use crate::documents::{ooxml::Package, theme::{self, Palette}, Document, Frame, Host, Measure, SearchHit, Viewport};
 
 /// Margins at 96 dpi, zoom 1.
 const MARGIN_X: i32 = 28;
@@ -141,6 +141,19 @@ impl<P: PictureSource> Document for FlowDocument<P> {
 
     fn busy(&self) -> bool {
         self.flow.busy()
+    }
+
+    fn repaint_after(&self) -> Option<u32> {
+        self.flow.repaint_after()
+    }
+
+    fn search(&mut self, query: &str, vp: &Viewport, m: &dyn Measure) -> Vec<SearchHit> {
+        self.follow_theme();
+        self.flow.search(query, vp, m)
+    }
+
+    fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        self.flow.set_search_highlight(query, active);
     }
 
     fn capped(&self) -> bool {

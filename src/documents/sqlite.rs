@@ -8,10 +8,10 @@
 
 use std::path::Path;
 
-use super::grid::{self, GridCell, GridSource};
+use super::grid::{self, CondLook, GridCell, GridSource};
 use super::locale::thousands;
 use super::show_all::{self, AllCost};
-use super::{theme, Align, Document, FileBytes, Format, Frame, Measure, OpenContext, Selectable, Viewport};
+use super::{theme, Align, Color, Document, FileBytes, Format, Frame, Measure, OpenContext, SearchHit, Selectable, Viewport};
 
 pub const EXTENSIONS: &[&str] = &["sqlite", "sqlite3", "db3", "db", "s3db", "sl3"];
 
@@ -29,8 +29,8 @@ const MAX_CELL: usize = 256;
 const MAX_VALUE: usize = 64 * 1024;
 
 fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
-    let file = crate::documents::file_access::open(path).map_err(|e| format!("This database can't be read: {e}"))?;
-    let map = super::map_file(file.file(), ctx).map_err(|e| format!("This database can't be read: {e}"))?;
+    let file = crate::documents::file_access::open(path).map_err(|e| format!("无法读取此数据库：{e}"))?;
+    let map = super::map_file(file.file(), ctx).map_err(|e| format!("无法读取此数据库：{e}"))?;
     // .db is shared with many other formats (Thumbs.db first): those show as if no format
     // claimed them.
     if super::has_extension(path, "db") && !is_database(&map) {
@@ -48,6 +48,10 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
         grid: Grid::default(),
         counts: Vec::new(),
         offers_all: !ctx.show_all && ctx.embedded_rows.is_none(),
+        search_query: String::new(),
+        search_query_lower: String::new(),
+        search_active: None,
+        search_hits: Vec::new(),
     };
     doc.grid = doc.summary();
     Ok(Box::new(doc))
@@ -127,16 +131,16 @@ fn be(b: &[u8], at: usize, n: usize) -> Option<u64> {
 impl Db {
     pub fn new(map: FileBytes) -> Result<Db, String> {
         if !map.starts_with(MAGIC) || map.len() < 100 {
-            return Err("This isn't a SQLite database, or it is encrypted".to_string());
+            return Err("不是有效的 SQLite 数据库，或文件已加密".to_string());
         }
         let raw = be(&map, 16, 2).unwrap_or(0) as usize;
         let page_size = if raw == 1 { 65536 } else { raw };
         if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
-            return Err("This SQLite database is damaged".to_string());
+            return Err("SQLite 数据库文件已损坏".to_string());
         }
         let usable = page_size - map[20] as usize;
         if usable < 480 {
-            return Err("This SQLite database is damaged".to_string());
+            return Err("SQLite 数据库文件已损坏".to_string());
         }
         let encoding = be(&map, 56, 4).unwrap_or(1) as u32;
         let pages = map.len() / page_size;
@@ -301,7 +305,7 @@ impl Db {
             out.len() < 10_000
         });
         if out.is_empty() && be(&self.map, 100, 1).is_none() {
-            return Err("This SQLite database is damaged".to_string());
+            return Err("SQLite 数据库文件已损坏".to_string());
         }
         Ok(out)
     }
@@ -429,12 +433,16 @@ pub struct SqliteDocument {
     counts: Vec<(u64, bool)>,
     /// Offers "Show all" when a table stops at the row cap.
     offers_all: bool,
+    search_query: String,
+    search_query_lower: String,
+    search_active: Option<usize>,
+    search_hits: Vec<(usize, usize)>,
 }
 
 impl SqliteDocument {
     fn summary(&mut self) -> Grid {
         self.counts.clear();
-        let mut rows = vec![vec![("Table".to_string(), Align::Left), ("Rows".to_string(), Align::Right), ("Columns".to_string(), Align::Left)]];
+        let mut rows = vec![vec![("数据表".to_string(), Align::Left), ("行数".to_string(), Align::Right), ("字段列".to_string(), Align::Left)]];
         let mut left = COUNT_PAGES;
         for t in &self.tables {
             let count = if t.view {
@@ -456,7 +464,7 @@ impl SqliteDocument {
         let cols = t.columns.len().clamp(1, self.max_cols);
         let mut rows = vec![t.columns.iter().take(cols).map(|c| (c.clone(), Align::Left)).collect::<Vec<_>>()];
         if t.view {
-            rows.push(vec![("A view: its rows are worked out by a query, which qlite doesn't run".to_string(), Align::Left)]);
+            rows.push(vec![("此项为视图（View）：数据由查询动态生成，只读预览模式不执行 SQL 查询".to_string(), Align::Left)]);
             return Grid { rows, cols, capped: false, row_bytes: 0 };
         }
         let data = self.db.rows(t, self.max_rows, cols);
@@ -487,6 +495,23 @@ impl GridSource for SqliteDocument {
     fn frozen(&self) -> (usize, usize) {
         (1, 0)
     }
+    fn cond(&self, row: usize, col: usize) -> Option<CondLook> {
+        if self.search_query_lower.is_empty() {
+            return None;
+        }
+        let (text, _) = self.grid.rows.get(row)?.get(col)?;
+        if super::text::find_matches_ci(text, &self.search_query_lower).is_empty() {
+            return None;
+        }
+        let active = self.search_active.and_then(|i| self.search_hits.get(i).copied()) == Some((row, col));
+        let fill = match (theme::is_dark(), active) {
+            (false, true) => Color::hex(0xFFBF47),
+            (false, false) => Color::hex(0xFFF0A6),
+            (true, true) => Color::hex(0x8C6818),
+            (true, false) => Color::hex(0x5C4B16),
+        };
+        Some(CondLook { fill: Some(fill), bar: None })
+    }
 }
 
 impl Document for SqliteDocument {
@@ -514,8 +539,54 @@ impl Document for SqliteDocument {
         if index != self.active {
             self.grid = if index == 0 { self.summary() } else { self.table_grid(&self.tables[index - 1]) };
             self.active = index;
+            self.search_hits.clear();
         }
         true
+    }
+
+    fn search(&mut self, query: &str, vp: &Viewport, _m: &dyn Measure) -> Vec<SearchHit> {
+        self.search_hits.clear();
+        if query.is_empty() {
+            self.search_query.clear();
+            self.search_query_lower.clear();
+            self.search_active = None;
+            return Vec::new();
+        }
+        self.search_query = query.to_string();
+        self.search_query_lower = query.to_lowercase();
+        let row_unit = grid::DEFAULT_ROWS.default_size() as f64;
+        let factor = vp.factor() as f64;
+        let mut hits = Vec::new();
+        for (r, row) in self.grid.rows.iter().enumerate() {
+            for (c, (text, _)) in row.iter().enumerate() {
+                if !super::text::find_matches_ci(text, &self.search_query_lower).is_empty() {
+                    // Row 0 is frozen at the top, so row `r >= 1` scrolls below it at `(r - 1) * row_h`.
+                    let y = ((r.saturating_sub(1) as f64 * row_unit * factor).round() as i64).clamp(0, i32::MAX as i64) as i32;
+                    self.search_hits.push((r, c));
+                    hits.push(SearchHit { y, page: None, label: Some(format!("第 {} 行", r + 1)) });
+                    if hits.len() >= 500 {
+                        return hits;
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        if query.is_empty() {
+            self.search_query.clear();
+            self.search_query_lower.clear();
+            self.search_active = None;
+            self.search_hits.clear();
+            return;
+        }
+        if self.search_query != query {
+            self.search_query = query.to_string();
+            self.search_query_lower = query.to_lowercase();
+            self.search_hits.clear();
+        }
+        self.search_active = active;
     }
 
     fn capped(&self) -> bool {

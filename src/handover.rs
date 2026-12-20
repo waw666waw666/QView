@@ -406,6 +406,9 @@ pub enum FileKind {
     File,
     /// The folder the anchor is in (to watch it), or the anchor itself if it is a folder.
     Folder,
+    /// Like [`FileKind::Folder`], opened with `FILE_FLAG_OVERLAPPED` so a pinned Viewer can
+    /// watch the directory with cancellable overlapped `ReadDirectoryChangesW`.
+    WatchFolder,
     /// Whichever of [`FileKind::File`] and [`FileKind::Folder`] the path is, in one question
     /// (for its metadata, or whether it is there at all).
     Any,
@@ -420,6 +423,7 @@ impl FileKind {
         match self {
             FileKind::File => 'f',
             FileKind::Folder => 'd',
+            FileKind::WatchFolder => 'w',
             FileKind::Any => 'e',
             FileKind::Picture => 'p',
             FileKind::AllowServers => 'a',
@@ -452,6 +456,7 @@ pub fn parse_file_request(data: &str) -> Option<FileRequest> {
     let kind = match parts.next()? {
         "f" => FileKind::File,
         "d" => FileKind::Folder,
+        "w" => FileKind::WatchFolder,
         "e" => FileKind::Any,
         "p" => FileKind::Picture,
         "a" => FileKind::AllowServers,
@@ -472,12 +477,57 @@ pub fn parse_file_request(data: &str) -> Option<FileRequest> {
 /// could write the clipboard before, so this lets it do nothing new.
 pub const COPY_TEXT: usize = 0x716c_6374; // "qlct"
 
-/// Viewer -> Helper: open this file with its default Windows application (UTF-16 path).
-/// Needed because an AppContainer Viewer cannot call `ShellExecuteW` directly.
+/// A Viewer in an AppContainer -> the Helper: put raw CF_DIB image bytes on the clipboard.
+/// Payload is a packed `BITMAPINFOHEADER` + bottom-up 32bpp/24bpp pixel data (capped at 16 MiB).
+pub const COPY_IMAGE: usize = 0x7176_6369; // "qvci"
+
+/// Viewer -> Helper: open this file with its default Windows application.
+/// Payload is [`viewer_path_request`]: `pid|hwnd|anchor_hex|path`.
+/// Needed because an AppContainer Viewer cannot call `ShellExecuteW` directly; the Helper
+/// verifies caller identity, anchor authorization, extension safety, and UNC trust.
 pub const OPEN_EXTERNAL: usize = 0x7176_6f65; // "qvoe"
 
-/// Viewer -> Helper: open Explorer and select this file (UTF-16 path).
+/// Viewer -> Helper: open Explorer and select this file.
+/// Payload is [`viewer_path_request`]: `pid|hwnd|anchor_hex|path`.
 pub const REVEAL_EXPLORER: usize = 0x7176_7276; // "qvrv"
+
+/// What an [`OPEN_EXTERNAL`] or [`REVEAL_EXPLORER`] message asks for: the Viewer's process
+/// id, its window handle, the anchor handle value in that Viewer (`0` when unsandboxed),
+/// and the target path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewerPathRequest {
+    pub pid: u32,
+    pub hwnd: isize,
+    pub anchor: isize,
+    pub path: PathBuf,
+}
+
+/// Encodes an [`OPEN_EXTERNAL`] / [`REVEAL_EXPLORER`] payload: `pid|hwnd|anchor_hex|path`.
+pub fn viewer_path_request(pid: u32, hwnd: isize, anchor: isize, path: &Path) -> String {
+    format!("{pid}|{hwnd}|{anchor:x}|{}", path.to_string_lossy())
+}
+
+/// Parses an [`OPEN_EXTERNAL`] / [`REVEAL_EXPLORER`] payload (`pid|hwnd|anchor_hex|path`),
+/// rejecting malformed values, pseudo/unaligned handles, and non-preview paths.
+pub fn parse_viewer_path_request(data: &str) -> Option<ViewerPathRequest> {
+    let mut parts = data.splitn(4, '|');
+    let pid: u32 = parts.next()?.parse().ok().filter(|&p| p != 0)?;
+    let hwnd: isize = parts.next()?.parse().ok().filter(|&h| h != 0)?;
+    let anchor_str = parts.next()?;
+    let anchor_hex = anchor_str
+        .strip_prefix("0x")
+        .or_else(|| anchor_str.strip_prefix("0X"))
+        .unwrap_or(anchor_str);
+    if anchor_hex.is_empty() || !anchor_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let anchor = isize::from_str_radix(anchor_hex, 16).ok()?;
+    if anchor < 0 || anchor % 4 != 0 {
+        return None;
+    }
+    let path = crate::helper::intake::preview_path(parts.next()?)?;
+    Some(ViewerPathRequest { pid, hwnd, anchor, path })
+}
 
 /// Viewer -> Helper: launch the QView settings window (no payload).
 pub const OPEN_SETTINGS: usize = 0x7176_6f73; // "qvos"
@@ -487,7 +537,7 @@ pub const OPEN_SETTINGS: usize = 0x7176_6f73; // "qvos"
 pub const UI_SETTINGS_CHANGED: usize = 0x7176_7569; // "qvui"
 
 /// Viewer -> Helper: request background clean Word COM -> PDF conversion for an Office document.
-/// Payload is [`word_pdf_request`]: `pid|hwnd|path`.
+/// Payload is [`word_pdf_request`]: `pid|hwnd|anchor|path`.
 pub const WORD_PDF_REQUEST: usize = 0x7176_7772; // "qvwr"
 
 /// Helper -> Viewer: result of a [`WORD_PDF_REQUEST`] conversion.
@@ -503,26 +553,29 @@ pub const QUERY_DEFAULT_APP: usize = 0x7176_616e; // "qvan"
 pub const DEFAULT_APP_REPLY: usize = 0x7176_6172; // "qvar"
 
 /// What a [`WORD_PDF_REQUEST`] message asks for: the Viewer's process id, its window handle
-/// (to receive [`WORD_PDF_READY`]), and the document path to convert.
+/// (to receive [`WORD_PDF_READY`]), the anchor handle value in the Viewer (`0` when unsandboxed),
+/// and the document path to convert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WordPdfRequest {
     pub pid: u32,
     pub hwnd: isize,
+    pub anchor: isize,
     pub path: PathBuf,
 }
 
-/// Encodes a [`WORD_PDF_REQUEST`] payload: `pid|hwnd|path`. A Windows path can't hold `|`.
-pub fn word_pdf_request(pid: u32, hwnd: isize, path: &Path) -> String {
-    format!("{pid}|{hwnd}|{}", path.to_string_lossy())
+/// Encodes a [`WORD_PDF_REQUEST`] payload: `pid|hwnd|anchor|path`. A Windows path can't hold `|`.
+pub fn word_pdf_request(pid: u32, hwnd: isize, anchor: isize, path: &Path) -> String {
+    format!("{pid}|{hwnd}|{anchor}|{}", path.to_string_lossy())
 }
 
-/// Parses a [`WORD_PDF_REQUEST`] payload, rejecting malformed values or non-preview paths.
+/// Parses a [`WORD_PDF_REQUEST`] payload, rejecting malformed values, bad handles, or non-preview paths.
 pub fn parse_word_pdf_request(data: &str) -> Option<WordPdfRequest> {
-    let mut parts = data.splitn(3, '|');
+    let mut parts = data.splitn(4, '|');
     let pid: u32 = parts.next()?.parse().ok().filter(|&p| p != 0)?;
     let hwnd: isize = parts.next()?.parse().ok().filter(|&h| h != 0)?;
+    let anchor: isize = parts.next()?.parse().ok().filter(|&a| a >= 0 && a % 4 == 0)?;
     let path = crate::helper::intake::preview_path(parts.next()?)?;
-    Some(WordPdfRequest { pid, hwnd, path })
+    Some(WordPdfRequest { pid, hwnd, anchor, path })
 }
 
 /// What a [`WORD_PDF_READY`] message delivers from the Helper back to the Viewer.
@@ -613,6 +666,7 @@ pub fn save_message(change: &Change) -> Option<String> {
         Change::Volume(v) => Some(format!("volume:{v}")),
         Change::TocWidth(w) => Some(format!("toc_width:{}", w.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX))),
         Change::TocVisible(v) => Some(format!("toc_visible:{v}")),
+        Change::Scheme(s) => Some(format!("scheme:{}", s.name())),
         Change::Theme(_) => None,
     }
 }
@@ -627,6 +681,7 @@ pub fn parse_save(data: &str) -> Option<Change> {
         ("toc_width", w) => parse_toc_width_strict(w).map(Change::TocWidth),
         ("toc_visible", "true") => Some(Change::TocVisible(true)),
         ("toc_visible", "false") => Some(Change::TocVisible(false)),
+        ("scheme", name) => crate::settings::ColorScheme::from_name(name).map(Change::Scheme),
         _ => None,
     }
 }
@@ -743,14 +798,57 @@ mod qview_ipc_tests {
     use super::*;
 
     #[test]
+    fn viewer_path_request_round_trips_and_validates() {
+        let path = Path::new(r"D:\Docs\报告 2026.pdf");
+        let msg = viewer_path_request(1234, 0x0010_0420, 0x1a4, path);
+        assert_eq!(
+            parse_viewer_path_request(&msg),
+            Some(ViewerPathRequest { pid: 1234, hwnd: 0x0010_0420, anchor: 0x1a4, path: path.to_path_buf() })
+        );
+        let unsandboxed = viewer_path_request(1234, 0x100, 0, path);
+        assert_eq!(
+            parse_viewer_path_request(&unsandboxed),
+            Some(ViewerPathRequest { pid: 1234, hwnd: 0x100, anchor: 0, path: path.to_path_buf() })
+        );
+        for bad in [
+            "",
+            r"D:\Docs\raw_path_only.pdf",
+            "0|100|4|C:\\a.pdf",
+            "10|0|4|C:\\a.pdf",
+            "10|100|-4|C:\\a.pdf",
+            "10|100|6|C:\\a.pdf",
+            "10|100|zz|C:\\a.pdf",
+            "10|100|4|relative.pdf",
+            r"10|100|4|\\.\pipe\x",
+        ] {
+            assert_eq!(parse_viewer_path_request(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn word_pdf_request_round_trips_and_validates() {
         let path = Path::new(r"D:\Docs\报告 2026.docx");
-        let msg = word_pdf_request(1234, 0x0010_0420, path);
+        let msg = word_pdf_request(1234, 0x0010_0420, 0x1a4, path);
         assert_eq!(
             parse_word_pdf_request(&msg),
-            Some(WordPdfRequest { pid: 1234, hwnd: 0x0010_0420, path: path.to_path_buf() })
+            Some(WordPdfRequest { pid: 1234, hwnd: 0x0010_0420, anchor: 0x1a4, path: path.to_path_buf() })
         );
-        for bad in ["", "0|100|C:\\a.docx", "10|0|C:\\a.docx", "10|100|relative.docx", r"10|100|\\.\pipe\x", "x|100|C:\\a.docx"] {
+        let unsandboxed = word_pdf_request(1234, 0x0010_0420, 0, path);
+        assert_eq!(
+            parse_word_pdf_request(&unsandboxed),
+            Some(WordPdfRequest { pid: 1234, hwnd: 0x0010_0420, anchor: 0, path: path.to_path_buf() })
+        );
+        for bad in [
+            "",
+            "10|100|C:\\a.docx",
+            "0|100|4|C:\\a.docx",
+            "10|0|4|C:\\a.docx",
+            "10|100|-4|C:\\a.docx",
+            "10|100|6|C:\\a.docx",
+            "10|100|4|relative.docx",
+            r"10|100|4|\\.\pipe\x",
+            "x|100|4|C:\\a.docx",
+        ] {
             assert_eq!(parse_word_pdf_request(bad), None, "{bad}");
         }
     }

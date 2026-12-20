@@ -25,7 +25,7 @@ use std::{
 pub use transport::{Caps, Event, PlayState, Speed, Step, Transport, FULL_VOLUME, STEP_LIMIT};
 
 use super::{
-    platform::Platform, theme, Bitmap, Brush, Color, Document, Format, Frame, Item, Measure, OpenContext, Rect, Selectable, Seg, Size,
+    platform::Platform, theme, ui_icons, Bitmap, Brush, Color, Dash, Document, Format, Frame, Item, Measure, OpenContext, Rect, Selectable, Seg, Size,
     Steps, TextStyle, Vector, Viewport,
 };
 
@@ -157,11 +157,26 @@ pub fn document(
         cover: cover.map(Cover::Encoded).unwrap_or(Cover::None),
         platform,
         unmuted: if volume > 0 { volume.min(FULL_VOLUME) } else { UNMUTE_VOLUME },
-        dragging_volume: false,
+        dragging: None,
+        hovered: None,
         volume_changed: false,
     };
     doc.sync();
     Box::new(doc)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaControl {
+    Play,
+    Seek,
+    Mute,
+    Volume,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragTarget {
+    Seek,
+    Volume,
 }
 
 enum Cover {
@@ -186,8 +201,10 @@ pub struct MediaDoc {
     platform: &'static Platform,
     /// The volume a click on the speaker goes back to once muted.
     unmuted: u8,
-    /// The last press was on the volume slider: a drag moves it.
-    dragging_volume: bool,
+    /// Active drag target when the user pressed on the seek bar or volume slider.
+    dragging: Option<DragTarget>,
+    /// Bottom control currently under the mouse pointer.
+    hovered: Option<MediaControl>,
     /// The volume was changed and not yet taken for saving.
     volume_changed: bool,
 }
@@ -312,33 +329,72 @@ impl MediaDoc {
     }
 
     fn colors(&self) -> Colors {
+        let ui = theme::ui_colors();
         if self.video {
-            Colors { bg: Color::BLACK, strip: Color::hex(0x1C1C1C), text: Color::hex(0xE8E8E8), soft: Color::hex(0xA0A0A0), track: Color::hex(0x505050), played: Color::hex(0xE8E8E8) }
+            Colors {
+                bg: Color::BLACK,
+                strip: Color::hex(0x1E1F22),
+                strip_border: Color::hex(0x32343A),
+                hover: Color::hex(0x2F3238),
+                text: Color::hex(0xF0F2F5),
+                soft: Color::hex(0xA6ADB8),
+                track: Color::hex(0x454952),
+                played: theme::accent().color(true),
+            }
         } else {
             let s = theme::surround();
-            let dark = theme::is_dark();
             Colors {
                 bg: s.bg,
-                strip: if dark { Color::hex(0x262626) } else { Color::hex(0xE6E6E6) },
-                text: s.title,
-                soft: s.soft,
-                track: if dark { Color::hex(0x555555) } else { Color::hex(0xC4C4C4) },
-                played: s.title,
+                strip: ui.bar_bg,
+                strip_border: ui.border,
+                hover: ui.surface_hover,
+                text: ui.text,
+                soft: ui.text_2,
+                track: ui.border_strong,
+                played: ui.accent,
             }
         }
     }
 
     fn draw_controls(&self, f: &mut Frame, vp: &Viewport, l: &Layout, c: &Colors, m: &dyn Measure) {
-        f.fill(l.controls, c.strip);
+        let pad_x = vp.px(4);
+        let pad_y = vp.px(3);
+        let bar_rect = Rect::new(
+            l.controls.x + pad_x,
+            l.controls.y + pad_y,
+            (l.controls.w - 2 * pad_x).max(0),
+            (l.controls.h - 2 * pad_y).max(1),
+        );
+        let stroke_w = vp.px(1).max(1) as f32;
+        ui_icons::rounded_box(
+            f,
+            bar_rect,
+            vp.px(10) as f32,
+            Some(c.strip),
+            Some((c.strip_border, stroke_w, Dash::Solid)),
+        );
+
+        if self.hovered == Some(MediaControl::Play) {
+            let sz = vp.px(28).min(l.button.w).min((bar_rect.h - vp.px(4)).max(1)).max(vp.px(16));
+            let pill = Rect::new(
+                l.button.x + (l.button.w - sz) / 2,
+                l.button.y + (l.button.h - sz) / 2,
+                sz,
+                sz,
+            );
+            ui_icons::rounded_box(f, pill, vp.px(7) as f32, Some(c.hover), None);
+        }
+
         let state = self.transport.state();
         // The button shows what a click does: pause while playing, play otherwise.
         let g = vp.px(14);
         let gx = l.button.x + (l.button.w - g) / 2;
         let gy = l.button.y + (l.button.h - g) / 2;
         if state == PlayState::Playing {
-            let bar = (g / 3).max(1);
-            f.fill(Rect::new(gx, gy, bar, g), c.text);
-            f.fill(Rect::new(gx + g - bar, gy, bar, g), c.text);
+            let bar = (g / 3).max(2);
+            let r = (bar as f32 * 0.4).max(1.0);
+            ui_icons::rounded_box(f, Rect::new(gx, gy, bar, g), r, Some(c.text), None);
+            ui_icons::rounded_box(f, Rect::new(gx + g - bar, gy, bar, g), r, Some(c.text), None);
         } else {
             let tri = Vector {
                 segs: vec![Seg::Move(0.0, 0.0), Seg::Line(g as f32, g as f32 / 2.0), Seg::Line(0.0, g as f32), Seg::Close],
@@ -347,15 +403,31 @@ impl MediaDoc {
             };
             f.items.push(Item::Shape { rect: Rect::new(gx + g / 8, gy, g, g), shape: Arc::new(tri) });
         }
+
         let duration = self.info.duration;
         let at = self.position();
-        let bar_h = vp.px(4);
+        let seek_hot = self.hovered == Some(MediaControl::Seek) || self.dragging == Some(DragTarget::Seek);
+        let bar_h = if seek_hot { vp.px(6) } else { vp.px(4) }.max(2);
         let bar = Rect::new(l.track.x, l.track.y + (l.track.h - bar_h) / 2, l.track.w, bar_h);
-        f.fill(bar, c.track);
+        let track_r = bar.h as f32 * 0.5;
+        ui_icons::rounded_box(f, bar, track_r, Some(c.track), None);
         if let Some(d) = duration.filter(|d| !d.is_zero()) {
             let done = (at.as_secs_f64() / d.as_secs_f64()).clamp(0.0, 1.0);
-            f.fill(Rect::new(bar.x, bar.y, (bar.w as f64 * done).round() as i32, bar.h), c.played);
+            let filled = (bar.w as f64 * done).round() as i32;
+            if filled > 0 {
+                ui_icons::rounded_box(f, Rect::new(bar.x, bar.y, filled, bar.h), track_r, Some(c.played), None);
+            }
+            if bar.w > 0 {
+                let thumb_d = if seek_hot { vp.px(12) } else { vp.px(8) }.max(6);
+                let tx = (bar.x + filled - thumb_d / 2).clamp(bar.x - thumb_d / 2, bar.right() - thumb_d / 2);
+                let ty = l.track.y + (l.track.h - thumb_d) / 2;
+                f.items.push(Item::Shape {
+                    rect: Rect::new(tx, ty, thumb_d, thumb_d),
+                    shape: Arc::new(circle(thumb_d as f32, c.played)),
+                });
+            }
         }
+
         if l.volume.w > 0 {
             self.draw_volume(f, vp, l, c);
         }
@@ -370,6 +442,16 @@ impl MediaDoc {
 
     /// The speaker (with waves for the volume, or a cross when muted) and the slider.
     fn draw_volume(&self, f: &mut Frame, vp: &Viewport, l: &Layout, c: &Colors) {
+        if self.hovered == Some(MediaControl::Mute) {
+            let sz = vp.px(26).min(l.speaker.w).min((l.speaker.h - vp.px(8)).max(1)).max(vp.px(16));
+            let pill = Rect::new(
+                l.speaker.x + (l.speaker.w - sz) / 2,
+                l.speaker.y + (l.speaker.h - sz) / 2,
+                sz,
+                sz,
+            );
+            ui_icons::rounded_box(f, pill, vp.px(6) as f32, Some(c.hover), None);
+        }
         let volume = self.transport.volume();
         let g = vp.px(14) as f32;
         let (sx, sy) = (l.speaker.x + (l.speaker.w - vp.px(14)) / 2, l.speaker.y + (l.speaker.h - vp.px(14)) / 2);
@@ -403,14 +485,21 @@ impl MediaDoc {
         f.items.push(Item::Shape { rect: box_, shape: Arc::new(Vector { segs: marks, fill: None, pen }) });
 
         let r = l.volume;
-        let bar_h = vp.px(4);
+        let vol_hot = self.hovered == Some(MediaControl::Volume) || self.dragging == Some(DragTarget::Volume);
+        let bar_h = if vol_hot { vp.px(5) } else { vp.px(4) }.max(2);
         let bar = Rect::new(r.x, r.y + (r.h - bar_h) / 2, r.w, bar_h);
-        f.fill(bar, c.track);
+        let track_r = bar.h as f32 * 0.5;
+        ui_icons::rounded_box(f, bar, track_r, Some(c.track), None);
         let filled = (bar.w as f64 * volume as f64 / FULL_VOLUME as f64).round() as i32;
-        f.fill(Rect::new(bar.x, bar.y, filled, bar.h), c.played);
-        let k = vp.px(10) as f32;
-        let (kx, ky) = (bar.x + filled - vp.px(5), r.y + (r.h - vp.px(10)) / 2);
-        f.items.push(Item::Shape { rect: Rect::new(kx, ky, vp.px(10), vp.px(10)), shape: Arc::new(circle(k, c.played)) });
+        if filled > 0 {
+            ui_icons::rounded_box(f, Rect::new(bar.x, bar.y, filled, bar.h), track_r, Some(c.played), None);
+        }
+        let thumb_d = if vol_hot { vp.px(12) } else { vp.px(10) }.max(6);
+        let (kx, ky) = (bar.x + filled - thumb_d / 2, r.y + (r.h - thumb_d) / 2);
+        f.items.push(Item::Shape {
+            rect: Rect::new(kx, ky, thumb_d, thumb_d),
+            shape: Arc::new(circle(thumb_d as f32, c.played)),
+        });
     }
 
     /// An audio file's cover, decoded once for a box `side` pixels square. A cover that can
@@ -518,10 +607,30 @@ fn circle(d: f32, color: Color) -> Vector {
 struct Colors {
     bg: Color,
     strip: Color,
+    strip_border: Color,
+    hover: Color,
     text: Color,
     soft: Color,
     track: Color,
     played: Color,
+}
+
+fn hit_rect(r: Rect, x: i32, y: i32) -> bool {
+    r.w > 0 && r.h > 0 && x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
+fn hit_control(l: &Layout, x: i32, y: i32) -> Option<MediaControl> {
+    if hit_rect(l.button, x, y) {
+        Some(MediaControl::Play)
+    } else if hit_rect(l.track, x, y) {
+        Some(MediaControl::Seek)
+    } else if hit_rect(l.speaker, x, y) {
+        Some(MediaControl::Mute)
+    } else if hit_rect(l.volume, x, y) {
+        Some(MediaControl::Volume)
+    } else {
+        None
+    }
 }
 
 impl Document for MediaDoc {
@@ -551,21 +660,36 @@ impl Document for MediaDoc {
         f
     }
 
+    fn clickable_at(&mut self, vp: &Viewport, _m: &dyn Measure, x: i32, y: i32) -> bool {
+        let l = layout(vp, self.sound);
+        hit_control(&l, x, y).is_some()
+    }
+
+    fn hover(&mut self, vp: &Viewport, _m: &dyn Measure, x: i32, y: i32) -> bool {
+        let next = if x < 0 || y < 0 {
+            None
+        } else {
+            let l = layout(vp, self.sound);
+            hit_control(&l, x, y)
+        };
+        std::mem::replace(&mut self.hovered, next) != next
+    }
+
     fn click(&mut self, vp: &Viewport, _m: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
         let l = layout(vp, self.sound);
-        let inside = |r: Rect| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
         self.sync();
-        self.dragging_volume = false;
-        if inside(l.volume) {
-            self.dragging_volume = true;
+        self.dragging = None;
+        if hit_rect(l.volume, x, y) {
+            self.dragging = Some(DragTarget::Volume);
             self.set_volume(volume_at(l.volume, x));
-        } else if inside(l.speaker) {
+        } else if hit_rect(l.speaker, x, y) {
             self.toggle_mute();
-        } else if inside(l.track) {
+        } else if hit_rect(l.track, x, y) {
             let d = self.info.duration?;
+            self.dragging = Some(DragTarget::Seek);
             let at = ((x - l.track.x) as f64 / l.track.w.max(1) as f64).clamp(0.0, 1.0);
             self.transport.seek(Duration::from_secs_f64(d.as_secs_f64() * at));
-        } else if inside(l.button) || (self.video && inside(l.content)) {
+        } else if hit_rect(l.button, x, y) || (self.video && hit_rect(l.content, x, y)) {
             self.transport.toggle();
         } else {
             return None;
@@ -583,14 +707,31 @@ impl Document for MediaDoc {
     }
 
     fn drag(&mut self, vp: &Viewport, x: i32, _y: i32) -> bool {
-        if !self.dragging_volume {
-            return false;
+        match self.dragging {
+            Some(DragTarget::Volume) => {
+                let l = layout(vp, self.sound);
+                let before = self.transport.volume();
+                self.set_volume(volume_at(l.volume, x));
+                self.sync();
+                self.transport.volume() != before
+            }
+            Some(DragTarget::Seek) => {
+                let Some(d) = self.info.duration.filter(|d| !d.is_zero()) else { return false };
+                let l = layout(vp, self.sound);
+                if l.track.w <= 0 {
+                    return false;
+                }
+                let at = ((x - l.track.x) as f64 / l.track.w.max(1) as f64).clamp(0.0, 1.0);
+                let target = Duration::from_secs_f64(d.as_secs_f64() * at);
+                if target == self.position() {
+                    return false;
+                }
+                self.transport.seek(target);
+                self.sync();
+                true
+            }
+            None => false,
         }
-        let l = layout(vp, self.sound);
-        let before = self.transport.volume();
-        self.set_volume(volume_at(l.volume, x));
-        self.sync();
-        self.transport.volume() != before
     }
 
     fn take_volume(&mut self) -> Option<u8> {
@@ -761,4 +902,76 @@ fn mp4_cover(bytes: &[u8]) -> Option<&[u8]> {
     let covr = mp4_child(mp4_child(meta, b"ilst")?, b"covr")?;
     let data = mp4_child(covr, b"data")?;
     data.get(8..).filter(|d| !d.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::{platform::PORTABLE, FixedMeasure};
+
+    struct StubEngine {
+        clock: Duration,
+        duration: Duration,
+        events: Vec<Event>,
+    }
+
+    impl Engine for StubEngine {
+        fn info(&self) -> MediaInfo {
+            MediaInfo { duration: Some(self.duration), ..MediaInfo::default() }
+        }
+        fn caps(&self) -> Caps {
+            Caps { scrub: false, mute_first: false, sound: true }
+        }
+        fn clock(&self) -> Duration {
+            self.clock
+        }
+        fn frame(&self) -> Option<Arc<Bitmap>> {
+            None
+        }
+        fn events(&mut self) -> Vec<Event> {
+            std::mem::take(&mut self.events)
+        }
+        fn run(&mut self, step: Step) -> Result<(), String> {
+            match step {
+                Step::Start(Some(at)) => {
+                    self.clock = at;
+                    self.events.push(Event::Started);
+                }
+                Step::Start(None) => self.events.push(Event::Started),
+                Step::Pause => self.events.push(Event::Paused),
+                Step::Speed(s) => self.events.push(Event::SpeedChanged(s)),
+                Step::Mute | Step::Volume(_) => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn controls_are_clickable_hoverable_and_progress_bar_scrubs_on_drag() {
+        let eng = StubEngine {
+            clock: Duration::ZERO,
+            duration: Duration::from_secs(100),
+            events: vec![Event::Ready],
+        };
+        let mut doc = document(Box::new(eng), "track.mp3".into(), false, None, true, 80, &PORTABLE);
+        let vp = Viewport::new(800, 600);
+        let _ = doc.view(&vp, &FixedMeasure);
+        let l = layout(&vp, true);
+
+        for r in [l.button, l.track, l.speaker, l.volume] {
+            let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+            assert!(doc.clickable_at(&vp, &FixedMeasure, cx, cy), "clickable: {r:?}");
+            assert!(doc.hover(&vp, &FixedMeasure, cx, cy), "hover enter: {r:?}");
+            assert!(!doc.hover(&vp, &FixedMeasure, cx, cy), "hover steady: {r:?}");
+        }
+        assert!(!doc.clickable_at(&vp, &FixedMeasure, 400, 100));
+        assert!(doc.hover(&vp, &FixedMeasure, -1, -1));
+
+        // Click on progress bar at 25%, then drag scrub to 75%.
+        let ty = l.track.y + l.track.h / 2;
+        assert!(doc.click(&vp, &FixedMeasure, l.track.x + l.track.w / 4, ty).is_some());
+        assert!(doc.drag(&vp, l.track.x + l.track.w * 3 / 4, ty));
+        let f = doc.view(&vp, &FixedMeasure);
+        assert!(f.texts().iter().any(|t| t.starts_with("1:15 / 1:40")), "scrubbed time: {:?}", f.texts());
+    }
 }

@@ -26,6 +26,21 @@ pub fn set_show_label(show: bool) {
     SHOW_LABEL.with(|c| c.set(show));
 }
 
+/// True while legacy overlays / headless test defaults are active (false in modern QView desktop chrome).
+pub(crate) fn legacy_chrome() -> bool {
+    SHOW_LABEL.with(Cell::get)
+}
+
+/// Recommended tile cache byte budget for `window`: at least 4 MB, up to 16 MB, targeting
+/// roughly two full screens of 32-bit pixels so 4K displays don't thrash tiles.
+pub fn tile_cache_budget(window: Size) -> usize {
+    const MIN_BUDGET: usize = 4 * 1024 * 1024;
+    const MAX_BUDGET: usize = 16 * 1024 * 1024;
+    let px = (window.width.max(0) as u64).saturating_mul(window.height.max(0) as u64);
+    let desired = px.saturating_mul(8);
+    (desired.min(MAX_BUDGET as u64) as usize).max(MIN_BUDGET)
+}
+
 /// Margin around the stack and gap between pages, in 96-dpi pixels at zoom 1.
 pub const MARGIN: i32 = 8;
 
@@ -145,6 +160,19 @@ impl PageStack {
         self.sizes.is_empty()
     }
 
+    /// Size of page `i` in page units (e.g. PDF points).
+    pub fn page_size(&self, i: usize) -> Option<(f32, f32)> {
+        self.sizes.get(i).copied()
+    }
+
+    /// Top of page `i` in content pixels for `vp` (including top margins above it).
+    pub fn page_top_y(&self, vp: &Viewport, i: usize) -> Option<f64> {
+        if i >= self.len() {
+            return None;
+        }
+        Some(self.top(i, self.scale(vp), self.margin(vp)))
+    }
+
     /// Device pixels per page unit in `vp`: fit-width (Fill) or whole-page (Fit), times zoom.
     pub fn scale(&self, vp: &Viewport) -> f64 {
         let margin = (MARGIN as f64 * vp.scale as f64).round();
@@ -261,6 +289,11 @@ impl<K: PartialEq, V: Clone> RenderCache<K, V> {
         RenderCache { budget: budget_bytes, entries: Vec::new() }
     }
 
+    /// Updates the cache's byte budget dynamically (e.g. for 4K viewports).
+    pub fn set_budget(&mut self, budget_bytes: usize) {
+        self.budget = budget_bytes;
+    }
+
     /// The cached value for `key`, marking it used by this paint.
     pub fn get(&mut self, key: &K) -> Option<V> {
         let i = self.entries.iter().position(|e| &e.key == key)?;
@@ -341,6 +374,9 @@ pub trait PageSource {
     const TEXT: bool = true;
     /// The settings key for its Fill/Fit choice (see [`Document::view_key`]).
     const VIEW_KEY: &'static str;
+    /// Draw a subtle 1px border + soft 2px drop shadow around pages in light themes even when
+    /// legacy overlays are active (PDF / Word exact print pages).
+    const PAPER_SHADOW: bool = false;
 
     /// Draws page `placed.index` at `placed.rect`, `scale` device pixels per page unit.
     fn draw_page(&mut self, f: &mut Frame, placed: &PlacedPage, scale: f64, window: Size, m: &dyn Measure);
@@ -373,6 +409,14 @@ impl<S: PageSource> PagedDocument<S> {
     pub fn source(&self) -> &S {
         &self.source
     }
+
+    pub fn source_mut(&mut self) -> &mut S {
+        &mut self.source
+    }
+
+    pub fn stack(&self) -> &PageStack {
+        &self.stack
+    }
 }
 
 impl<S: PageSource> Document for PagedDocument<S> {
@@ -390,6 +434,10 @@ impl<S: PageSource> Document for PagedDocument<S> {
 
     fn view_key(&self) -> Option<&'static str> {
         Some(S::VIEW_KEY)
+    }
+
+    fn page_count(&self) -> Option<usize> {
+        Some(self.stack.len())
     }
 
     fn page_at(&self, vp: &Viewport) -> Option<usize> {
@@ -422,7 +470,21 @@ impl<S: PageSource> Document for PagedDocument<S> {
             self.source.visible_changed(shown.clone());
             self.shown = shown;
         }
+        let ui = theme::ui_colors();
+        let draw_paper_frame = !ui.dark && (S::PAPER_SHADOW || !SHOW_LABEL.with(Cell::get));
+        let ui_vp = vp.zoomed(1.0);
+        let shadow_off = ui_vp.px(2).max(1);
+        let border_px = ui_vp.px(1).max(1);
         for placed in &layout.visible {
+            if draw_paper_frame && placed.rect.w > 0 && placed.rect.h > 0 {
+                let r = placed.rect;
+                // Subtle 2px drop shadow + crisp 1px border so white paper pops off light surrounds.
+                f.fill(Rect::new(r.x + shadow_off, r.y + shadow_off, r.w, r.h), ui.paper_shadow);
+                f.fill(
+                    Rect::new(r.x - border_px, r.y - border_px, r.w + 2 * border_px, r.h + 2 * border_px),
+                    ui.border_strong,
+                );
+            }
             self.source.draw_page(&mut f, placed, layout.scale, window, m);
         }
         self.source.end_frame();

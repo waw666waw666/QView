@@ -18,7 +18,10 @@ use std::{
     collections::HashMap,
     io::BufReader,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
 };
 
 use calamine::{
@@ -28,7 +31,7 @@ use calamine::{
 use super::grid::{self, Axis, CellStyle, CondLook, GridCell, GridSource, Merge, Run, VAlign};
 use super::later::{Answer, Later};
 use super::show_all::{self, AllCost};
-use super::{theme, Align, Host, Color, Document, Format, Frame, Measure, OpenContext, Selectable, Viewport};
+use super::{theme, Align, Bitmap, Color, Document, Format, Frame, Host, Item, Measure, OpenContext, Rect, SearchHit, Selectable, Viewport};
 use numfmt::NumFmt;
 use xlsx_formats::Xf;
 
@@ -38,6 +41,24 @@ pub const EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xlsb", "xls", "ods"];
 pub use numfmt::set_date_locale;
 
 pub const FORMAT: Format = Format { name: "sheet", extensions: EXTENSIONS, folders: false, open };
+
+/// Maximum `Ctrl+F` cell hits collected per sheet.
+const MAX_SEARCH_HITS: usize = 1_000;
+
+fn sheet_hl_bitmap(active: bool) -> Arc<Bitmap> {
+    let bgrx = if active {
+        // Vivid translucent amber (#FF9800 @ alpha 120), premultiplied BGRA.
+        vec![0, 71, 120, 120]
+    } else {
+        // Soft translucent yellow (#FFE650 @ alpha 88), premultiplied BGRA.
+        vec![28, 79, 88, 88]
+    };
+    Arc::new(Bitmap { alpha: true, width: 1, height: 1, bgrx })
+}
+
+fn luma(c: Color) -> f32 {
+    (0.299 * c.r as f32 + 0.587 * c.g as f32 + 0.114 * c.b as f32) / 255.0
+}
 
 pub struct SheetDocument {
     path: PathBuf,
@@ -51,6 +72,15 @@ pub struct SheetDocument {
     /// Offers "Show all" when the row cap cuts a sheet short (not inside an email, and not
     /// once it has been chosen).
     offers_all: bool,
+    /// Active `Ctrl+F` query (lowercased, trimmed).
+    search_query: String,
+    /// Matching `(row, col)` coordinates in row-major order.
+    search_hits: Vec<(usize, usize)>,
+    /// Active match index in `search_hits`.
+    search_active: Option<usize>,
+    /// Shared 1x1 translucent highlight bitmaps for inactive / active cell matches.
+    hl_match: Arc<Bitmap>,
+    hl_active: Arc<Bitmap>,
 }
 
 /// Rows read before the first paint: a few screens, so a big sheet shows straight away.
@@ -144,6 +174,9 @@ struct Cells {
     declared_rows: Option<usize>,
     /// [`row_bytes`](Self::row_bytes), worked out once.
     row_bytes: std::cell::OnceCell<u64>,
+    /// True while a styled sheet is painted on dark harmonized paper, so cells with explicit
+    /// light background fills preserve dark readable text.
+    dark_sheet: bool,
 }
 
 impl Cells {
@@ -221,12 +254,25 @@ impl GridSource for Cells {
     }
     fn cell(&mut self, row: usize, col: usize) -> Option<GridCell<'_>> {
         let c = self.rows.get(row)?.get(col)?.as_ref()?;
+        let mut color = c.color;
+        if self.dark_sheet && color.is_none() {
+            let fill = self
+                .cond(row, col)
+                .and_then(|k| k.fill)
+                .or_else(|| self.style(row, col).and_then(|s| s.fill));
+            if let Some(bg) = fill {
+                let font_color = self.style(row, col).and_then(|s| s.font).and_then(|f| f.color);
+                if font_color.is_none_or(|fc| fc == Color::BLACK) && luma(bg) > 0.55 {
+                    color = Some(Color::hex(0x1B1D20));
+                }
+            }
+        }
         Some(GridCell {
             text: &c.text,
             align: c.align(),
             valign: c.valign(),
             wrap: c.bits & WRAP != 0,
-            color: c.color,
+            color,
             indent: c.indent,
             angle: c.angle,
             shrink: c.bits & SHRINK != 0,
@@ -317,6 +363,11 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
         cells,
         bg: ctx.host,
         offers_all: !ctx.show_all && ctx.embedded_rows.is_none(),
+        search_query: String::new(),
+        search_hits: Vec::new(),
+        search_active: None,
+        hl_match: sheet_hl_bitmap(false),
+        hl_active: sheet_hl_bitmap(true),
     }))
 }
 
@@ -576,6 +627,11 @@ impl Book {
             cells,
             bg: self.bg,
             offers_all: false,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_active: None,
+            hl_match: sheet_hl_bitmap(false),
+            hl_active: sheet_hl_bitmap(true),
         })
     }
 }
@@ -699,6 +755,35 @@ fn default_datetime(dt: &ExcelDateTime) -> String {
     NumFmt::parse(&code).format(v, date1904)
 }
 
+impl SheetDocument {
+    fn rebuild_search_hits(&mut self) {
+        self.search_hits.clear();
+        if self.search_query.is_empty() {
+            return;
+        }
+        let row_axis = self.cells.row_axis().clone();
+        let col_axis = self.cells.col_axis().clone();
+        for (r, row) in self.cells.rows.iter().enumerate() {
+            if row_axis.is_hidden(r) {
+                continue;
+            }
+            for (c, cell) in row.iter().enumerate() {
+                if col_axis.is_hidden(c) {
+                    continue;
+                }
+                if let Some(ct) = cell {
+                    if ct.text.to_lowercase().contains(&self.search_query) {
+                        self.search_hits.push((r, c));
+                        if self.search_hits.len() >= MAX_SEARCH_HITS {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Document for SheetDocument {
     fn selectable(&mut self) -> Selectable<'_> {
         Selectable::Cells(&mut self.cells)
@@ -707,7 +792,6 @@ impl Document for SheetDocument {
     fn kind(&self) -> &'static str {
         "sheet"
     }
-
 
     fn tabs(&self) -> Vec<String> {
         self.sheets.clone()
@@ -744,9 +828,71 @@ impl Document for SheetDocument {
             Ok((_, cells)) => {
                 self.cells = cells;
                 self.active = index;
+                self.search_active = None;
+                self.rebuild_search_hits();
                 true
             }
             Err(_) => false,
+        }
+    }
+
+    fn clickable_at(&mut self, _vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32) -> bool {
+        super::tabs::hit_overflow(x, y).is_some()
+    }
+
+    fn click(&mut self, vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
+        super::tabs::click_overflow(x, y).then_some(*vp)
+    }
+
+    fn search(&mut self, query: &str, vp: &Viewport, _measure: &dyn Measure) -> Vec<SearchHit> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            self.search_query.clear();
+            self.search_hits.clear();
+            self.search_active = None;
+            return Vec::new();
+        }
+        if self.cells.rest.is_some() {
+            self.cells.take_rest(true);
+        }
+        if needle != self.search_query {
+            self.search_query = needle;
+            self.rebuild_search_hits();
+        }
+        let base_vp = vp.scrolled(0, 0);
+        let hdr_h = grid::row_height(vp);
+        let top_pad = vp.px(60);
+        let frozen_rows = self.cells.frozen.0;
+        self.search_hits
+            .iter()
+            .map(|&(r, c)| {
+                let y = if r < frozen_rows {
+                    0
+                } else {
+                    let cell_r = grid::cell_rect(&self.cells, &base_vp, r, c);
+                    (cell_r.y - hdr_h - top_pad).max(0)
+                };
+                SearchHit {
+                    y,
+                    page: None,
+                    label: Some(format!("{}{}", grid::col_name(c), r + 1)),
+                }
+            })
+            .collect()
+    }
+
+    fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            self.search_query.clear();
+            self.search_hits.clear();
+            self.search_active = None;
+        } else {
+            if needle != self.search_query {
+                self.search_query = needle;
+                self.rebuild_search_hits();
+            }
+            self.search_active = active;
         }
     }
 
@@ -756,9 +902,73 @@ impl Document for SheetDocument {
             let reach = grid::hit(&self.cells, vp, 0, vp.height * 2).0.unwrap_or(0);
             self.cells.take_rest(reach >= self.cells.rows.len());
         }
-        // A sheet with no colours of its own is plain content; a styled one keeps its paper.
-        let pal = theme::palette_for(self.cells.plain());
-        grid::view(&mut self.cells, vp, m, &pal)
+        let theme_pal = theme::palette();
+        // Plain sheets follow the theme; styled sheets harmonize unstyled paper on tinted light
+        // themes (LightPaper/LightCool) and in modern dark chrome while preserving explicit fills.
+        let pal = if self.cells.plain() {
+            theme_pal
+        } else if !theme_pal.dark && theme_pal.paper != Color::WHITE {
+            theme::Palette {
+                paper: theme_pal.paper,
+                header: theme_pal.header,
+                grid: theme_pal.grid,
+                text: theme_pal.text,
+                accent: theme_pal.accent,
+                ..theme::Palette::LIGHT
+            }
+        } else if theme_pal.dark && !super::page_stack::legacy_chrome() {
+            theme_pal
+        } else {
+            theme::Palette::LIGHT
+        };
+        self.cells.dark_sheet = pal.dark && !self.cells.plain();
+        // Reserve subtle right padding in modern chrome so the 6px vertical scrollbar never touches
+        // right-aligned cell text.
+        let sb_pad = if !super::page_stack::legacy_chrome() && !vp.text_only && vp.width > vp.px(80) {
+            vp.px(10)
+        } else {
+            0
+        };
+        let grid_vp = if sb_pad > 0 { Viewport { width: vp.width - sb_pad, ..*vp } } else { *vp };
+        let mut f = grid::view(&mut self.cells, &grid_vp, m, &pal);
+        if sb_pad > 0 {
+            let inner_w = grid_vp.width;
+            let hdr_h = grid::row_height(vp);
+            f.fill(Rect::new(inner_w, 0, sb_pad, hdr_h), pal.header);
+            f.fill(Rect::new(inner_w, hdr_h, sb_pad, (vp.height - hdr_h).max(0)), pal.paper);
+            f.extent.width = f.extent.width.saturating_add(sb_pad);
+        }
+        if !vp.text_only && !self.search_hits.is_empty() {
+            let hdr_h = grid::row_height(vp);
+            let hdr_w = vp.px(44);
+            let max_x = grid_vp.width;
+            let max_y = vp.height;
+            let border_c = theme::ui_colors().accent;
+            let bw = vp.px(2).max(1);
+            for (idx, &(r, c)) in self.search_hits.iter().enumerate() {
+                let rect = grid::cell_rect(&self.cells, &grid_vp, r, c);
+                let x0 = rect.x.max(hdr_w);
+                let y0 = rect.y.max(hdr_h);
+                let x1 = rect.right().min(max_x);
+                let y1 = rect.bottom().min(max_y);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let vis = Rect::new(x0, y0, x1 - x0, y1 - y0);
+                let is_active = self.search_active == Some(idx);
+                f.items.push(Item::Bitmap {
+                    rect: vis,
+                    bitmap: if is_active { self.hl_active.clone() } else { self.hl_match.clone() },
+                });
+                if is_active {
+                    f.fill(Rect::new(vis.x, vis.y, vis.w, bw), border_c);
+                    f.fill(Rect::new(vis.x, vis.bottom() - bw, vis.w, bw), border_c);
+                    f.fill(Rect::new(vis.x, vis.y, bw, vis.h), border_c);
+                    f.fill(Rect::new(vis.right() - bw, vis.y, bw, vis.h), border_c);
+                }
+            }
+        }
+        f
     }
 }
 

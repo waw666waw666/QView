@@ -13,12 +13,14 @@
 //!   unpinned, pin refused) and posts them to the same inbox.
 
 use std::{
+    collections::HashMap,
+    fs::File,
     os::windows::{ffi::OsStrExt, io::IntoRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering},
-        mpsc, OnceLock,
+        mpsc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -30,7 +32,8 @@ use qlite::handover::{How, SHOW_PATH};
 use super::container::Delivered;
 use qlite::launch::{self, Kind, Launch, Plan, Reason, Security};
 use qlite::handover::{
-    ViewerExit, HELPER_WINDOW_CLASS, PREVIEW_KEY_CHANGED, RAISE_IF_SHOWING, THEME, UI_SETTINGS_CHANGED, VIEW, VIEWER_MUTEX,
+    default_app_reply, ViewerExit, ViewerPathRequest, DEFAULT_APP_REPLY, HELPER_WINDOW_CLASS, PREVIEW_KEY_CHANGED,
+    RAISE_IF_SHOWING, THEME, UI_SETTINGS_CHANGED, VIEW, VIEWER_MUTEX,
 };
 use qlite::helper::intake::{self, Request};
 use qlite::helper::runtime::{Apply, Clock, Delivery, Inbox, Log, Logged, Runtime, Shell, Tray, ViewerProcess, Wake};
@@ -38,15 +41,16 @@ use qlite::file_managers::{spec, FileManager, Read};
 use qlite::helper::{hook_check, keep_from_app, Event, HookCheck, Key, Modifiers, PinCheck, SeenModifiers, Selection, TrayCommand, HELPER_MUTEX};
 use qlite::hotkey::Hotkey;
 use windows::{
-    core::{Interface, GUID, VARIANT},
+    core::{Interface, GUID, PCWSTR, PWSTR, VARIANT},
     Win32::{
         Foundation::{CloseHandle, BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM},
         System::{
             Com::*,
             LibraryLoader::GetModuleHandleW,
             Threading::{
-                CreateEventW, GetExitCodeProcess, OpenProcess, SetEvent, TerminateProcess, WaitForMultipleObjects,
-                WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+                CreateEventW, GetCurrentProcessId, GetExitCodeProcess, OpenProcess, SetEvent, TerminateProcess,
+                WaitForMultipleObjects, WaitForSingleObject, INFINITE, PROCESS_DUP_HANDLE,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
             },
         },
         UI::{Accessibility::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
@@ -148,22 +152,315 @@ fn look_up(url: String) -> bool {
     std::thread::Builder::new().name("look-up".into()).stack_size(256 << 10).spawn(move || super::update::open_url(&url)).is_ok()
 }
 
-/// Opens `path` in its default Windows application on a background thread so the keyboard
-/// hook thread never blocks.
-fn open_external(path: PathBuf) -> bool {
+/// Rate-limit cooldowns for shell actions initiated by Viewers.
+static LAST_OPEN_EXTERNAL: AtomicU64 = AtomicU64::new(0);
+static LAST_REVEAL_EXPLORER: AtomicU64 = AtomicU64::new(0);
+const SHELL_ACTION_GAP_MS: u64 = 500;
+
+/// Returns `true` if the action may proceed now, or `false` if still within cooldown.
+fn take_cooldown(slot: &AtomicU64, gap_ms: u64) -> bool {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = slot.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < gap_ms {
+        return false;
+    }
+    slot.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// Files and folders this Helper actually started or handed over to each live Viewer PID,
+/// used to authorize `OPEN_EXTERNAL` and `REVEAL_EXPLORER` requests and block arbitrary
+/// AppContainer / low-integrity path or UNC NTLM probes.
+struct TrackedViewer {
+    pid: u32,
+    /// `PROCESS_SYNCHRONIZE` handle so Windows cannot reuse `pid` while tracked.
+    process: isize,
+    paths: Vec<PathBuf>,
+}
+
+impl TrackedViewer {
+    fn alive(&self) -> bool {
+        unsafe { WaitForSingleObject(HANDLE(self.process as *mut _), 0) != WAIT_OBJECT_0 }
+    }
+
+    fn close(&self) {
+        if self.process != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.process as *mut _));
+            }
+        }
+    }
+}
+
+static SHOWN_TO_VIEWER: Mutex<Vec<TrackedViewer>> = Mutex::new(Vec::new());
+const MAX_TRACKED_VIEWERS: usize = 16;
+const MAX_SHOWN_PER_VIEWER: usize = 8;
+
+fn note_viewer_shown(pid: u32, path: &Path) {
+    if pid == 0 {
+        return;
+    }
+    let mut table = SHOWN_TO_VIEWER.lock().unwrap_or_else(|e| e.into_inner());
+    table.retain(|v| {
+        let keep = v.alive();
+        if !keep {
+            v.close();
+        }
+        keep
+    });
+    if let Some(entry) = table.iter_mut().find(|v| v.pid == pid) {
+        entry.paths.retain(|p| !qlite::handover::same_file(p, path));
+        if entry.paths.len() >= MAX_SHOWN_PER_VIEWER {
+            entry.paths.remove(0);
+        }
+        entry.paths.push(path.to_path_buf());
+        return;
+    }
+    let Ok(h) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+        return;
+    };
+    if table.len() >= MAX_TRACKED_VIEWERS {
+        table.remove(0).close();
+    }
+    table.push(TrackedViewer { pid, process: h.0 as isize, paths: vec![path.to_path_buf()] });
+}
+
+fn viewer_shown_paths(pid: u32) -> Vec<PathBuf> {
+    let table = SHOWN_TO_VIEWER.lock().unwrap_or_else(|e| e.into_inner());
+    table
+        .iter()
+        .find(|v| v.pid == pid && v.alive())
+        .map(|v| v.paths.clone())
+        .unwrap_or_default()
+}
+
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Case-insensitive path prefix containment check (true when `path` equals or lies inside `base`).
+fn path_under_ci(path: &Path, base: &Path) -> bool {
+    let p_norm = strip_verbatim(path);
+    let b_norm = strip_verbatim(base);
+    let mut p_it = p_norm.components();
+    let mut any = false;
+    for b_comp in b_norm.components() {
+        let Some(p_comp) = p_it.next() else {
+            return false;
+        };
+        if p_comp.as_os_str().to_string_lossy().to_lowercase()
+            != b_comp.as_os_str().to_string_lossy().to_lowercase()
+        {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// Fast lexical check (zero disk/network I/O; safe on the keyboard hook thread) for files
+/// inside AppContainer `AC\Temp` or `LocalLow` writable directories.
+fn in_untrusted_temp_lexical(path: &Path) -> bool {
+    if let Some(ac_temp) = super::container::temp_folder() {
+        if path_under_ci(path, &ac_temp) {
+            return true;
+        }
+    }
+    if let Some(low) = super::low_dir() {
+        if path_under_ci(path, &low) {
+            return true;
+        }
+        if let Some(local_low) = low.parent() {
+            if path_under_ci(path, local_low) {
+                return true;
+            }
+        }
+    }
+    let norm = strip_verbatim(path);
+    let comps: Vec<String> = norm
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    comps.windows(2).any(|w| {
+        (w[0] == "ac" && w[1] == "temp") || (w[0] == "appdata" && w[1] == "locallow")
+    })
+}
+
+/// Full untrusted-temp check (also compares against canonicalized `AC\Temp` / `LocalLow` roots;
+/// called on the background worker thread).
+fn in_untrusted_temp_full(path: &Path) -> bool {
+    if in_untrusted_temp_lexical(path) {
+        return true;
+    }
+    let roots = [
+        super::container::temp_folder(),
+        super::low_dir(),
+        super::low_dir().and_then(|d| d.parent().map(Path::to_path_buf)),
+    ];
+    for root in roots.into_iter().flatten() {
+        if let Ok(canon) = std::fs::canonicalize(&root) {
+            if path_under_ci(path, &canon) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct PreparedShellAction {
+    pid: u32,
+    path: PathBuf,
+    anchor_file: Option<File>,
+    is_contained: bool,
+}
+
+/// Synchronous caller & handle-duplication pre-check on `pin_window_proc` (pure kernel/memory
+/// operations, zero disk/network I/O). Duplicates any anchor handle before `SendMessageTimeoutW`
+/// returns so the Viewer can release its temporary clone immediately without racing the worker.
+fn prepare_shell_action(req: &ViewerPathRequest, is_external_open: bool) -> Option<PreparedShellAction> {
+    if is_external_open && (intake::is_blocked_external_ext(&req.path) || in_untrusted_temp_lexical(&req.path)) {
+        return None;
+    }
+    let target_hwnd = HWND(req.hwnd as *mut _);
+    if req.pid == unsafe { GetCurrentProcessId() } {
+        return None;
+    }
+    if win_instance::our_preview_pid(target_hwnd, Some(req.pid)).is_none() {
+        return None;
+    }
+    unsafe {
+        let Ok(viewer) = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, false, req.pid) else {
+            return None;
+        };
+        struct HandleGuard(HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+        let _guard = HandleGuard(viewer);
+        if !win_instance::same_exe(viewer) {
+            return None;
+        }
+        let is_contained = super::container::is_contained_process(viewer);
+        if is_contained && req.anchor == 0 {
+            return None;
+        }
+        let anchor_file = if is_contained || req.anchor != 0 {
+            Some(super::container::dup_anchor_handle(viewer, req.anchor)?)
+        } else {
+            None
+        };
+        Some(PreparedShellAction { pid: req.pid, path: req.path.clone(), anchor_file, is_contained })
+    }
+}
+
+/// True if `path` matches or lies under one of the paths this Helper explicitly handed to
+/// `pid` (or recorded in `GIVEN_BY_US`).
+fn authorized_by_helper_history(pid: u32, path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    if super::container::given_by_us(&text) {
+        return true;
+    }
+    viewer_shown_paths(pid).iter().any(|shown| {
+        qlite::helper::grant::same(&shown.to_string_lossy(), &text)
+            || qlite::helper::grant::child_under_dir(&shown.to_string_lossy(), &text).is_some()
+            || path_under_ci(path, shown)
+    })
+}
+
+/// Runs on the background thread: verifies anchor/shown-path authorization, reparse-point safety,
+/// UNC trust, and (for `OPEN_EXTERNAL`) blocked extension & untrusted-temp checks on the resolved
+/// canonical path. Returns the safe plain path to act on, or `None` to refuse.
+fn verify_shell_action(action: PreparedShellAction, is_external_open: bool) -> Option<PathBuf> {
+    let canonical = if action.is_contained {
+        let af = action.anchor_file.as_ref()?;
+        let verified = super::container::verify_anchor_file(af, &action.path, true)?;
+        let anchor_real = super::container::anchor_final_path(af)?;
+        // Require the anchor (or target) to trace back to a file/folder this Helper handed
+        // over, blocking AppContainer-created files (e.g. AC\Temp) and unauthorized UNC paths.
+        if !authorized_by_helper_history(action.pid, &anchor_real)
+            && !authorized_by_helper_history(action.pid, &verified)
+            && !authorized_by_helper_history(action.pid, &action.path)
+        {
+            return None;
+        }
+        verified
+    } else if let Some(af) = action.anchor_file.as_ref() {
+        let verified = super::container::verify_anchor_file(af, &action.path, true)?;
+        let anchor_real = super::container::anchor_final_path(af)?;
+        if !authorized_by_helper_history(action.pid, &anchor_real)
+            && !authorized_by_helper_history(action.pid, &verified)
+            && !authorized_by_helper_history(action.pid, &action.path)
+        {
+            return None;
+        }
+        verified
+    } else {
+        // Non-AppContainer Viewer with no anchor handle: verify strictly against the Helper's
+        // own shown-path history (checking UNC host compatibility BEFORE touching the network).
+        let shown_list = viewer_shown_paths(action.pid);
+        shown_list
+            .iter()
+            .find_map(|shown| super::container::verify_plain_under(shown, &action.path, true))
+            .or_else(|| {
+                if super::container::given_by_us(&action.path.to_string_lossy()) {
+                    super::container::verify_plain_under(&action.path, &action.path, true)
+                } else {
+                    None
+                }
+            })?
+    };
+
+    if is_external_open {
+        if intake::is_blocked_external_ext(&canonical)
+            || in_untrusted_temp_full(&action.path)
+            || in_untrusted_temp_full(&canonical)
+        {
+            return None;
+        }
+    }
+    Some(canonical)
+}
+
+/// Opens `req.path` in its default Windows application on a background thread after verifying
+/// caller identity, anchor/shown-path authorization, extension safety, temp-dir blocks, UNC
+/// trust, and 500ms cooldown.
+fn open_external(req: ViewerPathRequest) -> bool {
+    let Some(prepared) = prepare_shell_action(&req, true) else {
+        return false;
+    };
+    // Rate-limit rapid triggers (silently deduplicate as handled, matching `look_up`).
+    if !take_cooldown(&LAST_OPEN_EXTERNAL, SHELL_ACTION_GAP_MS) {
+        return true;
+    }
     std::thread::Builder::new()
         .name("open-external".into())
         .stack_size(256 << 10)
         .spawn(move || {
-            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let Some(verified) = verify_shell_action(prepared, true) else {
+                return;
+            };
+            let wide: Vec<u16> = verified.as_os_str().encode_wide().chain(Some(0)).collect();
             unsafe {
                 let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
                 let _ = ShellExecuteW(
                     None,
                     windows::core::w!("open"),
-                    windows::core::PCWSTR(wide.as_ptr()),
-                    windows::core::PCWSTR::null(),
-                    windows::core::PCWSTR::null(),
+                    PCWSTR(wide.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
                     SW_SHOWNORMAL,
                 );
                 if com_ok {
@@ -174,13 +471,22 @@ fn open_external(path: PathBuf) -> bool {
         .is_ok()
 }
 
-/// Opens Windows Explorer selecting `path` using the full `%SystemRoot%\explorer.exe` path
-/// on a background thread so the hook thread stays non-blocking.
-fn reveal_explorer(path: PathBuf) -> bool {
+/// Opens Windows Explorer selecting `req.path` using `%SystemRoot%\explorer.exe` on a background
+/// thread after verifying caller identity, anchor/shown-path authorization, and UNC trust.
+fn reveal_explorer(req: ViewerPathRequest) -> bool {
+    let Some(prepared) = prepare_shell_action(&req, false) else {
+        return false;
+    };
+    if !take_cooldown(&LAST_REVEAL_EXPLORER, SHELL_ACTION_GAP_MS) {
+        return true;
+    }
     std::thread::Builder::new()
         .name("reveal-explorer".into())
         .spawn(move || {
-            let text = path.to_string_lossy();
+            let Some(verified) = verify_shell_action(prepared, false) else {
+                return;
+            };
+            let text = verified.to_string_lossy();
             if text.contains('"') {
                 return;
             }
@@ -192,6 +498,86 @@ fn reveal_explorer(path: PathBuf) -> bool {
             let _ = cmd.spawn();
         })
         .is_ok()
+}
+
+/// Queues an asynchronous friendly default-app lookup (`AssocQueryStringW`) on a single
+/// persistent background thread, replying to `viewer_hwnd` via [`DEFAULT_APP_REPLY`].
+fn query_default_app(viewer_hwnd: isize, ext: String) -> bool {
+    static TX: OnceLock<mpsc::SyncSender<(isize, String)>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(isize, String)>(8);
+        let _ = std::thread::Builder::new()
+            .name("default-app-query".into())
+            .stack_size(128 << 10)
+            .spawn(move || default_app_worker(rx));
+        tx
+    });
+    tx.try_send((viewer_hwnd, ext)).is_ok()
+}
+
+fn default_app_worker(rx: mpsc::Receiver<(isize, String)>) {
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    let mut cache: HashMap<String, (String, Instant)> = HashMap::new();
+    const CACHE_TTL: Duration = Duration::from_secs(60);
+    const CACHE_CAP: usize = 128;
+
+    while let Ok((raw_hwnd, ext)) = rx.recv() {
+        let target = HWND(raw_hwnd as *mut _);
+        if win_instance::our_preview_pid(target, None).is_none() {
+            continue;
+        }
+        let now = Instant::now();
+        let app_name = match cache.get(&ext) {
+            Some((name, at)) if now.saturating_duration_since(*at) < CACHE_TTL => name.clone(),
+            _ => {
+                let name = friendly_app_name(&ext);
+                if cache.len() >= CACHE_CAP {
+                    cache.clear();
+                }
+                cache.insert(ext.clone(), (name.clone(), now));
+                name
+            }
+        };
+        let payload = default_app_reply(&ext, &app_name);
+        let _ = win_instance::send(target, DEFAULT_APP_REPLY, Some(Path::new(&payload)));
+    }
+
+    if com_ok {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn friendly_app_name(ext: &str) -> String {
+    let dot_ext = format!(".{ext}");
+    let assoc: Vec<u16> = dot_ext.encode_utf16().chain(Some(0)).collect();
+    let mut len = 0u32;
+    unsafe {
+        let hr = AssocQueryStringW(
+            ASSOCF_INIT_IGNOREUNKNOWN,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            PCWSTR(assoc.as_ptr()),
+            PCWSTR::null(),
+            PWSTR::null(),
+            &mut len,
+        );
+        if hr.is_err() || len <= 1 || len > 512 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize];
+        let hr = AssocQueryStringW(
+            ASSOCF_INIT_IGNOREUNKNOWN,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            PCWSTR(assoc.as_ptr()),
+            PCWSTR::null(),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        if hr.is_err() {
+            return String::new();
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end]).trim().to_string()
+    }
 }
 
 /// Posts an event to the worker thread. Cheap enough for the hook: a channel send and one
@@ -282,6 +668,7 @@ pub fn run() {
     let _ = INBOX_EVENT.set(inbox_event.0 as isize);
     // The staging folders' spellings, worked out here once so the hook thread never does it.
     let _ = super::copy_out::plausible_roots();
+    let _ = super::low_dir();
     let (tx, rx) = mpsc::channel::<Event>();
     let _ = TX.set(tx);
     // The icon exists before the worker starts, so even a notice at start has somewhere to go.
@@ -429,6 +816,28 @@ extern "system" fn pin_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         return LRESULT(0);
     }
     if msg == WM_COPYDATA {
+        // Handle raw CF_DIB clipboard image copy from verified Viewers before UTF-16 decoding.
+        if lparam.0 != 0 {
+            let cds = unsafe { &*(lparam.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT) };
+            if cds.dwData == qlite::handover::COPY_IMAGE {
+                let ok = if !cds.lpData.is_null() && cds.cbData >= 40 && cds.cbData <= 16 * 1024 * 1024 {
+                    let sender = HWND(wparam.0 as *mut _);
+                    let mut sender_pid = 0u32;
+                    unsafe {
+                        let _ = GetWindowThreadProcessId(sender, Some(&mut sender_pid));
+                    }
+                    if sender_pid != 0 && win_instance::our_preview_pid(sender, Some(sender_pid)).is_some() {
+                        let bytes = unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
+                        super::viewer::clipboard_dib(hwnd, bytes)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                return LRESULT(ok as isize);
+            }
+        }
         // A sandboxed Viewer, or anything else at low integrity, may have sent it: the inbox
         // decides what it may cause (`qlite::helper::intake`).
         let Some((tag, data)) = (unsafe { win_instance::received(lparam) }) else { return LRESULT(0) };
@@ -460,14 +869,16 @@ extern "system" fn pin_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             // Copy text from a Viewer in an AppContainer.
             Some(Request::CopyText(text)) => super::viewer::clipboard(hwnd, &text),
-            // Open file in default application or reveal in Explorer (off the hook thread).
-            Some(Request::OpenExternal(path)) => open_external(path),
-            Some(Request::RevealExplorer(path)) => reveal_explorer(path),
+            // Open file in default application or reveal in Explorer (verified caller/anchor, off the hook thread).
+            Some(Request::OpenExternal(req)) => open_external(req),
+            Some(Request::RevealExplorer(req)) => reveal_explorer(req),
             // Open QView Settings & Layout Customizer window via worker's open_settings().
             Some(Request::OpenSettings) => {
                 post(Event::Tray(TrayCommand::OpenSettings));
                 true
             }
+            // Asynchronous friendly default-app lookup for Viewer Open-button tooltips.
+            Some(Request::QueryDefaultApp { hwnd: viewer_hwnd, ext }) => query_default_app(viewer_hwnd, ext),
             Some(Request::SpawnDecoder(_) | Request::File(_) | Request::WordPdf(_)) | None => false,
         };
         return LRESULT(handled as isize);
@@ -830,6 +1241,7 @@ impl ViewerProcess for Win32 {
                 super::container::dismiss_asks(pid);
                 // Copies out of an archive carry the mark of the file handed here.
                 super::copy_out::note_shown(pid, path);
+                note_viewer_shown(pid, path);
                 self.watch_window(hwnd);
                 Delivery::Delivered
             }
@@ -872,6 +1284,7 @@ impl ViewerProcess for Win32 {
                         super::container::note_started();
                     }
                     super::copy_out::note_shown(pid, path);
+                    note_viewer_shown(pid, path);
                     self.watch(pid, process, p.kind);
                     return;
                 }
@@ -978,6 +1391,17 @@ impl Tray for Win32 {
             let edits = qlite::settings::unlocked(change.edits(), &super::locked_keys());
             let _ = super::settings_save::locked(|| qlite::settings::save_edits(&path, &edits));
         }
+        if let qlite::settings::Change::Scheme(s) = *change {
+            let choice = if s.is_dark() { Choice::Dark } else { Choice::Light };
+            tray::set_theme(choice);
+            if let Some(path) = qlite::settings::default_path() {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    for hwnd in open_previews() {
+                        win_instance::send(hwnd, qlite::handover::UI_SETTINGS_CHANGED, Some(std::path::Path::new(&text)));
+                    }
+                }
+            }
+        }
     }
     fn push_view(&mut self, key: &'static str, mode: qlite::documents::ViewMode) {
         let Some(data) = qlite::handover::save_message(&qlite::settings::Change::View(key, mode)) else { return };
@@ -991,8 +1415,28 @@ impl Tray for Win32 {
         if super::locked_keys().contains(&("view", "theme")) {
             return;
         }
-        self.save_setting(&qlite::settings::Change::Theme(choice));
+        match choice {
+            Choice::Light | Choice::Dark => {
+                let current = super::load_settings().settings.ui.scheme;
+                let target = match choice {
+                    Choice::Light => if current.is_dark() { qlite::settings::ColorScheme::LightClassic } else { current },
+                    Choice::Dark => if current.is_dark() { current } else { qlite::settings::ColorScheme::DarkGraphite },
+                    Choice::System => current,
+                };
+                self.save_setting(&qlite::settings::Change::Scheme(target));
+            }
+            Choice::System => {
+                self.save_setting(&qlite::settings::Change::Theme(choice));
+            }
+        }
         self.show_theme(choice);
+        if let Some(path) = qlite::settings::default_path() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                for hwnd in open_previews() {
+                    win_instance::send(hwnd, qlite::handover::UI_SETTINGS_CHANGED, Some(std::path::Path::new(&text)));
+                }
+            }
+        }
     }
     fn exit(&mut self) {
         tray::quit();

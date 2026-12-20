@@ -71,6 +71,16 @@ impl Source for Webp {
         }
     }
 
+    fn decode_alpha(&mut self, max: Size, _bg: Color) -> Result<Bitmap, String> {
+        let target = fit_within(self.size, max);
+        let all = Rect::new(0, 0, target.width, target.height);
+        let bgrx = match &self.full {
+            Some(full) => full.resample(target, all),
+            None => self.decode_full()?.resample(target, all),
+        };
+        Ok(Bitmap { alpha: true, width: target.width, height: target.height, bgrx })
+    }
+
     fn render_page(&mut self, index: usize, full: Size, src: Rect, bg: Color) -> Result<Bitmap, String> {
         if index != 0 {
             return Err("This image has one page".to_string());
@@ -80,6 +90,17 @@ impl Source for Webp {
         }
         let pixels = self.full.as_ref().expect("set above");
         Ok(composite(src.w, src.h, pixels.resample(full, src), bg))
+    }
+
+    fn render_page_alpha(&mut self, index: usize, full: Size, src: Rect, _bg: Color) -> Result<Bitmap, String> {
+        if index != 0 {
+            return Err("This image has one page".to_string());
+        }
+        if self.full.is_none() {
+            self.full = Some(self.decode_full()?);
+        }
+        let pixels = self.full.as_ref().expect("set above");
+        Ok(Bitmap { alpha: true, width: src.w, height: src.h, bgrx: pixels.resample(full, src) })
     }
 }
 
@@ -170,6 +191,11 @@ impl Pixels {
                 }
                 for c in 0..4 {
                     px[c] = sum[c].round().clamp(0.0, 255.0) as u8;
+                }
+                // Premultiplied BGRA invariant for GDI AlphaBlend: channels must never exceed alpha.
+                let a = px[3];
+                for c in 0..3 {
+                    px[c] = px[c].min(a);
                 }
             }
         }
@@ -299,5 +325,23 @@ mod tests {
     fn rejects_what_is_not_webp() {
         assert!(decode_bytes(b"RIFF\x04\0\0\0WEBPjunkjunkjunk", Size { width: 10, height: 10 }, Color::WHITE).is_err());
         assert!(decode_bytes(b"", Size { width: 10, height: 10 }, Color::WHITE).is_err());
+    }
+
+    #[test]
+    fn decode_alpha_keeps_premultiplied_transparency() {
+        let rgba = [255, 0, 0, 128, 0, 0, 0, 0];
+        let file = encoded(2, 1, &rgba, true);
+        let dir = std::env::temp_dir().join(format!("qlite-webp-alpha-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("alpha.webp");
+        std::fs::write(&path, &file).unwrap();
+        let mut w = Webp::open(&path).unwrap();
+        let b = w.decode_alpha(Size { width: 10, height: 10 }, Color::WHITE).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        assert!(b.alpha);
+        assert_eq!((b.width, b.height), (2, 1));
+        assert_eq!(&b.bgrx[0..4], &[0, 0, 128, 128]);
+        assert_eq!(&b.bgrx[4..8], &[0, 0, 0, 0]);
     }
 }

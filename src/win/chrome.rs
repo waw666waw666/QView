@@ -35,12 +35,21 @@ pub enum HitZone {
     SysBtn(usize),
     Brick(String),
     BackBtn,
+    Breadcrumb(usize),
     MoreBtn,
     SettingsBtn,
     MoreItem(usize),
+    ContextItem(usize),
     TocItem(usize),
     TocResizer,
     Scrollbar,
+    HScrollbar,
+    PagePill,
+    ZoomPill,
+    SearchInput,
+    SearchPrev,
+    SearchNext,
+    SearchClose,
 }
 
 /// Action returned by `ChromeState` mouse interactions for `viewer.rs` to execute.
@@ -50,12 +59,25 @@ pub enum ChromeAction {
     ToggleMaximize,
     Close,
     GoBack,
+    GoBackTo(usize),
     Brick(String),
     OpenSettings,
     JumpOutline(usize),
     ResizeToc(i32),
     ScrollToY(i32),
+    ScrollToX(i32),
     ToggleMoreMenu,
+    ResetZoom,
+    TogglePageJump,
+    FocusSearch,
+    SearchPrev,
+    SearchNext,
+    CloseSearch,
+    CopySelection,
+    CopyImage,
+    CopyFilePath,
+    OpenSearch,
+    ToggleWrap,
     None,
 }
 
@@ -75,10 +97,21 @@ pub struct ChromeContext<'a> {
     pub pinned: bool,
     pub maximized: bool,
     pub extent: Size,
+    pub scroll_x: i32,
     pub scroll_y: i32,
+    pub zoom: f32,
+    pub has_tabs: bool,
+    pub has_selection: bool,
+    pub in_archive_subview: bool,
     pub outline: &'a [OutlineItem],
     pub active_outline: Option<usize>,
     pub page_info: Option<(usize, usize)>,
+    pub page_jump_input: Option<&'a str>,
+    pub search_open: bool,
+    pub search_focused: bool,
+    pub search_select_all: bool,
+    pub search_query: &'a str,
+    pub search_match: Option<(usize, usize)>,
     pub docx_exact_mode: Option<bool>,
     pub docx_upgrading: bool,
     pub md_filter_ai: Option<bool>,
@@ -110,6 +143,8 @@ pub struct ChromeState {
     toc_side: TocSide,
     scroll_dragging: bool,
     scroll_drag_offset: i32,
+    hscroll_dragging: bool,
+    hscroll_drag_offset: i32,
     hover_top: bool,
     hover_bottom: bool,
     img_auto_hide: bool,
@@ -120,6 +155,7 @@ pub struct ChromeState {
     tooltip_ready: bool,
     toast: Option<String>,
     flash_until_ticks: u32,
+    context_menu_pos: Option<(i32, i32)>,
     // Cached hit rectangles refreshed on every `build(...)` pass.
     doc_rect: Rect,
     topbar_rect: Rect,
@@ -129,12 +165,24 @@ pub struct ChromeState {
     toc_resizer_rect: Rect,
     scrollbar_track: Rect,
     scrollbar_thumb: Rect,
+    hscrollbar_track: Rect,
+    hscrollbar_thumb: Rect,
+    page_pill_rect: Rect,
+    zoom_pill_rect: Rect,
+    search_rect: Option<Rect>,
+    search_input_rect: Rect,
+    search_prev_rect: Rect,
+    search_next_rect: Rect,
+    search_close_rect: Rect,
     buttons: Vec<(Rect, HitZone, String, String)>,
+    breadcrumb_hits: Vec<(Rect, usize)>,
     more_items: Vec<(Rect, ChromeAction)>,
-    toc_items: Vec<(Rect, usize)>,
+    context_menu_items: Vec<(Rect, ChromeAction, bool)>,
+    toc_items: Vec<(Rect, usize, Option<String>)>,
     sys_btns: [(Rect, ChromeAction); 3],
     settings_rect: Option<Rect>,
     more_popup_rect: Option<Rect>,
+    context_menu_rect: Option<Rect>,
 }
 
 impl ChromeState {
@@ -152,6 +200,8 @@ impl ChromeState {
             toc_side: TocSide::Left,
             scroll_dragging: false,
             scroll_drag_offset: 0,
+            hscroll_dragging: false,
+            hscroll_drag_offset: 0,
             hover_top: false,
             hover_bottom: false,
             img_auto_hide: false,
@@ -162,6 +212,7 @@ impl ChromeState {
             tooltip_ready: false,
             toast: None,
             flash_until_ticks: 0,
+            context_menu_pos: None,
             doc_rect: Rect::default(),
             topbar_rect: Rect::default(),
             rail_rect: None,
@@ -170,8 +221,19 @@ impl ChromeState {
             toc_resizer_rect: Rect::default(),
             scrollbar_track: Rect::default(),
             scrollbar_thumb: Rect::default(),
+            hscrollbar_track: Rect::default(),
+            hscrollbar_thumb: Rect::default(),
+            page_pill_rect: Rect::default(),
+            zoom_pill_rect: Rect::default(),
+            search_rect: None,
+            search_input_rect: Rect::default(),
+            search_prev_rect: Rect::default(),
+            search_next_rect: Rect::default(),
+            search_close_rect: Rect::default(),
             buttons: Vec::new(),
+            breadcrumb_hits: Vec::new(),
             more_items: Vec::new(),
+            context_menu_items: Vec::new(),
             toc_items: Vec::new(),
             sys_btns: [
                 (Rect::default(), ChromeAction::Minimize),
@@ -180,6 +242,7 @@ impl ChromeState {
             ],
             settings_rect: None,
             more_popup_rect: None,
+            context_menu_rect: None,
         }
     }
 
@@ -204,8 +267,53 @@ impl ChromeState {
         }
     }
 
+    pub fn open_context_menu(&mut self, x: i32, y: i32) {
+        self.more_open = false;
+        self.tooltip = None;
+        self.tooltip_ready = false;
+        self.pressed_hit = None;
+        self.context_menu_pos = Some((x, y));
+    }
+
+    pub fn is_context_menu_open(&self) -> bool {
+        self.context_menu_pos.is_some()
+    }
+
+    pub fn close_context_menu(&mut self) -> bool {
+        if self.context_menu_pos.take().is_some() {
+            self.context_menu_rect = None;
+            self.context_menu_items.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_over_search(&self, x: i32, y: i32) -> bool {
+        self.search_rect.is_some_and(|r| contains(r, x, y))
+    }
+
+    pub fn is_over_page_pill(&self, x: i32, y: i32) -> bool {
+        contains(self.page_pill_rect, x, y)
+    }
+
+    pub fn is_over_toc(&self, x: i32, y: i32) -> bool {
+        contains(self.toc_rect, x, y)
+    }
+
+    pub fn scroll_toc_pixels(&mut self, dy: i32) -> bool {
+        if self.toc_max_scroll > 0 && dy != 0 {
+            let next = (self.toc_scroll + dy).clamp(0, self.toc_max_scroll);
+            if next != self.toc_scroll {
+                self.toc_scroll = next;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn is_chrome_dragging(&self) -> bool {
-        self.toc_resizing || self.scroll_dragging
+        self.toc_resizing || self.scroll_dragging || self.hscroll_dragging
     }
 
     pub fn has_pressed(&self) -> bool {
@@ -213,11 +321,11 @@ impl ChromeState {
     }
 
     pub fn has_pending_tooltip(&self) -> bool {
-        self.tooltip.is_some() && !self.tooltip_ready && !self.more_open
+        self.tooltip.is_some() && !self.tooltip_ready && !self.more_open && self.context_menu_pos.is_none()
     }
 
     pub fn show_tooltip(&mut self) -> bool {
-        if self.tooltip.is_some() && !self.more_open && !self.is_chrome_dragging() {
+        if self.tooltip.is_some() && !self.more_open && self.context_menu_pos.is_none() && !self.is_chrome_dragging() {
             if !self.tooltip_ready {
                 self.tooltip_ready = true;
                 return true;
@@ -248,16 +356,21 @@ impl ChromeState {
     }
 
     /// Clears all transient UI overlays and per-document scroll state (toast, overflow menu,
-    /// hover, pending/visible tooltip, outline scroll, flash highlight) on file switch/reload/back.
+    /// context menu, hover, pending/visible tooltip, outline scroll, flash highlight) on file switch/reload/back.
     pub fn reset_transient(&mut self) {
         self.toast = None;
         self.more_open = false;
+        self.context_menu_pos = None;
+        self.context_menu_rect = None;
+        self.context_menu_items.clear();
         self.hover_hit = None;
         self.pressed_hit = None;
         self.tooltip = None;
         self.tooltip_ready = false;
         self.toc_scroll = 0;
         self.toc_max_scroll = 0;
+        self.scroll_dragging = false;
+        self.hscroll_dragging = false;
         self.flash_until_ticks = 0;
     }
 
@@ -341,7 +454,9 @@ impl ChromeState {
 
         // Clear cached interactive rects before rebuilding.
         self.buttons.clear();
+        self.breadcrumb_hits.clear();
         self.more_items.clear();
+        self.context_menu_items.clear();
         self.toc_items.clear();
         self.topbar_rect = Rect::default();
         self.rail_rect = None;
@@ -350,8 +465,18 @@ impl ChromeState {
         self.toc_resizer_rect = Rect::default();
         self.scrollbar_track = Rect::default();
         self.scrollbar_thumb = Rect::default();
+        self.hscrollbar_track = Rect::default();
+        self.hscrollbar_thumb = Rect::default();
+        self.page_pill_rect = Rect::default();
+        self.zoom_pill_rect = Rect::default();
+        self.search_rect = None;
+        self.search_input_rect = Rect::default();
+        self.search_prev_rect = Rect::default();
+        self.search_next_rect = Rect::default();
+        self.search_close_rect = Rect::default();
         self.settings_rect = None;
         self.more_popup_rect = None;
+        self.context_menu_rect = None;
         self.sys_btns = [
             (Rect::default(), ChromeAction::Minimize),
             (Rect::default(), ChromeAction::ToggleMaximize),
@@ -396,10 +521,16 @@ impl ChromeState {
             }
         }
 
-        // 2. 6px transparent-track rounded scrollbar along right edge of doc_rect.
-        if ctx.extent.height > doc_rect.h && doc_rect.h > px(28) && doc_rect.w > px(20) {
+        // 2. 6px transparent-track rounded vertical & horizontal scrollbars along doc_rect edges.
+        let tab_strip_h = if ctx.has_tabs { px(34).min(doc_rect.h) } else { 0 };
+        let content_h = (doc_rect.h - tab_strip_h).max(0);
+        let has_vscroll = ctx.extent.height > doc_rect.h && content_h > px(28) && doc_rect.w > px(20);
+        let has_hscroll = ctx.extent.width > doc_rect.w && doc_rect.w > px(40) && content_h > px(28);
+
+        if has_vscroll {
             let pad_v = px(4);
-            let track_h = (doc_rect.h - pad_v * 2).max(1);
+            let bottom_inset = if has_hscroll { px(14) } else { pad_v };
+            let track_h = (content_h - pad_v - bottom_inset).max(1);
             let track_y = doc_rect.y + pad_v;
             let hit_w = px(12);
             self.scrollbar_track = Rect::new(doc_rect.right() - hit_w, track_y, hit_w, track_h);
@@ -422,34 +553,122 @@ impl ChromeState {
             ui_icons::rounded_box(&mut frame, thumb_rect, bar_w as f32 * 0.5, Some(thumb_col), None);
         }
 
-        // 3. Subtle bottom-right page pill (`第 X / Y 页`) for paged docs.
+        if has_hscroll {
+            let pad_h = px(4);
+            let right_inset = if has_vscroll { px(14) } else { pad_h };
+            let track_w = (doc_rect.w - pad_h - right_inset).max(1);
+            let track_x = doc_rect.x + pad_h;
+            let hit_h = px(12);
+            let track_bottom = (doc_rect.bottom() - tab_strip_h).max(doc_rect.y + hit_h);
+            self.hscrollbar_track = Rect::new(track_x, track_bottom - hit_h, track_w, hit_h);
+
+            let max_scroll_x = (ctx.extent.width - doc_rect.w).max(1);
+            let thumb_w = ((doc_rect.w as f64 / ctx.extent.width as f64) * track_w as f64)
+                .round()
+                .clamp(px(28) as f64, track_w as f64) as i32;
+            let travel = (track_w - thumb_w).max(0);
+            let ratio = (ctx.scroll_x as f64 / max_scroll_x as f64).clamp(0.0, 1.0);
+            let thumb_x = track_x + (ratio * travel as f64).round() as i32;
+
+            let active = self.hscroll_dragging || self.hover_hit == Some(HitZone::HScrollbar);
+            let bar_h = if active { px(7) } else { px(6) }.max(4);
+            let thumb_y = track_bottom - bar_h - px(3);
+            let thumb_rect = Rect::new(thumb_x, thumb_y, thumb_w, bar_h);
+            self.hscrollbar_thumb = thumb_rect;
+
+            let thumb_col = if active { ui.scroll_thumb_hover } else { ui.scroll_thumb };
+            ui_icons::rounded_box(&mut frame, thumb_rect, bar_h as f32 * 0.5, Some(thumb_col), None);
+        }
+
+        // 3. Subtle bottom-right clickable page pill (`第 X / Y 页` / inline page-jump) and zoom badge pill (`125%`).
+        let hscroll_clear = if has_hscroll { px(12) } else { 0 };
+        let bottom_base = doc_rect.bottom() - tab_strip_h - hscroll_clear;
+        let pill_bottom_y = if ctx.ui_cfg.settings_pos == SettingsPos::BottomRight {
+            bottom_base - px(52)
+        } else {
+            bottom_base - px(14)
+        };
+        let mut next_pill_right = doc_rect.right() - px(16);
+
         if let Some((cur, total)) = ctx.page_info {
-            if total > 0 && doc_rect.w > px(120) && doc_rect.h > px(80) {
-                let text = format!("第 {cur} / {total} 页");
-                let st = TextStyle::sized(px(11)).colored(ui.text_2);
+            if total > 0 && doc_rect.w > px(120) && content_h > px(80) {
+                let jumping = ctx.page_jump_input.is_some();
+                let text = match ctx.page_jump_input {
+                    Some(buf) => format!("跳至: {buf}_ / {total}"),
+                    None => format!("第 {cur} / {total} 页"),
+                };
+                let hovered = self.hover_hit == Some(HitZone::PagePill);
+                let pressed = self.pressed_hit == Some(HitZone::PagePill);
+                let fg = if jumping || hovered || pressed { ui.text } else { ui.text_2 };
+                let st = TextStyle::sized(px(11)).colored(fg);
                 let tw = m.text_width(&text, &st);
                 let lh = m.line_height(&st);
                 let pill_w = tw + px(18);
                 let pill_h = (lh + px(8)).max(px(24));
-                let right_x = doc_rect.right() - px(16);
-                let bottom_y = if ctx.ui_cfg.settings_pos == SettingsPos::BottomRight {
-                    doc_rect.bottom() - px(52)
-                } else {
-                    doc_rect.bottom() - px(14)
-                };
-                let pill = Rect::new(right_x - pill_w, bottom_y - pill_h, pill_w, pill_h);
+                let pill = Rect::new(next_pill_right - pill_w, pill_bottom_y - pill_h, pill_w, pill_h);
                 if pill.x >= doc_rect.x + px(8) && pill.y >= doc_rect.y + px(8) {
+                    let fill = if pressed {
+                        ui.surface_press
+                    } else if hovered && !jumping {
+                        ui.surface_hover
+                    } else {
+                        ui.popover_bg
+                    };
+                    let border = if jumping {
+                        mix(ui.accent, ui.border_strong, 0.45)
+                    } else {
+                        ui.border_strong
+                    };
                     ui_icons::rounded_box(
                         &mut frame,
                         pill,
                         (pill_h as f32 * 0.5).min(px(12) as f32),
-                        Some(ui.popover_bg),
-                        Some((ui.border_strong, 1.0, Dash::Solid)),
+                        Some(fill),
+                        Some((border, 1.0, Dash::Solid)),
                     );
                     let ty = pill.y + (pill.h - lh) / 2;
                     frame.text(Rect::new(pill.x, ty, pill.w, lh), text, TextStyle { align: Align::Center, ..st });
+                    self.page_pill_rect = pill;
+                    next_pill_right = pill.x - px(8);
                 }
             }
+        }
+
+        if (ctx.zoom - 1.0).abs() > 0.01 && doc_rect.w > px(120) && content_h > px(80) {
+            let text = format!("{}%", (ctx.zoom * 100.0).round() as i32);
+            let hovered = self.hover_hit == Some(HitZone::ZoomPill);
+            let pressed = self.pressed_hit == Some(HitZone::ZoomPill);
+            let fg = if hovered || pressed { ui.text } else { ui.text_2 };
+            let st = TextStyle::sized(px(11)).colored(fg);
+            let tw = m.text_width(&text, &st);
+            let lh = m.line_height(&st);
+            let pill_w = tw + px(16);
+            let pill_h = (lh + px(8)).max(px(24));
+            let pill = Rect::new(next_pill_right - pill_w, pill_bottom_y - pill_h, pill_w, pill_h);
+            if pill.x >= doc_rect.x + px(8) && pill.y >= doc_rect.y + px(8) {
+                let fill = if pressed {
+                    ui.surface_press
+                } else if hovered {
+                    ui.surface_hover
+                } else {
+                    ui.popover_bg
+                };
+                ui_icons::rounded_box(
+                    &mut frame,
+                    pill,
+                    (pill_h as f32 * 0.5).min(px(12) as f32),
+                    Some(fill),
+                    Some((ui.border_strong, 1.0, Dash::Solid)),
+                );
+                let ty = pill.y + (pill.h - lh) / 2;
+                frame.text(Rect::new(pill.x, ty, pill.w, lh), text, TextStyle { align: Align::Center, ..st });
+                self.zoom_pill_rect = pill;
+            }
+        }
+
+        // 3b. Floating Ctrl+F Search Capsule at top-right of doc_rect.
+        if ctx.search_open {
+            self.draw_search_capsule(&mut frame, doc_rect, ctx, &ui, m);
         }
 
         // 4. LeftRail vertical bar (drawn before TOC so narrow-window overlay TOC layers cleanly above it).
@@ -513,7 +732,7 @@ impl ChromeState {
         }
 
         // 6. Floating BottomCenter dock (when `ToolbarPos::BottomCenter`).
-        if ctx.ui_cfg.toolbar_pos == ToolbarPos::BottomCenter && dock_visible && doc_rect.w > px(100) && doc_rect.h > px(70) {
+        if ctx.ui_cfg.toolbar_pos == ToolbarPos::BottomCenter && dock_visible && doc_rect.w > px(100) && content_h > px(70) {
             let btn_h = px(34);
             let gap = px(3);
             let pad_x = px(8);
@@ -523,7 +742,7 @@ impl ChromeState {
             let dock_w = (pad_x * 2 + bricks_total + sep_w + btn_h).min((doc_rect.w - px(24)).max(btn_h + pad_x * 2));
             let dock_h = px(44);
             let dock_x = (doc_rect.x + (doc_rect.w - dock_w) / 2).max(doc_rect.x + px(8));
-            let dock_y = (doc_rect.bottom() - dock_h - px(14)).max(doc_rect.y + px(8));
+            let dock_y = (bottom_base - dock_h - px(14)).max(doc_rect.y + px(8));
             let dock = Rect::new(dock_x, dock_y, dock_w, dock_h);
             self.dock_rect = Some(dock);
 
@@ -670,7 +889,7 @@ impl ChromeState {
                 } else if self.toc_rect.w > 0 && ctx.ui_cfg.toc_side == TocSide::Left {
                     (self.toc_rect.x + px(10), ctx.client_h - sbtn - px(10), true)
                 } else {
-                    (doc_rect.x + px(12), doc_rect.bottom() - sbtn - px(12), true)
+                    (doc_rect.x + px(12), bottom_base - sbtn - px(12), true)
                 };
                 if sx >= 0 && sy >= topbar_h {
                     self.draw_settings_button(&mut frame, Rect::new(sx, sy, sbtn, sbtn), floating, &ui);
@@ -679,7 +898,7 @@ impl ChromeState {
             SettingsPos::BottomRight => {
                 let sbtn = px(32);
                 let sx = doc_rect.right() - sbtn - px(16);
-                let sy = doc_rect.bottom() - sbtn - px(12);
+                let sy = bottom_base - sbtn - px(12);
                 if sx >= doc_rect.x && sy >= doc_rect.y {
                     self.draw_settings_button(&mut frame, Rect::new(sx, sy, sbtn, sbtn), true, &ui);
                 }
@@ -687,9 +906,14 @@ impl ChromeState {
             SettingsPos::TopRight => {}
         }
 
-        // 9. `···` Overflow Popup Menu (drawn above everything except tooltip/toast).
+        // 9. `···` Overflow Popup Menu (drawn above everything except context menu/tooltip/toast).
         if self.more_open && more_anchor.w > 0 {
             self.draw_more_popup(&mut frame, more_anchor, &overflow_bricks, is_image, ctx, &ui, m);
+        }
+
+        // 9b. Themed Right-Click Context Menu.
+        if let Some(pos) = self.context_menu_pos {
+            self.draw_context_menu(&mut frame, pos, is_image, ctx, &ui, m);
         }
 
         // 10. Top-center Toast pill.
@@ -698,7 +922,7 @@ impl ChromeState {
         }
 
         // 11. 220ms Custom Themed Tooltip (clamped strictly inside window bounds).
-        if self.tooltip_ready && !self.more_open && !self.is_chrome_dragging() {
+        if self.tooltip_ready && !self.more_open && self.context_menu_pos.is_none() && !self.is_chrome_dragging() {
             if let Some((title, key, anchor)) = &self.tooltip {
                 self.draw_tooltip(&mut frame, title, key, *anchor, &ui, m);
             }
@@ -715,16 +939,19 @@ impl ChromeState {
         frame
     }
 
-    /// True ONLY on empty topbar space (not over buttons, sys buttons, settings gear, or open popup),
+    /// True ONLY on empty topbar space (not over buttons, breadcrumbs, sys buttons, settings gear, or open popup),
     /// enabling native Win11 titlebar dragging, Aero Snap, and double-click maximize.
     pub fn is_caption_drag(&self, x: i32, y: i32) -> bool {
-        if self.more_open || !contains(self.topbar_rect, x, y) {
+        if self.more_open || self.context_menu_pos.is_some() || !contains(self.topbar_rect, x, y) {
             return false;
         }
         if self.sys_btns.iter().any(|(r, _)| contains(*r, x, y)) {
             return false;
         }
         if self.buttons.iter().any(|(r, _, _, _)| contains(*r, x, y)) {
+            return false;
+        }
+        if self.breadcrumb_hits.iter().any(|(r, _)| contains(*r, x, y)) {
             return false;
         }
         if self.settings_rect.is_some_and(|r| contains(r, x, y)) {
@@ -736,7 +963,13 @@ impl ChromeState {
     /// True if client point `(x, y)` lies over any chrome surface or interactive widget
     /// (preventing clicks from passing through to the underlying document).
     pub fn hit_chrome(&self, x: i32, y: i32) -> bool {
-        if self.more_open {
+        if self.more_open || self.context_menu_pos.is_some() {
+            return true;
+        }
+        if self.search_rect.is_some_and(|r| contains(r, x, y)) {
+            return true;
+        }
+        if contains(self.page_pill_rect, x, y) || contains(self.zoom_pill_rect, x, y) {
             return true;
         }
         if contains(self.toc_resizer_rect, x, y) {
@@ -760,6 +993,9 @@ impl ChromeState {
         if self.scrollbar_thumb.h > 0 && contains(self.scrollbar_track, x, y) {
             return true;
         }
+        if self.hscrollbar_thumb.w > 0 && contains(self.hscrollbar_track, x, y) {
+            return true;
+        }
         false
     }
 
@@ -769,8 +1005,14 @@ impl ChromeState {
         if self.toc_resizing || contains(self.toc_resizer_rect, x, y) {
             return Some(CursorKind::ResizeEW);
         }
-        if self.scroll_dragging {
+        if self.scroll_dragging || self.hscroll_dragging {
             return Some(CursorKind::Pointer);
+        }
+        if self.context_menu_pos.is_some() {
+            if self.context_menu_items.iter().any(|(r, _, enabled)| *enabled && contains(*r, x, y)) {
+                return Some(CursorKind::Pointer);
+            }
+            return Some(CursorKind::Default);
         }
         if self.more_open {
             if self.more_items.iter().any(|(r, _)| contains(*r, x, y)) {
@@ -778,10 +1020,24 @@ impl ChromeState {
             }
             return Some(CursorKind::Default);
         }
+        if self.search_rect.is_some_and(|r| contains(r, x, y)) {
+            if contains(self.search_close_rect, x, y)
+                || contains(self.search_prev_rect, x, y)
+                || contains(self.search_next_rect, x, y)
+                || contains(self.search_input_rect, x, y)
+            {
+                return Some(CursorKind::Pointer);
+            }
+            return Some(CursorKind::Default);
+        }
         if self.sys_btns.iter().any(|(r, _)| contains(*r, x, y))
             || self.buttons.iter().any(|(r, _, _, _)| contains(*r, x, y))
-            || self.toc_items.iter().any(|(r, _)| contains(*r, x, y))
+            || self.breadcrumb_hits.iter().any(|(r, _)| contains(*r, x, y))
+            || self.toc_items.iter().any(|(r, _, _)| contains(*r, x, y))
+            || contains(self.page_pill_rect, x, y)
+            || contains(self.zoom_pill_rect, x, y)
             || (self.scrollbar_thumb.h > 0 && contains(self.scrollbar_track, x, y))
+            || (self.hscrollbar_thumb.w > 0 && contains(self.hscrollbar_track, x, y))
         {
             return Some(CursorKind::Pointer);
         }
@@ -820,7 +1076,7 @@ impl ChromeState {
             self.hover_hit = new_hit;
             self.tooltip_ready = false;
             self.tooltip = new_tip;
-            start_tip = self.tooltip.is_some() && !self.more_open;
+            start_tip = self.tooltip.is_some() && !self.more_open && self.context_menu_pos.is_none();
             repaint = true;
         }
 
@@ -851,13 +1107,32 @@ impl ChromeState {
     }
 
     /// Handles left mouse press on chrome widgets. Strictly locked against dragging toolbar
-    /// buttons; only the 6px TOC resizer edge and 6px scrollbar initiate drags.
-    pub fn on_mouse_down(&mut self, x: i32, y: i32, extent_h: i32, _cur_scroll_y: i32) -> ChromeAction {
+    /// buttons; only the 6px TOC resizer edge and 6px vertical/horizontal scrollbars initiate drags.
+    pub fn on_mouse_down(&mut self, x: i32, y: i32, extent: Size, _cur_scroll_y: i32) -> ChromeAction {
         self.tooltip_ready = false;
         self.tooltip = None;
         self.pressed_hit = None;
 
-        // 1. Overflow popup takes absolute priority while open.
+        // 1. Right-click context menu takes absolute priority while open.
+        if self.context_menu_pos.is_some() {
+            for (r, act, enabled) in &self.context_menu_items {
+                if contains(*r, x, y) {
+                    if !*enabled {
+                        return ChromeAction::None;
+                    }
+                    let chosen = act.clone();
+                    self.context_menu_pos = None;
+                    return chosen;
+                }
+            }
+            if self.context_menu_rect.is_some_and(|r| contains(r, x, y)) {
+                return ChromeAction::None;
+            }
+            self.context_menu_pos = None;
+            return ChromeAction::None;
+        }
+
+        // 2. Overflow popup takes priority while open.
         if self.more_open {
             for (r, act) in &self.more_items {
                 if contains(*r, x, y) {
@@ -873,7 +1148,24 @@ impl ChromeState {
             return ChromeAction::None;
         }
 
-        // 2. 6px TOC resizer edge.
+        // 3. Floating Ctrl+F search capsule.
+        if self.search_rect.is_some_and(|r| contains(r, x, y)) {
+            if contains(self.search_close_rect, x, y) {
+                self.pressed_hit = Some(HitZone::SearchClose);
+                return ChromeAction::CloseSearch;
+            }
+            if contains(self.search_prev_rect, x, y) {
+                self.pressed_hit = Some(HitZone::SearchPrev);
+                return ChromeAction::SearchPrev;
+            }
+            if contains(self.search_next_rect, x, y) {
+                self.pressed_hit = Some(HitZone::SearchNext);
+                return ChromeAction::SearchNext;
+            }
+            return ChromeAction::FocusSearch;
+        }
+
+        // 4. 6px TOC resizer edge.
         if contains(self.toc_resizer_rect, x, y) {
             self.toc_resizing = true;
             self.toc_resize_start_x = x;
@@ -881,7 +1173,7 @@ impl ChromeState {
             return ChromeAction::None;
         }
 
-        // 3. Win11 system buttons.
+        // 5. Win11 system buttons.
         for (i, (r, act)) in self.sys_btns.iter().enumerate() {
             if contains(*r, x, y) {
                 self.pressed_hit = Some(HitZone::SysBtn(i));
@@ -889,7 +1181,7 @@ impl ChromeState {
             }
         }
 
-        // 4. Subview Back button, toolbar bricks, `···` overflow button, and Settings gear.
+        // 6. Subview Back button, toolbar bricks, `···` overflow button, and Settings gear.
         for (r, zone, _, _) in &self.buttons {
             if contains(*r, x, y) {
                 self.pressed_hit = Some(zone.clone());
@@ -906,7 +1198,25 @@ impl ChromeState {
             }
         }
 
-        // 5. 6px transparent-track scrollbar.
+        // 7. Clickable topbar breadcrumbs.
+        for (r, depth) in &self.breadcrumb_hits {
+            if contains(*r, x, y) {
+                self.pressed_hit = Some(HitZone::Breadcrumb(*depth));
+                return ChromeAction::GoBackTo(*depth);
+            }
+        }
+
+        // 8. Bottom-right page pill (inline jump) and zoom badge pill (reset 100%).
+        if contains(self.page_pill_rect, x, y) {
+            self.pressed_hit = Some(HitZone::PagePill);
+            return ChromeAction::TogglePageJump;
+        }
+        if contains(self.zoom_pill_rect, x, y) {
+            self.pressed_hit = Some(HitZone::ZoomPill);
+            return ChromeAction::ResetZoom;
+        }
+
+        // 9. 6px vertical scrollbar.
         if self.scrollbar_thumb.h > 0 && contains(self.scrollbar_track, x, y) {
             self.scroll_dragging = true;
             if contains(self.scrollbar_thumb, x, y) {
@@ -914,14 +1224,28 @@ impl ChromeState {
                 return ChromeAction::None;
             }
             self.scroll_drag_offset = self.scrollbar_thumb.h / 2;
-            if let Some(target_y) = self.scrollbar_y_for(y, extent_h) {
+            if let Some(target_y) = self.scrollbar_y_for(y, extent.height) {
                 return ChromeAction::ScrollToY(target_y);
             }
             return ChromeAction::None;
         }
 
-        // 6. Outline items.
-        for (r, idx) in &self.toc_items {
+        // 10. 6px horizontal scrollbar.
+        if self.hscrollbar_thumb.w > 0 && contains(self.hscrollbar_track, x, y) {
+            self.hscroll_dragging = true;
+            if contains(self.hscrollbar_thumb, x, y) {
+                self.hscroll_drag_offset = x - self.hscrollbar_thumb.x;
+                return ChromeAction::None;
+            }
+            self.hscroll_drag_offset = self.hscrollbar_thumb.w / 2;
+            if let Some(target_x) = self.hscrollbar_x_for(x, extent.width) {
+                return ChromeAction::ScrollToX(target_x);
+            }
+            return ChromeAction::None;
+        }
+
+        // 11. Outline items.
+        for (r, idx, _) in &self.toc_items {
             if contains(*r, x, y) {
                 self.pressed_hit = Some(HitZone::TocItem(*idx));
                 return ChromeAction::JumpOutline(*idx);
@@ -931,8 +1255,8 @@ impl ChromeState {
         ChromeAction::None
     }
 
-    /// Handles mouse dragging ONLY for TOC width resizer and 6px scrollbar thumb.
-    pub fn on_mouse_drag(&mut self, x: i32, y: i32, extent_h: i32) -> Option<ChromeAction> {
+    /// Handles mouse dragging ONLY for TOC width resizer and 6px vertical/horizontal scrollbars.
+    pub fn on_mouse_drag(&mut self, x: i32, y: i32, extent: Size) -> Option<ChromeAction> {
         if self.toc_resizing {
             let dx = match self.toc_side {
                 TocSide::Left => x - self.toc_resize_start_x,
@@ -947,7 +1271,10 @@ impl ChromeState {
             return None;
         }
         if self.scroll_dragging {
-            return self.scrollbar_y_for(y, extent_h).map(ChromeAction::ScrollToY);
+            return self.scrollbar_y_for(y, extent.height).map(ChromeAction::ScrollToY);
+        }
+        if self.hscroll_dragging {
+            return self.hscrollbar_x_for(x, extent.width).map(ChromeAction::ScrollToX);
         }
         None
     }
@@ -957,23 +1284,12 @@ impl ChromeState {
     pub fn on_mouse_up(&mut self) -> Option<i32> {
         self.pressed_hit = None;
         self.scroll_dragging = false;
+        self.hscroll_dragging = false;
         if self.toc_resizing {
             self.toc_resizing = false;
             return Some(self.toc_width.clamp(TOC_WIDTH_MIN, TOC_WIDTH_MAX));
         }
         None
-    }
-
-    /// Scrolls the outline sidebar independently when the mouse wheel turns over it.
-    pub fn on_toc_wheel(&mut self, x: i32, y: i32, notches: i32) -> bool {
-        if !contains(self.toc_rect, x, y) {
-            return false;
-        }
-        if self.toc_max_scroll > 0 {
-            let step = scale_px(42, self.scale).max(16);
-            self.toc_scroll = (self.toc_scroll - notches * step).clamp(0, self.toc_max_scroll);
-        }
-        true
     }
 
     // -----------------------------------------------------------------------------------------
@@ -989,7 +1305,28 @@ impl ChromeState {
         Some(((top as f64 / travel as f64) * max_scroll as f64).round() as i32)
     }
 
+    fn hscrollbar_x_for(&self, mouse_x: i32, extent_w: i32) -> Option<i32> {
+        let max_scroll = (extent_w - self.doc_rect.w).max(0);
+        if max_scroll <= 0 {
+            return Some(0);
+        }
+        let travel = (self.hscrollbar_track.w - self.hscrollbar_thumb.w).max(1);
+        let left = (mouse_x - self.hscroll_drag_offset - self.hscrollbar_track.x).clamp(0, travel);
+        Some(((left as f64 / travel as f64) * max_scroll as f64).round() as i32)
+    }
+
     fn hit_test_hover(&self, x: i32, y: i32) -> (Option<HitZone>, Option<(String, String, Rect)>, CursorKind) {
+        if self.context_menu_pos.is_some() {
+            for (i, (r, _, enabled)) in self.context_menu_items.iter().enumerate() {
+                if contains(*r, x, y) {
+                    if *enabled {
+                        return (Some(HitZone::ContextItem(i)), None, CursorKind::Pointer);
+                    }
+                    return (None, None, CursorKind::Default);
+                }
+            }
+            return (None, None, CursorKind::Default);
+        }
         if self.more_open {
             for (i, (r, _)) in self.more_items.iter().enumerate() {
                 if contains(*r, x, y) {
@@ -1000,6 +1337,33 @@ impl ChromeState {
         }
         if contains(self.toc_resizer_rect, x, y) {
             return (Some(HitZone::TocResizer), None, CursorKind::ResizeEW);
+        }
+        if self.search_rect.is_some_and(|r| contains(r, x, y)) {
+            if contains(self.search_close_rect, x, y) {
+                return (
+                    Some(HitZone::SearchClose),
+                    Some(("关闭查找".into(), "Esc".into(), self.search_close_rect)),
+                    CursorKind::Pointer,
+                );
+            }
+            if contains(self.search_prev_rect, x, y) {
+                return (
+                    Some(HitZone::SearchPrev),
+                    Some(("上一个匹配".into(), "Shift+Enter".into(), self.search_prev_rect)),
+                    CursorKind::Pointer,
+                );
+            }
+            if contains(self.search_next_rect, x, y) {
+                return (
+                    Some(HitZone::SearchNext),
+                    Some(("下一个匹配".into(), "Enter".into(), self.search_next_rect)),
+                    CursorKind::Pointer,
+                );
+            }
+            if contains(self.search_input_rect, x, y) {
+                return (Some(HitZone::SearchInput), None, CursorKind::Pointer);
+            }
+            return (None, None, CursorKind::Default);
         }
         for (i, (r, _)) in self.sys_btns.iter().enumerate() {
             if contains(*r, x, y) {
@@ -1012,12 +1376,39 @@ impl ChromeState {
                 return (Some(zone.clone()), tip, CursorKind::Pointer);
             }
         }
+        for (r, depth) in &self.breadcrumb_hits {
+            if contains(*r, x, y) {
+                return (
+                    Some(HitZone::Breadcrumb(*depth)),
+                    Some(("点击返回此层级".into(), String::new(), *r)),
+                    CursorKind::Pointer,
+                );
+            }
+        }
+        if contains(self.page_pill_rect, x, y) {
+            return (
+                Some(HitZone::PagePill),
+                Some(("点击跳转页码".into(), String::new(), self.page_pill_rect)),
+                CursorKind::Pointer,
+            );
+        }
+        if contains(self.zoom_pill_rect, x, y) {
+            return (
+                Some(HitZone::ZoomPill),
+                Some(("重置缩放为 100%".into(), "Ctrl+0".into(), self.zoom_pill_rect)),
+                CursorKind::Pointer,
+            );
+        }
         if self.scrollbar_thumb.h > 0 && contains(self.scrollbar_track, x, y) {
             return (Some(HitZone::Scrollbar), None, CursorKind::Pointer);
         }
-        for (r, idx) in &self.toc_items {
+        if self.hscrollbar_thumb.w > 0 && contains(self.hscrollbar_track, x, y) {
+            return (Some(HitZone::HScrollbar), None, CursorKind::Pointer);
+        }
+        for (r, idx, full_title) in &self.toc_items {
             if contains(*r, x, y) {
-                return (Some(HitZone::TocItem(*idx)), None, CursorKind::Pointer);
+                let tip = full_title.as_ref().map(|t| (t.clone(), String::new(), *r));
+                return (Some(HitZone::TocItem(*idx)), tip, CursorKind::Pointer);
             }
         }
         (None, None, CursorKind::Default)
@@ -1308,40 +1699,51 @@ impl ChromeState {
             return;
         }
 
-        // Breadcrumb title: muted `outer / intermediate / ` prefix + bold current leaf filename.
-        let mut trail_parts: Vec<&str> = Vec::new();
-        for seg in &ctx.subview_trail {
-            for part in seg.split(['/', '\\']) {
-                if !part.is_empty() {
-                    trail_parts.push(part);
+        // Breadcrumb title: clickable muted `outer / intermediate / ` prefix + bold current leaf filename.
+        let mut prefix_items: Vec<(&str, Option<usize>)> = Vec::new();
+        if !ctx.title.is_empty() {
+            prefix_items.push((ctx.title, Some(0)));
+        }
+        let trail_len = ctx.subview_trail.len();
+        for (i, seg) in ctx.subview_trail.iter().take(trail_len.saturating_sub(1)).enumerate() {
+            let depth = i + 1;
+            let parts: Vec<&str> = seg.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+            if parts.len() <= 1 {
+                if let Some(&part) = parts.first() {
+                    prefix_items.push((part, Some(depth)));
+                }
+            } else {
+                for &part in &parts[..parts.len() - 1] {
+                    prefix_items.push((part, None));
+                }
+                if let Some(&last_part) = parts.last() {
+                    prefix_items.push((last_part, Some(depth)));
                 }
             }
         }
-        let Some(&leaf) = trail_parts.last() else {
+        let last_parts: Vec<&str> = ctx
+            .subview_trail
+            .last()
+            .map(|s| s.split(['/', '\\']).filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        let Some(&leaf) = last_parts.last() else {
             return;
         };
-        let mut prefix_parts: Vec<&str> = Vec::with_capacity(trail_parts.len());
-        if !ctx.title.is_empty() {
-            prefix_parts.push(ctx.title);
-        }
-        if trail_parts.len() > 1 {
-            prefix_parts.extend_from_slice(&trail_parts[..trail_parts.len() - 1]);
+        if last_parts.len() > 1 {
+            for &part in &last_parts[..last_parts.len() - 1] {
+                prefix_items.push((part, None));
+            }
         }
 
         let prefix_style = TextStyle::sized(px(13)).colored(ui.text_muted);
-        let leaf_w = m.text_width(leaf, &title_style);
+        let sep = " / ";
+        let sep_w = m.text_width(sep, &prefix_style);
         let ell_prefix = "… / ";
         let ell_prefix_w = m.text_width(ell_prefix, &prefix_style);
-        let full_prefix = if prefix_parts.is_empty() {
-            String::new()
-        } else {
-            format!("{} / ", prefix_parts.join(" / "))
-        };
-        let full_crumb_w = if full_prefix.is_empty() {
-            leaf_w
-        } else {
-            m.text_width(&full_prefix, &prefix_style) + leaf_w
-        };
+        let leaf_w = m.text_width(leaf, &title_style);
+        let seg_widths: Vec<i32> = prefix_items.iter().map(|(s, _)| m.text_width(s, &prefix_style)).collect();
+        let full_prefix_w: i32 = seg_widths.iter().map(|&w| w + sep_w).sum();
+        let full_crumb_w = full_prefix_w + leaf_w;
 
         let show_meta = !ctx.meta.is_empty()
             && text_avail > px(160)
@@ -1359,33 +1761,66 @@ impl ChromeState {
             text_avail
         };
 
-        let mut chosen_prefix = String::new();
-        if !prefix_parts.is_empty() && leaf_w < crumb_budget {
-            if m.text_width(&full_prefix, &prefix_style) + leaf_w <= crumb_budget {
-                chosen_prefix = full_prefix;
+        // Pick the longest suffix of `prefix_items` that fits cleanly alongside `leaf`.
+        let mut draw_ellipsis = false;
+        let mut start_idx = prefix_items.len();
+        if !prefix_items.is_empty() && leaf_w < crumb_budget {
+            if full_prefix_w + leaf_w <= crumb_budget {
+                start_idx = 0;
             } else {
                 let mut found = false;
-                for skip in 1..prefix_parts.len() {
-                    let cand = format!("… / {} / ", prefix_parts[skip..].join(" / "));
-                    if m.text_width(&cand, &prefix_style) + leaf_w <= crumb_budget {
-                        chosen_prefix = cand;
+                for skip in 1..prefix_items.len() {
+                    let tail_w: i32 = seg_widths[skip..].iter().map(|&w| w + sep_w).sum();
+                    if ell_prefix_w + tail_w + leaf_w <= crumb_budget {
+                        draw_ellipsis = true;
+                        start_idx = skip;
                         found = true;
                         break;
                     }
                 }
                 if !found && ell_prefix_w + leaf_w <= crumb_budget {
-                    chosen_prefix = ell_prefix.to_string();
+                    draw_ellipsis = true;
+                    start_idx = prefix_items.len();
                 }
             }
         }
 
         let mut draw_x = text_x;
-        if !chosen_prefix.is_empty() {
-            let pw = m.text_width(&chosen_prefix, &prefix_style);
-            let plh = m.line_height(&prefix_style);
-            let py = (topbar_h - plh) / 2;
-            frame.text(Rect::new(draw_x, py, pw + px(2), plh), chosen_prefix, prefix_style);
-            draw_x += pw;
+        let plh = m.line_height(&prefix_style);
+        let py = (topbar_h - plh) / 2;
+        if draw_ellipsis {
+            frame.text(Rect::new(draw_x, py, ell_prefix_w + px(2), plh), ell_prefix, prefix_style);
+            draw_x += ell_prefix_w;
+        }
+        let pill_h = px(24);
+        let pill_y = (topbar_h - pill_h) / 2;
+        for i in start_idx..prefix_items.len() {
+            let (label, maybe_depth) = prefix_items[i];
+            let sw = seg_widths[i];
+            let seg_style = if let Some(depth) = maybe_depth {
+                let pad_x = px(3);
+                let pill_x = (draw_x - pad_x).max(text_x - px(2));
+                let pill_r = Rect::new(pill_x, pill_y, sw + (draw_x - pill_x) + pad_x, pill_h);
+                let pressed = self.pressed_hit == Some(HitZone::Breadcrumb(depth));
+                let hovered = self.hover_hit == Some(HitZone::Breadcrumb(depth));
+                if pressed {
+                    ui_icons::rounded_box(frame, pill_r, px(5) as f32, Some(ui.surface_press), None);
+                } else if hovered {
+                    ui_icons::rounded_box(frame, pill_r, px(5) as f32, Some(ui.surface_hover), None);
+                }
+                self.breadcrumb_hits.push((pill_r, depth));
+                if pressed || hovered {
+                    TextStyle::sized(px(13)).colored(ui.text)
+                } else {
+                    prefix_style
+                }
+            } else {
+                prefix_style
+            };
+            frame.text(Rect::new(draw_x, py, sw + px(2), plh), label, seg_style);
+            draw_x += sw;
+            frame.text(Rect::new(draw_x, py, sep_w + px(2), plh), sep, prefix_style);
+            draw_x += sep_w;
         }
 
         let leaf_avail = (text_x + crumb_budget - draw_x).max(0);
@@ -1522,8 +1957,10 @@ impl ChromeState {
             }
 
             let indent = (item.level.saturating_sub(1).min(3) as i32) * px(12);
+            let sb_pad_r = if self.toc_max_scroll > 0 { px(12) } else { px(8) };
             let tx = pill.x + px(12) + indent;
-            let tw = (pill.right() - tx - px(8)).max(0);
+            let tw = (pill.right() - tx - sb_pad_r).max(0);
+            let mut full_tip: Option<String> = None;
             if tw > px(12) {
                 let col = if is_active {
                     ui.accent
@@ -1539,11 +1976,410 @@ impl ChromeState {
                 let text_h = (ty + lh).min(body_bottom) - text_top;
                 if text_h > 0 {
                     let label = truncate_text(&item.title, tw, &st, m);
+                    if label != item.title {
+                        full_tip = Some(item.title.clone());
+                    }
                     frame.text(Rect::new(tx, text_top, tw, text_h), label, st);
                 }
             }
 
-            self.toc_items.push((hit_rect, idx));
+            self.toc_items.push((hit_rect, idx, full_tip));
+        }
+
+        // Subtle 4px rounded vertical scrollbar on right edge of TOC when content overflows.
+        if self.toc_max_scroll > 0 && body_h > px(24) && content_h > 0 {
+            let sb_pad = px(4);
+            let track_h = (body_h - sb_pad * 2).max(1);
+            let track_y = body_top + sb_pad;
+            let thumb_h = ((body_h as f64 / content_h as f64) * track_h as f64)
+                .round()
+                .clamp(px(20) as f64, track_h as f64) as i32;
+            let travel = (track_h - thumb_h).max(0);
+            let ratio = (self.toc_scroll as f64 / self.toc_max_scroll as f64).clamp(0.0, 1.0);
+            let thumb_y = track_y + (ratio * travel as f64).round() as i32;
+            let bar_w = px(4).max(3);
+            let thumb_x = toc_rect.right() - bar_w - px(2);
+            ui_icons::rounded_box(
+                frame,
+                Rect::new(thumb_x, thumb_y, bar_w, thumb_h),
+                bar_w as f32 * 0.5,
+                Some(ui.scroll_thumb),
+                None,
+            );
+        }
+    }
+
+    fn draw_search_capsule(
+        &mut self,
+        frame: &mut Frame,
+        doc_rect: Rect,
+        ctx: &ChromeContext<'_>,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) {
+        let px = |v: i32| scale_px(v, self.scale);
+        if doc_rect.w < px(160) || doc_rect.h < px(52) {
+            return;
+        }
+        let cap_w = px(316).min((doc_rect.w - px(28)).max(px(156)));
+        let cap_h = px(36);
+        let cap_x = (doc_rect.right() - px(18) - cap_w).max(doc_rect.x + px(8));
+        let cap_y = doc_rect.y + px(10);
+        let cap = Rect::new(cap_x, cap_y, cap_w, cap_h);
+        self.search_rect = Some(cap);
+
+        // Soft shadow + themed rounded capsule (subtle accent border when focused, zero native focus ring).
+        let shadow = Rect::new(cap.x + 1, cap.y + px(2), cap.w, cap.h);
+        ui_icons::rounded_box(frame, shadow, px(9) as f32, Some(ui.paper_shadow), None);
+        let border_col = if ctx.search_focused {
+            mix(ui.accent, ui.border_strong, 0.45)
+        } else {
+            ui.border_strong
+        };
+        ui_icons::rounded_box(
+            frame,
+            cap,
+            px(9) as f32,
+            Some(ui.popover_bg),
+            Some((border_col, 1.0, Dash::Solid)),
+        );
+
+        let btn_s = px(24);
+        let btn_y = cap.y + (cap.h - btn_s) / 2;
+        let btn_gap = px(2);
+        let close_r = Rect::new(cap.right() - px(6) - btn_s, btn_y, btn_s, btn_s);
+        let next_r = Rect::new(close_r.x - btn_gap - btn_s, btn_y, btn_s, btn_s);
+        let prev_r = Rect::new(next_r.x - btn_gap - btn_s, btn_y, btn_s, btn_s);
+        self.search_prev_rect = prev_r;
+        self.search_next_rect = next_r;
+        self.search_close_rect = close_r;
+
+        // Subtle separator between match count and navigation buttons.
+        let sep_x = prev_r.x - px(5);
+        let sep_h = px(16);
+        frame.fill(Rect::new(sep_x, cap.y + (cap.h - sep_h) / 2, 1, sep_h), ui.border);
+
+        // Match count badge when query is non-empty.
+        let mut badge_left = sep_x - px(4);
+        if !ctx.search_query.is_empty() {
+            let (badge_text, badge_col) = match ctx.search_match {
+                Some((cur, total)) if total > 0 => (format!("{cur} / {total}"), ui.text_2),
+                _ => ("无结果".to_string(), mix(ui.danger_hover, ui.text_muted, 0.35)),
+            };
+            let bst = TextStyle { align: Align::Right, ..TextStyle::sized(px(11)).colored(badge_col) };
+            let bw = m.text_width(&badge_text, &bst) + px(4);
+            let blh = m.line_height(&bst);
+            badge_left = (sep_x - px(7) - bw).max(cap.x + px(80));
+            frame.text(
+                Rect::new(badge_left, cap.y + (cap.h - blh) / 2, (sep_x - px(7) - badge_left).max(0), blh),
+                badge_text,
+                bst,
+            );
+        }
+
+        // Magnifier icon + query text input.
+        let icon_s = px(14);
+        let icon_r = Rect::new(cap.x + px(10), cap.y + (cap.h - icon_s) / 2, icon_s, icon_s);
+        let stroke = (1.35 * self.scale).max(1.15);
+        let icon_col = if ctx.search_focused { ui.accent } else { ui.text_muted };
+        draw_magnifier_icon(frame, icon_r, icon_col, stroke);
+
+        let input_x = icon_r.right() + px(7);
+        let input_right = (badge_left - px(4)).max(input_x + px(12));
+        self.search_input_rect = Rect::new(
+            cap.x + px(5),
+            cap.y + px(4),
+            (input_right - (cap.x + px(5))).max(px(20)),
+            cap.h - px(8),
+        );
+
+        let input_w = (input_right - input_x - px(2)).max(0);
+        let caret_w = px(2).max(1);
+        let caret_h = (cap.h - px(16)).max(px(12));
+        let caret_y = cap.y + (cap.h - caret_h) / 2;
+
+        if ctx.search_query.is_empty() {
+            let ph_st = TextStyle::sized(px(12)).colored(ui.text_muted);
+            let ph_lh = m.line_height(&ph_st);
+            let shown_ph = truncate_text("搜索内容...", input_w, &ph_st, m);
+            frame.text(Rect::new(input_x, cap.y + (cap.h - ph_lh) / 2, input_w, ph_lh), shown_ph, ph_st);
+            if ctx.search_focused {
+                frame.fill(Rect::new(input_x, caret_y, caret_w, caret_h), ui.accent);
+            }
+        } else {
+            let txt_st = TextStyle::sized(px(12)).colored(ui.text);
+            let txt_lh = m.line_height(&txt_st);
+            let shown = tail_text(ctx.search_query, (input_w - caret_w - px(2)).max(0), &txt_st, m);
+            let sw = m.text_width(&shown, &txt_st).min(input_w);
+            if ctx.search_focused && ctx.search_select_all {
+                let sel_r = Rect::new(
+                    input_x - px(2),
+                    cap.y + px(7),
+                    (sw + px(4)).min(input_w + px(4)),
+                    (cap.h - px(14)).max(px(14)),
+                );
+                ui_icons::rounded_box(frame, sel_r, px(3) as f32, Some(ui.accent_soft), None);
+            }
+            frame.text(Rect::new(input_x, cap.y + (cap.h - txt_lh) / 2, input_w, txt_lh), shown, txt_st);
+            if ctx.search_focused && !ctx.search_select_all {
+                let cx = (input_x + sw + px(1)).min(input_right - caret_w);
+                frame.fill(Rect::new(cx, caret_y, caret_w, caret_h), ui.accent);
+            }
+        }
+
+        // Prev ↑, Next ↓, Close × buttons.
+        let has_hits = ctx.search_match.is_some_and(|(_, total)| total > 0);
+        let btn_icon_s = px(12);
+        for (rect, zone, kind) in [
+            (prev_r, HitZone::SearchPrev, 0u8),
+            (next_r, HitZone::SearchNext, 1u8),
+            (close_r, HitZone::SearchClose, 2u8),
+        ] {
+            let pressed = self.pressed_hit.as_ref() == Some(&zone);
+            let hovered = self.hover_hit.as_ref() == Some(&zone);
+            if pressed {
+                ui_icons::rounded_box(frame, rect, px(5) as f32, Some(ui.surface_press), None);
+            } else if hovered {
+                ui_icons::rounded_box(frame, rect, px(5) as f32, Some(ui.surface_hover), None);
+            }
+            let fg = if kind < 2 && !has_hits {
+                ui.text_muted
+            } else if pressed || hovered {
+                ui.text
+            } else {
+                ui.text_2
+            };
+            let ir = Rect::new(
+                rect.x + (rect.w - btn_icon_s) / 2,
+                rect.y + (rect.h - btn_icon_s) / 2,
+                btn_icon_s,
+                btn_icon_s,
+            );
+            match kind {
+                0 => draw_chevron_v(frame, ir, true, fg, stroke),
+                1 => draw_chevron_v(frame, ir, false, fg, stroke),
+                _ => ui_icons::draw(frame, ir, UiIcon::Close, fg, stroke),
+            }
+        }
+    }
+
+    fn draw_context_menu(
+        &mut self,
+        frame: &mut Frame,
+        pos: (i32, i32),
+        is_image: bool,
+        ctx: &ChromeContext<'_>,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) {
+        let px = |v: i32| scale_px(v, self.scale);
+
+        enum CtxIcon {
+            Ui(UiIcon),
+            Search,
+        }
+        enum CtxRow {
+            Item {
+                icon: CtxIcon,
+                title: &'static str,
+                key: &'static str,
+                active: bool,
+                enabled: bool,
+                action: ChromeAction,
+            },
+            Sep,
+        }
+
+        let mut rows: Vec<CtxRow> = Vec::new();
+        if ctx.has_selection {
+            rows.push(CtxRow::Item {
+                icon: CtxIcon::Ui(UiIcon::Copy),
+                title: "复制选中内容",
+                key: "Ctrl+C",
+                active: false,
+                enabled: true,
+                action: ChromeAction::CopySelection,
+            });
+        } else if is_image {
+            rows.push(CtxRow::Item {
+                icon: CtxIcon::Ui(UiIcon::Copy),
+                title: "复制图片",
+                key: "Ctrl+C",
+                active: false,
+                enabled: true,
+                action: ChromeAction::CopyImage,
+            });
+            rows.push(CtxRow::Item {
+                icon: CtxIcon::Ui(UiIcon::Rotate),
+                title: "向右旋转 90°",
+                key: "R",
+                active: false,
+                enabled: true,
+                action: ChromeAction::Brick("img_rotate".into()),
+            });
+            rows.push(CtxRow::Item {
+                icon: CtxIcon::Ui(UiIcon::Fit),
+                title: "透明棋盘格",
+                key: "B",
+                active: ctx.image_checker,
+                enabled: true,
+                action: ChromeAction::Brick("img_checker".into()),
+            });
+        }
+        rows.push(CtxRow::Item {
+            icon: CtxIcon::Ui(UiIcon::Copy),
+            title: "复制文件路径",
+            key: "",
+            active: false,
+            enabled: true,
+            action: ChromeAction::CopyFilePath,
+        });
+        rows.push(CtxRow::Item {
+            icon: CtxIcon::Ui(UiIcon::OpenDoc),
+            title: "用默认应用打开",
+            key: "Enter",
+            active: false,
+            enabled: !ctx.in_archive_subview,
+            action: ChromeAction::Brick("open".into()),
+        });
+        rows.push(CtxRow::Item {
+            icon: CtxIcon::Ui(UiIcon::Folder),
+            title: "在资源管理器中定位",
+            key: "Ctrl+L",
+            active: false,
+            enabled: !ctx.in_archive_subview,
+            action: ChromeAction::Brick("folder".into()),
+        });
+        rows.push(CtxRow::Sep);
+        rows.push(CtxRow::Item {
+            icon: CtxIcon::Search,
+            title: "查找内容",
+            key: "Ctrl+F",
+            active: false,
+            enabled: true,
+            action: ChromeAction::OpenSearch,
+        });
+        if ctx.doc_kind == "text" {
+            rows.push(CtxRow::Item {
+                icon: CtxIcon::Ui(UiIcon::DocMode),
+                title: "切换自动换行",
+                key: "Alt+Z",
+                active: false,
+                enabled: true,
+                action: ChromeAction::ToggleWrap,
+            });
+        }
+        rows.push(CtxRow::Item {
+            icon: CtxIcon::Ui(UiIcon::Layout),
+            title: "自定义布局与设置...",
+            key: "Ctrl+,",
+            active: false,
+            enabled: true,
+            action: ChromeAction::OpenSettings,
+        });
+
+        let row_h = px(32);
+        let sep_h = px(9);
+        let pad_v = px(6);
+        let popup_w = px(236).min((ctx.client_w - px(16)).max(px(160)));
+        let popup_h: i32 = pad_v * 2
+            + rows
+                .iter()
+                .map(|r| match r {
+                    CtxRow::Item { .. } => row_h,
+                    CtxRow::Sep => sep_h,
+                })
+                .sum::<i32>();
+
+        let raw_x = if pos.0 + popup_w + px(8) > ctx.client_w {
+            pos.0 - popup_w
+        } else {
+            pos.0
+        };
+        let raw_y = if pos.1 + popup_h + px(8) > ctx.client_h {
+            pos.1 - popup_h
+        } else {
+            pos.1
+        };
+        let popup_x = raw_x.clamp(px(8), (ctx.client_w - popup_w - px(8)).max(px(8)));
+        let popup_y = raw_y.clamp(px(8), (ctx.client_h - popup_h - px(8)).max(px(8)));
+        let popup = Rect::new(popup_x, popup_y, popup_w, popup_h);
+        self.context_menu_rect = Some(popup);
+
+        // Soft shadow + rounded menu container matching `more_popup`.
+        let shadow = Rect::new(popup.x + 1, popup.y + px(2), popup.w, popup.h);
+        ui_icons::rounded_box(frame, shadow, px(8) as f32, Some(ui.paper_shadow), None);
+        ui_icons::rounded_box(
+            frame,
+            popup,
+            px(8) as f32,
+            Some(ui.popover_bg),
+            Some((ui.border_strong, 1.0, Dash::Solid)),
+        );
+
+        let mut y = popup.y + pad_v;
+        let icon_s = px(15);
+        let stroke = (1.35 * self.scale).max(1.15);
+        let mut item_idx = 0usize;
+        for row in rows {
+            match row {
+                CtxRow::Sep => {
+                    frame.fill(Rect::new(popup.x + px(10), y + sep_h / 2, popup.w - px(20), 1), ui.border);
+                    y += sep_h;
+                }
+                CtxRow::Item { icon, title, key, active, enabled, action } => {
+                    let r = Rect::new(popup.x + px(5), y, popup.w - px(10), row_h);
+                    let hovered = enabled && self.hover_hit == Some(HitZone::ContextItem(item_idx));
+                    if hovered {
+                        ui_icons::rounded_box(frame, r, px(5) as f32, Some(ui.surface_hover), None);
+                    } else if active && enabled {
+                        ui_icons::rounded_box(frame, r, px(5) as f32, Some(ui.accent_soft), None);
+                    }
+
+                    let fg = if !enabled {
+                        ui.text_muted
+                    } else if active {
+                        ui.accent
+                    } else {
+                        ui.text
+                    };
+                    let icon_col = if !enabled {
+                        ui.text_muted
+                    } else if active {
+                        ui.accent
+                    } else {
+                        ui.text_2
+                    };
+                    let ir = Rect::new(r.x + px(9), r.y + (r.h - icon_s) / 2, icon_s, icon_s);
+                    match icon {
+                        CtxIcon::Ui(ic) => ui_icons::draw(frame, ir, ic, icon_col, stroke),
+                        CtxIcon::Search => draw_magnifier_icon(frame, ir, icon_col, stroke),
+                    }
+
+                    let key_style = TextStyle { align: Align::Right, ..TextStyle::sized(px(11)).colored(ui.text_muted) };
+                    let key_w = if key.is_empty() { 0 } else { m.text_width(key, &key_style) + px(10) };
+
+                    let title_style = TextStyle { bold: active && enabled, ..TextStyle::sized(px(12)).colored(fg) };
+                    let lh = m.line_height(&title_style);
+                    let tx = ir.right() + px(9);
+                    let tw = (r.right() - tx - key_w - px(8)).max(px(20));
+                    let shown = truncate_text(title, tw, &title_style, m);
+                    frame.text(Rect::new(tx, r.y + (r.h - lh) / 2, tw, lh), shown, title_style);
+
+                    if !key.is_empty() {
+                        let klh = m.line_height(&key_style);
+                        frame.text(
+                            Rect::new(r.right() - key_w - px(8), r.y + (r.h - klh) / 2, key_w, klh),
+                            key,
+                            key_style,
+                        );
+                    }
+
+                    self.context_menu_items.push((r, action, enabled));
+                    item_idx += 1;
+                    y += row_h;
+                }
+            }
         }
     }
 
@@ -1580,7 +2416,7 @@ impl ChromeState {
             }
             rows.push(MenuRow::Item {
                 icon: UiIcon::Rotate,
-                title: "顺时针旋转 90°".into(),
+                title: "向右旋转 90°".into(),
                 key: "R".into(),
                 active: false,
                 action: ChromeAction::Brick("img_rotate".into()),
@@ -1792,8 +2628,8 @@ fn build_brick(id: &str, ctx: &ChromeContext<'_>, ui: &UiColors) -> Option<Brick
             Some(BrickSpec {
                 id: "toc".into(),
                 icon: UiIcon::Toc,
-                label: "目录".into(),
-                tip_title: if ctx.ui_cfg.toc_visible { "收起目录" } else { "展开目录" }.into(),
+                label: "大纲".into(),
+                tip_title: if ctx.ui_cfg.toc_visible { "收起大纲" } else { "展开大纲" }.into(),
                 tip_key: "Ctrl+Shift+L".into(),
                 active: ctx.ui_cfg.toc_visible,
             })
@@ -1801,8 +2637,8 @@ fn build_brick(id: &str, ctx: &ChromeContext<'_>, ui: &UiColors) -> Option<Brick
         "pin" => Some(BrickSpec {
             id: "pin".into(),
             icon: if ctx.pinned { UiIcon::PinOn } else { UiIcon::Pin },
-            label: if ctx.pinned { "已钉" } else { "钉住" }.into(),
-            tip_title: if ctx.pinned { "取消钉住窗口" } else { "钉住独立窗口" }.into(),
+            label: "置顶".into(),
+            tip_title: if ctx.pinned { "取消置顶窗口" } else { "置顶独立窗口" }.into(),
             tip_key: "P".into(),
             active: ctx.pinned,
         }),
@@ -1825,16 +2661,16 @@ fn build_brick(id: &str, ctx: &ChromeContext<'_>, ui: &UiColors) -> Option<Brick
                 let label = if ctx.docx_upgrading {
                     "转换中"
                 } else if exact {
-                    "精确页"
+                    "打印页"
                 } else {
                     "流式"
                 };
                 let tip = if ctx.docx_upgrading {
-                    "正在转换 Word 精确打印页"
+                    "正在转换 Word 打印页"
                 } else if exact {
                     "切换为极速流式排版"
                 } else {
-                    "切换为 Word 精确打印页"
+                    "切换为 Word 打印页"
                 };
                 return Some(BrickSpec {
                     id: "context".into(),
@@ -1858,13 +2694,24 @@ fn build_brick(id: &str, ctx: &ChromeContext<'_>, ui: &UiColors) -> Option<Brick
             }
             None
         }
+        "docx_mode" => {
+            let exact = ctx.docx_exact_mode?;
+            Some(BrickSpec {
+                id: "context".into(),
+                icon: UiIcon::DocMode,
+                label: "打印页".into(),
+                tip_title: if exact { "切换为极速流式排版" } else { "切换为 Word 打印页" }.into(),
+                tip_key: "M".into(),
+                active: exact || ctx.docx_upgrading,
+            })
+        }
         "clean" => {
             let on = ctx.md_filter_ai?;
             Some(BrickSpec {
                 id: "clean".into(),
                 icon: UiIcon::Clean,
-                label: "过滤".into(),
-                tip_title: if on { "已折叠 AI 思考块（点击展开）" } else { "折叠 AI 思考块" }.into(),
+                label: "AI 净化".into(),
+                tip_title: if on { "AI 净化已开启（点击展开思考块）" } else { "AI 净化（折叠思考块）" }.into(),
                 tip_key: "C".into(),
                 active: on,
             })
@@ -1872,7 +2719,7 @@ fn build_brick(id: &str, ctx: &ChromeContext<'_>, ui: &UiColors) -> Option<Brick
         "folder" => Some(BrickSpec {
             id: "folder".into(),
             icon: UiIcon::Folder,
-            label: "位置".into(),
+            label: "定位".into(),
             tip_title: "在资源管理器中定位".into(),
             tip_key: "Ctrl+L".into(),
             active: false,
@@ -1881,7 +2728,7 @@ fn build_brick(id: &str, ctx: &ChromeContext<'_>, ui: &UiColors) -> Option<Brick
             id: "copy".into(),
             icon: UiIcon::Copy,
             label: "复制".into(),
-            tip_title: "复制选中内容或文件路径".into(),
+            tip_title: "复制选中内容、图片或文件路径".into(),
             tip_key: "Ctrl+C".into(),
             active: false,
         }),
@@ -1901,8 +2748,90 @@ fn build_brick(id: &str, ctx: &ChromeContext<'_>, ui: &UiColors) -> Option<Brick
             tip_key: "T".into(),
             active: false,
         }),
+        "img_rotate" | "rotate" => Some(BrickSpec {
+            id: "img_rotate".into(),
+            icon: UiIcon::Rotate,
+            label: "旋转".into(),
+            tip_title: "向右旋转 90°".into(),
+            tip_key: "R".into(),
+            active: false,
+        }),
+        "img_checker" | "checker" => Some(BrickSpec {
+            id: "img_checker".into(),
+            icon: UiIcon::Fit,
+            label: "棋盘格".into(),
+            tip_title: "透明棋盘格".into(),
+            tip_key: "B".into(),
+            active: ctx.image_checker,
+        }),
         _ => None,
     }
+}
+
+/// Crisp vector magnifier icon for the Ctrl+F search capsule and context menu.
+fn draw_magnifier_icon(frame: &mut Frame, rect: Rect, color: Color, stroke_px: f32) {
+    let side = rect.w.min(rect.h).max(8) as f32;
+    let s = side / 18.0;
+    let ox = (rect.w as f32 - side) * 0.5;
+    let oy = (rect.h as f32 - side) * 0.5;
+    let px = |x: f32| ox + x * s;
+    let py = |y: f32| oy + y * s;
+    let cx = px(7.8);
+    let cy = py(7.8);
+    let r = 4.8 * s;
+    let k = r * 0.552_284_8;
+    let pen = Pen { color, width: stroke_px.max(1.15), dash: Dash::Solid };
+    let segs = vec![
+        Seg::Move(cx, cy - r),
+        Seg::Cubic([cx + k, cy - r, cx + r, cy - k, cx + r, cy]),
+        Seg::Cubic([cx + r, cy + k, cx + k, cy + r, cx, cy + r]),
+        Seg::Cubic([cx - k, cy + r, cx - r, cy + k, cx - r, cy]),
+        Seg::Cubic([cx - r, cy - k, cx - k, cy - r, cx, cy - r]),
+        Seg::Close,
+        Seg::Move(px(11.4), py(11.4)),
+        Seg::Line(px(15.2), py(15.2)),
+    ];
+    frame.shape(rect, Arc::new(Vector { segs, fill: None, pen: Some(pen) }));
+}
+
+/// Crisp up/down chevron for search match navigation buttons.
+fn draw_chevron_v(frame: &mut Frame, rect: Rect, up: bool, color: Color, stroke_px: f32) {
+    let side = rect.w.min(rect.h).max(8) as f32;
+    let s = side / 18.0;
+    let ox = (rect.w as f32 - side) * 0.5;
+    let oy = (rect.h as f32 - side) * 0.5;
+    let px = |x: f32| ox + x * s;
+    let py = |y: f32| oy + y * s;
+    let pen = Pen { color, width: stroke_px.max(1.2), dash: Dash::Solid };
+    let segs = if up {
+        vec![Seg::Move(px(4.5), py(11.2)), Seg::Line(px(9.0), py(6.6)), Seg::Line(px(13.5), py(11.2))]
+    } else {
+        vec![Seg::Move(px(4.5), py(6.8)), Seg::Line(px(9.0), py(11.4)), Seg::Line(px(13.5), py(6.8))]
+    };
+    frame.shape(rect, Arc::new(Vector { segs, fill: None, pen: Some(pen) }));
+}
+
+/// Fits the trailing suffix of `text` inside `max_w` (used by the search input so typing
+/// keeps the newest characters and caret visible).
+fn tail_text(text: &str, max_w: i32, style: &TextStyle, m: &dyn Measure) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if m.text_width(text, style) <= max_w {
+        return text.to_string();
+    }
+    let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let (mut lo, mut hi) = (0usize, starts.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let idx = starts[mid];
+        if m.text_width(&text[idx..], style) <= max_w {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    starts.get(lo).map(|&i| text[i..].to_string()).unwrap_or_default()
 }
 
 /// Crisp Win11 overlapping double-square Restore icon when maximized.

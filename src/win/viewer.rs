@@ -20,7 +20,13 @@ use qlite::{
     bench::Run,
     cli::ViewerArgs,
     host_frame::HostSpec,
-    documents::{self, file_icons::FileIconKind, select::Kind, theme::{Choice, Scheme}, Document, Nav, Rect, ViewMode, Viewport},
+    documents::{
+        self,
+        file_icons::FileIconKind,
+        select::Kind,
+        theme::{Choice, Scheme},
+        Bitmap, Document, Nav, Rect, SearchHit, ViewMode, Viewport,
+    },
     preview::{PaintKind, Pointer},
     shown::{Pin, ShownFile},
     settings::{Change, Settings, UiSettings, WindowRect},
@@ -94,6 +100,28 @@ struct Viewer {
     /// The settings read when this Viewer started, kept current by the Helper: the theme
     /// (tray menu), Fill/Fit choices, and `[ui]` chrome layout.
     settings: Settings,
+    /// High-resolution wheel and precision touchpad accumulators (sub-notch pixel remainders).
+    wheel_accum_y: i32,
+    wheel_accum_x: i32,
+    zoom_wheel_accum: i32,
+    toc_wheel_accum: i32,
+    tab_wheel_accum: i32,
+    /// In-document `Ctrl+F` search capsule state.
+    search_open: bool,
+    search_focused: bool,
+    search_select_all: bool,
+    search_query: String,
+    search_hits: Vec<SearchHit>,
+    search_index: Option<usize>,
+    /// Pending UTF-16 high surrogate from `WM_CHAR` for astral characters (e.g. emoji).
+    high_surrogate: Option<u16>,
+    /// Inline page-jump digit buffer while bottom-right page pill is in jump mode.
+    page_jump: Option<String>,
+    /// Last chosen light and dark schemes, preserved across `T` toggle and Follow-System switches.
+    last_light_scheme: Scheme,
+    last_dark_scheme: Scheme,
+    /// Cached outline presence (`outline.len() >= 2`) so `paint` calls `outline()` once per frame.
+    has_outline: bool,
 }
 
 /// The window menu's Pin item (a system command id: below 0xF000, low four bits clear).
@@ -231,12 +259,62 @@ fn active_file_size(v: &Viewer) -> Option<u64> {
     }
 }
 
-/// Clears all transient chrome state (toast, overflow menu, hover/tooltip, outline scroll,
-/// jump flash) and stops their async timers so stale UI never leaks across document switches.
+/// True when viewing an entry extracted inside an archive (has no real on-disk source path).
+fn in_archive_subview(v: &Viewer) -> bool {
+    let doc = v.shown.preview().document();
+    doc.in_subview() && doc.subview_path().is_none()
+}
+
+/// Resolves the active colour scheme from `theme` (`System` / `Light` / `Dark`), `ui_scheme`,
+/// and the remembered light/dark scheme preferences.
+fn resolve_effective_scheme(theme: Choice, ui_scheme: Scheme, last_light: Scheme, last_dark: Scheme) -> Scheme {
+    match theme {
+        Choice::System => {
+            if win_theme::system_dark() {
+                last_dark
+            } else {
+                last_light
+            }
+        }
+        Choice::Light => {
+            if ui_scheme.is_dark() {
+                last_light
+            } else {
+                ui_scheme
+            }
+        }
+        Choice::Dark => {
+            if ui_scheme.is_dark() {
+                ui_scheme
+            } else {
+                last_dark
+            }
+        }
+    }
+}
+
+/// Clears all transient chrome state (toast, overflow menu, context menu, hover/tooltip,
+/// outline scroll, jump flash, wheel accumulators, search bar, inline page-jump) and stops
+/// their async timers so stale UI never leaks across document switches.
 fn reset_transient_chrome(hwnd: HWND) {
     STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
             v.chrome.reset_transient();
+            v.wheel_accum_y = 0;
+            v.wheel_accum_x = 0;
+            v.zoom_wheel_accum = 0;
+            v.toc_wheel_accum = 0;
+            v.tab_wheel_accum = 0;
+            v.search_open = false;
+            v.search_focused = false;
+            v.search_select_all = false;
+            v.search_query.clear();
+            v.search_hits.clear();
+            v.search_index = None;
+            v.high_surrogate = None;
+            v.page_jump = None;
+            v.shown.preview_mut().set_search_highlight("", None);
+            v.has_outline = v.shown.preview().outline().len() >= 2;
         }
     });
     unsafe {
@@ -303,6 +381,9 @@ fn build_meta_text(file_size: Option<u64>, doc: &dyn Document, page_info: Option
         if total > 0 {
             parts.push(format!("共 {total} 页"));
         }
+    }
+    if let Some(enc) = doc.encoding_label() {
+        parts.push(enc.into());
     }
     parts.join(" · ")
 }
@@ -397,7 +478,15 @@ unsafe fn leave_host(hwnd: HWND) {
     let (scheme, accent, saved, ui_cfg) = STATE.with(|s| {
         s.borrow().as_ref().map_or_else(
             || (Scheme::LightClassic, documents::theme::Accent::Ink, None, UiSettings::default()),
-            |v| (v.settings.ui.scheme, v.settings.ui.accent, v.settings.window, v.settings.ui.clone()),
+            |v| {
+                let eff = resolve_effective_scheme(
+                    v.settings.theme,
+                    v.settings.ui.scheme,
+                    v.last_light_scheme,
+                    v.last_dark_scheme,
+                );
+                (eff, v.settings.ui.accent, v.settings.window, v.settings.ui.clone())
+            },
         )
     });
     documents::theme::set_scheme(scheme);
@@ -504,8 +593,24 @@ pub fn run(args: ViewerArgs, settings: Settings) {
     std::thread::spawn(|| unsafe { warm_up() });
 
     PREVIEW_KEY.store(settings.preview_key.pack(), std::sync::atomic::Ordering::Relaxed);
+    let last_light_scheme = if !settings.ui.scheme.is_dark() {
+        settings.ui.scheme
+    } else {
+        Scheme::LightPaper
+    };
+    let last_dark_scheme = if settings.ui.scheme.is_dark() {
+        settings.ui.scheme
+    } else {
+        Scheme::DarkGraphite
+    };
+    let initial_scheme = resolve_effective_scheme(
+        settings.theme,
+        settings.ui.scheme,
+        last_light_scheme,
+        last_dark_scheme,
+    );
     // Before the document opens: apply QView scheme + accent so pictures blend onto the surround.
-    documents::theme::set_scheme(settings.ui.scheme);
+    documents::theme::set_scheme(initial_scheme);
     documents::theme::set_accent(settings.ui.accent);
     let mut ctx = settings.open_context(args.pdfium.clone());
     // Threads, this window and Windows.
@@ -519,6 +624,7 @@ pub fn run(args: ViewerArgs, settings: Settings) {
     log_open(false, &shown, opening, args.failed);
     let title = qview_title(&shown);
     let file_size = query_file_size(shown.path());
+    let has_outline = shown.preview().outline().len() >= 2;
     let mut shown = shown;
     shown.preview_mut().set_legacy_overlays(false);
     if let Some(key) = shown.preview().document().view_key() {
@@ -553,6 +659,22 @@ pub fn run(args: ViewerArgs, settings: Settings) {
             mutex,
             watch: None,
             settings,
+            wheel_accum_y: 0,
+            wheel_accum_x: 0,
+            zoom_wheel_accum: 0,
+            toc_wheel_accum: 0,
+            tab_wheel_accum: 0,
+            search_open: false,
+            search_focused: false,
+            search_select_all: false,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_index: None,
+            high_surrogate: None,
+            page_jump: None,
+            last_light_scheme,
+            last_dark_scheme,
+            has_outline,
         })
     });
 
@@ -829,17 +951,23 @@ unsafe fn dismiss(hwnd: HWND) {
         return;
     }
     // Placement is remembered as it would be on exit.
-    STATE.with(|s| {
+    // Call placement::save(hwnd) OUTSIDE the STATE borrow so SAVE_SETTING IPC never runs
+    // while STATE is mutably borrowed (preventing RefCell reentrancy aborts).
+    let save_place = STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
-            if v.shown.remembers_place() && v.settings.ui.remember_window_size && !hosted() {
-                placement::save(hwnd);
-            }
+            let should_save = v.shown.remembers_place() && v.settings.ui.remember_window_size && !hosted();
             v.list_press = None;
             v.canvas.release();
             v.shown.retire();
             v.hidden = true;
+            should_save
+        } else {
+            false
         }
     });
+    if save_place {
+        placement::save(hwnd);
+    }
     reset_transient_chrome(hwnd);
     let _ = ShowWindow(hwnd, SW_HIDE);
     host_closed();
@@ -850,7 +978,7 @@ unsafe fn dismiss(hwnd: HWND) {
     debug::emit(|| Event::Retired);
     // The Helper may not know: the close can come from this window's own key.
     if let Some(helper) = win_instance::helper_window() {
-        win_instance::send(helper, handover::RETIRED, None);
+        win_instance::send_blocking(helper, handover::RETIRED, None);
     }
     trace("retired");
 }
@@ -1024,7 +1152,7 @@ unsafe fn add_pin_item(hwnd: HWND) {
         return;
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, MF_STRING, IDM_PIN, w!("Pin\tP"));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_PIN, w!("置顶窗口\tP"));
 }
 
 unsafe fn check_pin_item(hwnd: HWND, checked: bool) {
@@ -1236,7 +1364,7 @@ fn query_default_app(hwnd: HWND) {
     let Some(ext) = ext else { return };
     if let Some(helper) = win_instance::helper_window() {
         let payload = handover::query_default_app(hwnd.0 as isize, &ext);
-        let _ = win_instance::send(helper, handover::QUERY_DEFAULT_APP, Some(Path::new(&payload)));
+        let _ = win_instance::send_blocking(helper, handover::QUERY_DEFAULT_APP, Some(Path::new(&payload)));
     }
 }
 
@@ -1305,14 +1433,36 @@ fn toggle_toc(hwnd: HWND) {
 
 /// Enter (non-media) or Open button: opens the current file (or drilled-in folder child) with its default Windows application.
 fn open_external(hwnd: HWND) {
+    use std::os::windows::io::AsRawHandle;
+    if STATE.with(|s| s.borrow().as_ref().is_some_and(in_archive_subview)) {
+        show_toast(hwnd, "压缩包内文件请先返回列表或导出");
+        return;
+    }
     let Some(path) = STATE.with(|s| s.borrow().as_ref().map(active_path)) else { return };
     if let Some(helper) = win_instance::helper_window() {
-        if win_instance::send(helper, handover::OPEN_EXTERNAL, Some(&path)) {
+        let anchor_file = super::container::anchor_for(&path);
+        let anchor = anchor_file.as_ref().map_or(0, |f| f.as_raw_handle() as isize);
+        let payload = handover::viewer_path_request(std::process::id(), hwnd.0 as isize, anchor, &path);
+        let accepted = win_instance::send_blocking(helper, handover::OPEN_EXTERNAL, Some(Path::new(&payload)));
+        drop(anchor_file);
+        if accepted {
             show_toast(hwnd, "正在使用默认应用打开...");
             return;
         }
+        if qlite::helper::intake::is_blocked_external_ext(&path) {
+            show_toast(hwnd, "出于安全限制，禁止直接运行此类型文件");
+            return;
+        }
+        if super::container::active() || super::sandbox::active() {
+            show_toast(hwnd, "出于安全限制，无法打开此文件");
+            return;
+        }
     }
-    if !super::container::active() {
+    if !super::container::active() && !super::sandbox::active() {
+        if qlite::helper::intake::is_blocked_external_ext(&path) {
+            show_toast(hwnd, "出于安全限制，禁止直接运行此类型文件");
+            return;
+        }
         let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
         unsafe {
             windows::Win32::UI::Shell::ShellExecuteW(
@@ -1330,15 +1480,33 @@ fn open_external(hwnd: HWND) {
 
 /// Ctrl+L or Folder button: opens Windows Explorer with the current file (or drilled-in folder child) selected.
 fn reveal_in_explorer(hwnd: HWND) {
+    use std::os::windows::io::AsRawHandle;
+    if STATE.with(|s| s.borrow().as_ref().is_some_and(in_archive_subview)) {
+        show_toast(hwnd, "压缩包内文件请先返回列表或导出");
+        return;
+    }
     let Some(path) = STATE.with(|s| s.borrow().as_ref().map(active_path)) else { return };
     if let Some(helper) = win_instance::helper_window() {
-        if win_instance::send(helper, handover::REVEAL_EXPLORER, Some(&path)) {
+        let anchor_file = super::container::anchor_for(&path);
+        let anchor = anchor_file.as_ref().map_or(0, |f| f.as_raw_handle() as isize);
+        let payload = handover::viewer_path_request(std::process::id(), hwnd.0 as isize, anchor, &path);
+        let accepted = win_instance::send_blocking(helper, handover::REVEAL_EXPLORER, Some(Path::new(&payload)));
+        drop(anchor_file);
+        if accepted {
             show_toast(hwnd, "已在资源管理器中定位");
             return;
         }
+        if super::container::active() || super::sandbox::active() {
+            show_toast(hwnd, "无法在资源管理器中定位此文件");
+            return;
+        }
     }
-    if !super::container::active() {
-        let args = format!("/select,\"{}\"", path.display());
+    if !super::container::active() && !super::sandbox::active() {
+        let text = path.to_string_lossy();
+        if text.contains('"') {
+            return;
+        }
+        let args = format!("/select,\"{text}\"");
         let wide: Vec<u16> = args.encode_utf16().chain(Some(0)).collect();
         unsafe {
             windows::Win32::UI::Shell::ShellExecuteW(
@@ -1351,6 +1519,80 @@ fn reveal_in_explorer(hwnd: HWND) {
             );
         }
         show_toast(hwnd, "已在资源管理器中定位");
+    }
+}
+
+/// Forces opening the currently shown file (or drilled-in folder child) as plain text.
+fn open_as_text(hwnd: HWND) {
+    let switched = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return false };
+        let path = active_path(v);
+        let mut ctx = v.settings.open_context(v.pdfium.clone());
+        ctx.host = super::platform::host();
+        ctx.copy_files = v.shown.pinned();
+        ctx.show_all = v.shown.shows_all();
+        let doc = documents::open_as_text(&path, &ctx);
+        v.shown.preview_mut().swap(doc);
+        v.shown.preview_mut().set_legacy_overlays(hosted());
+        v.list_press = None;
+        true
+    });
+    if switched {
+        reset_transient_chrome(hwnd);
+        show_toast(hwnd, "已按纯文本视图打开");
+        unsafe {
+            cancel_transition(hwnd);
+            set_title(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+/// Executes document side effects queued inside `Document::click` / `Preview::press` safely
+/// OUTSIDE `STATE.borrow_mut()` so outgoing IPC / shell calls never cause RefCell reentrancy.
+fn run_deferred_actions(hwnd: HWND) {
+    use super::platform::DeferredAction;
+    for action in super::platform::take_deferred_actions() {
+        match action {
+            DeferredAction::CopyText(text) => {
+                put_on_clipboard(hwnd, &text);
+                show_toast(hwnd, "已复制内容");
+            }
+            DeferredAction::LookUpHash(hex) => {
+                let sent = win_instance::helper_window()
+                    .is_some_and(|h| win_instance::send_blocking(h, handover::LOOK_UP_HASH, Some(Path::new(&hex))));
+                if !sent && !super::container::active() {
+                    if let Some(url) = handover::virustotal_url(&hex) {
+                        super::update::open_url(&url);
+                    }
+                }
+            }
+            DeferredAction::OpenUrl(url) => {
+                let trimmed = url.trim();
+                if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                    if !super::container::active() {
+                        super::update::open_url(trimmed);
+                    } else {
+                        show_toast(hwnd, "沙盒模式下无法直接打开外部链接");
+                    }
+                }
+            }
+            DeferredAction::ViewerAction(act) => {
+                if act == "open_external" {
+                    open_external(hwnd);
+                } else if act == "reveal_explorer" {
+                    reveal_in_explorer(hwnd);
+                } else if act == "open_as_text" {
+                    open_as_text(hwnd);
+                } else if let Some(msg) = act.strip_prefix("toast:") {
+                    let msg = msg.trim();
+                    if !msg.is_empty() {
+                        show_toast(hwnd, msg.to_string());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1380,6 +1622,7 @@ fn toggle_docx_mode(hwnd: HWND) {
                 v.shown.preview_mut().scroll_to_y(target_y);
             }
         }
+        v.has_outline = v.shown.preview().outline().len() >= 2;
         Some((upgrading, exact))
     });
     match outcome {
@@ -1433,7 +1676,8 @@ fn toggle_image_checker(hwnd: HWND) {
     }
 }
 
-/// T or Theme button: quick toggle between LightClassic and DarkGraphite.
+/// T or Theme button: toggles between the remembered light and dark schemes, persisting
+/// via `Change::Scheme` so the choice survives restarts and keeps the tray synced.
 fn quick_toggle_theme(hwnd: HWND) {
     if hosted() {
         return;
@@ -1441,22 +1685,35 @@ fn quick_toggle_theme(hwnd: HWND) {
     let next = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let v = s.as_mut()?;
-        let scheme = if v.settings.ui.scheme.is_dark() { Scheme::LightClassic } else { Scheme::DarkGraphite };
-        v.settings.ui.scheme = scheme;
-        v.settings.theme = if scheme.is_dark() { Choice::Dark } else { Choice::Light };
-        documents::theme::set_scheme(scheme);
-        Some(scheme)
+        let cur = documents::theme::scheme();
+        if cur.is_dark() {
+            v.last_dark_scheme = cur;
+        } else {
+            v.last_light_scheme = cur;
+        }
+        let next_scheme = if cur.is_dark() {
+            v.last_light_scheme
+        } else {
+            v.last_dark_scheme
+        };
+        v.settings.ui.scheme = next_scheme;
+        v.settings.theme = if next_scheme.is_dark() { Choice::Dark } else { Choice::Light };
+        documents::theme::set_scheme(next_scheme);
+        Some(next_scheme)
     });
     if let Some(scheme) = next {
         win_theme::title_bar(hwnd, scheme.is_dark());
         unsafe {
             apply_win_chrome_attrs(hwnd);
         }
+        // Persist strictly outside STATE.borrow_mut() so Helper IPC never re-enters RefCell.
+        super::settings_save::save(Change::Scheme(scheme));
         show_toast(hwnd, format!("主题已切换：{}", scheme.label()));
     }
 }
 
-/// Ctrl+C or Copy button: copies selected text if any; with `fallback_path`, copies the file path.
+/// Ctrl+C or Copy button: copies selected text/cells if any, else copies image bitmap (`CF_DIB`),
+/// and with `fallback_path` falls back to copying the active file path.
 fn copy_action(hwnd: HWND, fallback_path: bool) {
     let copied = STATE.with(|s| s.borrow_mut().as_mut().and_then(|v| v.shown.preview_mut().copy(&v.gdi)));
     if let Some(text) = copied {
@@ -1464,10 +1721,515 @@ fn copy_action(hwnd: HWND, fallback_path: bool) {
         show_toast(hwnd, "已复制选中内容");
         return;
     }
+    let img = STATE.with(|s| s.borrow_mut().as_mut().and_then(|v| v.shown.preview_mut().copy_image()));
+    if let Some(bmp) = img {
+        if put_image_on_clipboard(hwnd, &bmp) {
+            show_toast(hwnd, "已复制图片");
+            return;
+        }
+        if !fallback_path {
+            show_toast(hwnd, "复制图片失败");
+            return;
+        }
+    }
     if fallback_path {
-        if let Some(path) = STATE.with(|s| s.borrow().as_ref().map(|v| active_path(v).to_string_lossy().into_owned())) {
-            put_on_clipboard(hwnd, &path);
-            show_toast(hwnd, "已复制路径");
+        copy_file_path_action(hwnd);
+    }
+}
+
+fn copy_image_action(hwnd: HWND) {
+    let img = STATE.with(|s| s.borrow_mut().as_mut().and_then(|v| v.shown.preview_mut().copy_image()));
+    if let Some(bmp) = img {
+        if put_image_on_clipboard(hwnd, &bmp) {
+            show_toast(hwnd, "已复制图片");
+        } else {
+            show_toast(hwnd, "复制图片失败");
+        }
+    }
+}
+
+fn copy_file_path_action(hwnd: HWND) {
+    if let Some(path) = STATE.with(|s| s.borrow().as_ref().map(|v| active_path(v).to_string_lossy().into_owned())) {
+        put_on_clipboard(hwnd, &path);
+        show_toast(hwnd, "已复制路径");
+    }
+}
+
+/// Maximum total CF_DIB byte size accepted by the Helper (`COPY_IMAGE` IPC limit = 16 MiB).
+const MAX_CLIPBOARD_DIB_BYTES: usize = 16 * 1024 * 1024;
+
+/// Encodes a top-down 32-bit BGRx [`Bitmap`] into a Windows `CF_DIB` buffer (40-byte
+/// `BITMAPINFOHEADER`, `biBitCount = 32`, `biCompression = BI_RGB`, positive `biHeight`
+/// bottom-up rows with opaque alpha byte `0xFF`) so WeChat, Feishu, Word and Paint paste upright.
+fn bitmap_to_dib(bmp: &Bitmap) -> Option<Vec<u8>> {
+    if bmp.width <= 0 || bmp.height <= 0 {
+        return None;
+    }
+    let sw = bmp.width as usize;
+    let sh = bmp.height as usize;
+    let src_row_bytes = sw.checked_mul(4)?;
+    let src_total = src_row_bytes.checked_mul(sh)?;
+    if bmp.bgrx.len() < src_total {
+        return None;
+    }
+
+    // Fit cleanly inside the 16 MiB IPC ceiling (e.g. a 2048x2048 image + 40B header).
+    let max_pixels = (MAX_CLIPBOARD_DIB_BYTES - 40) / 4;
+    let (dw, dh, downscale) = if sw.saturating_mul(sh) > max_pixels {
+        let ratio = (max_pixels as f64 / (sw as f64 * sh as f64)).sqrt();
+        let nw = ((sw as f64 * ratio).floor() as usize).max(1);
+        let nh = ((sh as f64 * ratio).floor() as usize).max(1);
+        (nw, nh, true)
+    } else {
+        (sw, sh, false)
+    };
+
+    let dst_row_bytes = dw.checked_mul(4)?;
+    let pixel_bytes = dst_row_bytes.checked_mul(dh)?;
+    let total_bytes = 40usize.checked_add(pixel_bytes)?;
+    let mut dib = Vec::with_capacity(total_bytes);
+
+    // 40-byte BITMAPINFOHEADER (little-endian).
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(dw as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(dh as i32).to_le_bytes()); // biHeight (>0 = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    if !downscale {
+        for row in (0..sh).rev() {
+            let start = row * src_row_bytes;
+            let row_slice = &bmp.bgrx[start..start + src_row_bytes];
+            for px in row_slice.chunks_exact(4) {
+                dib.extend_from_slice(&[px[0], px[1], px[2], 0xFF]);
+            }
+        }
+    } else {
+        for dy in (0..dh).rev() {
+            let sy = (dy * sh / dh).min(sh - 1);
+            let row_off = sy * src_row_bytes;
+            for dx in 0..dw {
+                let sx = (dx * sw / dw).min(sw - 1);
+                let i = row_off + sx * 4;
+                dib.extend_from_slice(&[bmp.bgrx[i], bmp.bgrx[i + 1], bmp.bgrx[i + 2], 0xFF]);
+            }
+        }
+    }
+    Some(dib)
+}
+
+/// Puts packed `CF_DIB` bytes on the clipboard, owned by `hwnd`. Also called by `helper.rs`
+/// when relaying `COPY_IMAGE` from an AppContainer Viewer.
+pub(crate) fn clipboard_dib(hwnd: HWND, dib: &[u8]) -> bool {
+    if dib.len() < 40 {
+        return false;
+    }
+    unsafe {
+        use windows::Win32::{
+            Foundation::{GlobalFree, HANDLE, HGLOBAL},
+            System::{DataExchange::*, Memory::*, Ole::CF_DIB},
+        };
+        let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, dib.len()) else { return false };
+        let ptr = GlobalLock(mem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(mem);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
+        let _ = GlobalUnlock(mem);
+        if OpenClipboard(hwnd).is_err() {
+            let _ = GlobalFree(mem);
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = SetClipboardData(CF_DIB.0 as u32, HANDLE(mem.0)).is_ok();
+        if !ok {
+            let _ = GlobalFree(HGLOBAL(mem.0));
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Puts `bmp` on the Windows clipboard (`CF_DIB`). Must NEVER be called while `STATE` is borrowed.
+fn put_image_on_clipboard(hwnd: HWND, bmp: &Bitmap) -> bool {
+    let Some(dib) = bitmap_to_dib(bmp) else { return false };
+    if !super::container::active() && clipboard_dib(hwnd, &dib) {
+        return true;
+    }
+    let Some(helper) = win_instance::helper_window() else { return false };
+    unsafe {
+        use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+        let cds = COPYDATASTRUCT {
+            dwData: handover::COPY_IMAGE,
+            cbData: dib.len() as u32,
+            lpData: dib.as_ptr() as *mut _,
+        };
+        let mut result = 0usize;
+        let ok = SendMessageTimeoutW(
+            helper,
+            WM_COPYDATA,
+            WPARAM(hwnd.0 as usize),
+            LPARAM(&cds as *const COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            3000,
+            Some(&mut result),
+        );
+        ok.0 != 0 && result != 0
+    }
+}
+
+/// Reads plain UTF-16 text from the Windows clipboard (`CF_UNICODETEXT`), for `Ctrl+V` in search.
+fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        use windows::Win32::{
+            Foundation::HGLOBAL,
+            System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT},
+        };
+        if OpenClipboard(hwnd).is_err() {
+            return None;
+        }
+        let out = GetClipboardData(CF_UNICODETEXT.0 as u32).ok().and_then(|h| {
+            let hmem = HGLOBAL(h.0);
+            let ptr = GlobalLock(hmem) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let max_units = (GlobalSize(hmem) / 2).min(4096);
+            let slice = std::slice::from_raw_parts(ptr, max_units);
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let text = String::from_utf16_lossy(&slice[..len]);
+            let _ = GlobalUnlock(hmem);
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+fn scroll_to_search_hit(v: &mut Viewer, hit: &SearchHit) {
+    let vp = v.shown.preview().viewport();
+    let target_y = if let Some(page) = hit.page {
+        if hit.y > 0 {
+            hit.y
+        } else {
+            v.shown.preview().document().page_scroll(&vp, page).unwrap_or(0)
+        }
+    } else {
+        (hit.y - vp.height / 3).max(0)
+    };
+    v.shown.preview_mut().scroll_to_y(target_y);
+}
+
+fn open_search(hwnd: HWND) {
+    if hosted() {
+        return;
+    }
+    let changed = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return false };
+        let selected = v
+            .shown
+            .preview_mut()
+            .copy(&v.gdi)
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && !t.contains(['\r', '\n']) && t.chars().count() <= 80);
+
+        v.chrome.close_more_menu();
+        v.chrome.close_context_menu();
+        v.page_jump = None;
+        v.search_open = true;
+        v.search_focused = true;
+        v.high_surrogate = None;
+
+        if let Some(sel) = selected {
+            v.search_query = sel;
+            v.search_select_all = true;
+            let q = v.search_query.clone();
+            let hits = v.shown.preview_mut().search(&q, &v.gdi);
+            let idx = (!hits.is_empty()).then_some(0);
+            v.shown.preview_mut().set_search_highlight(&q, idx);
+            if let Some(hit) = idx.and_then(|i| hits.get(i)) {
+                scroll_to_search_hit(v, hit);
+            }
+            v.search_hits = hits;
+            v.search_index = idx;
+        } else if !v.search_query.is_empty() {
+            v.search_select_all = true;
+            let q = v.search_query.clone();
+            if v.search_hits.is_empty() {
+                let hits = v.shown.preview_mut().search(&q, &v.gdi);
+                let idx = (!hits.is_empty()).then_some(0);
+                v.shown.preview_mut().set_search_highlight(&q, idx);
+                v.search_hits = hits;
+                v.search_index = idx;
+            } else {
+                v.shown.preview_mut().set_search_highlight(&q, v.search_index);
+            }
+        }
+        true
+    });
+    if changed {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+fn close_search(hwnd: HWND) {
+    let closed = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return false };
+        if !v.search_open {
+            return false;
+        }
+        v.search_open = false;
+        v.search_focused = false;
+        v.search_select_all = false;
+        v.search_hits.clear();
+        v.search_index = None;
+        v.high_surrogate = None;
+        v.shown.preview_mut().set_search_highlight("", None);
+        true
+    });
+    if closed {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+fn run_search_query(hwnd: HWND, jump: bool) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return };
+        let q = v.search_query.clone();
+        if q.is_empty() {
+            v.search_hits.clear();
+            v.search_index = None;
+            v.shown.preview_mut().set_search_highlight("", None);
+            return;
+        }
+        let hits = v.shown.preview_mut().search(&q, &v.gdi);
+        if hits.is_empty() {
+            v.search_hits = hits;
+            v.search_index = None;
+            v.shown.preview_mut().set_search_highlight(&q, None);
+            return;
+        }
+        let cur_y = v.shown.preview().viewport().scroll_y;
+        let idx = hits.iter().position(|h| h.y >= cur_y).unwrap_or(0);
+        v.shown.preview_mut().set_search_highlight(&q, Some(idx));
+        if jump {
+            if let Some(hit) = hits.get(idx) {
+                scroll_to_search_hit(v, hit);
+            }
+        }
+        v.search_hits = hits;
+        v.search_index = Some(idx);
+    });
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+fn step_search_match(hwnd: HWND, forward: bool) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return };
+        if v.search_query.is_empty() {
+            return;
+        }
+        if v.search_hits.is_empty() {
+            let q = v.search_query.clone();
+            let hits = v.shown.preview_mut().search(&q, &v.gdi);
+            if hits.is_empty() {
+                v.search_index = None;
+                v.shown.preview_mut().set_search_highlight(&q, None);
+                return;
+            }
+            v.search_hits = hits;
+            v.search_index = None;
+        }
+        let len = v.search_hits.len();
+        let next_idx = match v.search_index {
+            Some(cur) if forward => (cur + 1) % len,
+            Some(cur) => (cur + len - 1) % len,
+            None if forward => 0,
+            None => len - 1,
+        };
+        v.search_index = Some(next_idx);
+        let q = v.search_query.clone();
+        v.shown.preview_mut().set_search_highlight(&q, Some(next_idx));
+        let hit = v.search_hits[next_idx].clone();
+        scroll_to_search_hit(v, &hit);
+    });
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+fn paste_into_search(hwnd: HWND) {
+    // Read clipboard strictly outside STATE borrow.
+    let Some(raw) = read_clipboard_text(hwnd) else { return };
+    let clean: String = raw
+        .chars()
+        .take_while(|&c| c != '\r' && c != '\n')
+        .filter(|&c| c >= ' ' && c != '\x7F')
+        .take(128)
+        .collect();
+    if clean.is_empty() {
+        return;
+    }
+    let updated = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return false };
+        if !v.search_open || !v.search_focused {
+            return false;
+        }
+        if v.search_select_all {
+            v.search_query.clear();
+            v.search_select_all = false;
+        }
+        let room = 128usize.saturating_sub(v.search_query.chars().count());
+        for ch in clean.chars().take(room) {
+            v.search_query.push(ch);
+        }
+        true
+    });
+    if updated {
+        run_search_query(hwnd, true);
+    }
+}
+
+fn toggle_page_jump(hwnd: HWND) {
+    let toggled = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return false };
+        v.search_focused = false;
+        v.search_select_all = false;
+        if v.page_jump.is_some() {
+            v.page_jump = None;
+        } else {
+            v.page_jump = Some(String::new());
+        }
+        true
+    });
+    if toggled {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+fn commit_page_jump(hwnd: HWND) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return };
+        let Some(buf) = v.page_jump.take() else { return };
+        let Ok(page) = buf.trim().parse::<usize>() else { return };
+        if page == 0 {
+            return;
+        }
+        let vp = v.shown.preview().viewport();
+        let doc = v.shown.preview().document();
+        let total = v.shown.preview().page_count().unwrap_or_else(|| count_pages(doc, &vp));
+        if total == 0 {
+            return;
+        }
+        let target_page = page.clamp(1, total) - 1;
+        let target_y = doc.page_scroll(&vp, target_page);
+        if let Some(y) = target_y {
+            v.shown.preview_mut().scroll_to_y(y);
+        }
+    });
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+fn zoom_step(hwnd: HWND, notches: i32) {
+    STATE.with(|s| {
+        if let Some(v) = s.borrow_mut().as_mut() {
+            v.shown.preview_mut().zoom_step(notches);
+        }
+    });
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+fn zoom_reset(hwnd: HWND) {
+    let changed = STATE.with(|s| {
+        s.borrow_mut().as_mut().is_some_and(|v| v.shown.preview_mut().zoom_reset())
+    });
+    if changed {
+        show_toast(hwnd, "已重置缩放 100%");
+    }
+}
+
+fn cycle_sheet_tab(hwnd: HWND, forward: bool) {
+    let switched = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let v = s.as_mut()?;
+        let name = v.shown.preview_mut().cycle_tab(forward)?;
+        if v.search_open {
+            v.search_hits.clear();
+            v.search_index = None;
+            v.shown.preview_mut().set_search_highlight("", None);
+        }
+        Some(name)
+    });
+    if let Some(name) = switched {
+        show_toast(hwnd, format!("工作表：{name}"));
+    }
+}
+
+fn toggle_wrap(hwnd: HWND) {
+    let next = STATE.with(|s| {
+        s.borrow_mut().as_mut().and_then(|v| v.shown.preview_mut().toggle_wrap())
+    });
+    if let Some(on) = next {
+        show_toast(hwnd, if on { "已开启自动换行" } else { "已关闭自动换行" });
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+/// Jumps directly back to breadcrumb `depth` (`0` = root container, `1..` = nested folders),
+/// with reverse slide/crossfade transition and full transient state cleanup.
+fn go_back_to_depth(hwnd: HWND, depth: usize) {
+    let returned = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return None };
+        if !v.shown.preview().document().in_subview() {
+            return None;
+        }
+        let old_snap = capture_doc_snapshot(v);
+        if !v.shown.preview_mut().go_back_to(depth) {
+            return None;
+        }
+        v.list_press = None;
+        v.file_size = active_file_size(v);
+        if let Some(key) = v.shown.preview().document().view_key() {
+            v.shown.preview_mut().set_mode(v.settings.view_mode(key));
+        }
+        Some(old_snap)
+    });
+    if let Some(old_snap) = returned {
+        reset_transient_chrome(hwnd);
+        query_default_app(hwnd);
+        unsafe {
+            start_transition(hwnd, old_snap, TransitionKind::Back, TRANSITION_NAV_MS);
+            set_title(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
         }
     }
 }
@@ -1521,6 +2283,7 @@ fn handle_chrome_action(hwnd: HWND, action: ChromeAction) {
             dismiss(hwnd);
         },
         ChromeAction::GoBack => go_back_subview(hwnd),
+        ChromeAction::GoBackTo(depth) => go_back_to_depth(hwnd, depth),
         ChromeAction::OpenSettings => open_settings(hwnd),
         ChromeAction::JumpOutline(idx) => {
             let jumped = STATE.with(|s| {
@@ -1555,9 +2318,41 @@ fn handle_chrome_action(hwnd: HWND, action: ChromeAction) {
                 let _ = InvalidateRect(hwnd, None, false);
             }
         }
+        ChromeAction::ScrollToX(x) => {
+            STATE.with(|s| {
+                if let Some(v) = s.borrow_mut().as_mut() {
+                    v.shown.preview_mut().scroll_to_x(x);
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
         ChromeAction::ToggleMoreMenu => unsafe {
             let _ = InvalidateRect(hwnd, None, false);
         },
+        ChromeAction::ResetZoom => zoom_reset(hwnd),
+        ChromeAction::TogglePageJump => toggle_page_jump(hwnd),
+        ChromeAction::FocusSearch => {
+            STATE.with(|s| {
+                if let Some(v) = s.borrow_mut().as_mut() {
+                    v.search_focused = true;
+                    v.search_select_all = false;
+                    v.page_jump = None;
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        ChromeAction::SearchPrev => step_search_match(hwnd, false),
+        ChromeAction::SearchNext => step_search_match(hwnd, true),
+        ChromeAction::CloseSearch => close_search(hwnd),
+        ChromeAction::CopySelection => copy_action(hwnd, false),
+        ChromeAction::CopyImage => copy_image_action(hwnd),
+        ChromeAction::CopyFilePath => copy_file_path_action(hwnd),
+        ChromeAction::OpenSearch => open_search(hwnd),
+        ChromeAction::ToggleWrap => toggle_wrap(hwnd),
         ChromeAction::Brick(id) => match id.as_str() {
             "toc" => toggle_toc(hwnd),
             "pin" => toggle_pin(hwnd),
@@ -1781,24 +2576,32 @@ fn set_pointer(hwnd: HWND) {
 }
 
 /// Draws in the theme the Viewer's choice means now (Windows' app mode for "system"), title
-/// bar included. Repaints only if that changed.
+/// bar included, preserving remembered light/dark scheme preferences. Repaints only if changed.
 fn apply_theme(hwnd: HWND) {
-    let Some(choice) = STATE.with(|s| s.borrow().as_ref().map(|v| v.settings.theme)) else { return };
     // A hosted Preview keeps the host's theme; closing it goes back to the user's.
     if hosted() {
         return;
     }
-    let dark = win_theme::resolve(choice);
-    if dark == documents::theme::is_dark() {
-        return;
-    }
-    documents::theme::set_dark(dark);
-    STATE.with(|s| {
-        if let Some(v) = s.borrow_mut().as_mut() {
-            v.settings.ui.scheme = documents::theme::scheme();
+    let next_scheme = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let v = s.as_mut()?;
+        let eff = resolve_effective_scheme(
+            v.settings.theme,
+            v.settings.ui.scheme,
+            v.last_light_scheme,
+            v.last_dark_scheme,
+        );
+        if eff == documents::theme::scheme() {
+            return None;
         }
+        documents::theme::set_scheme(eff);
+        if v.settings.theme != Choice::System {
+            v.settings.ui.scheme = eff;
+        }
+        Some(eff)
     });
-    win_theme::title_bar(hwnd, dark);
+    let Some(scheme) = next_scheme else { return };
+    win_theme::title_bar(hwnd, scheme.is_dark());
     unsafe {
         apply_win_chrome_attrs(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
@@ -1890,15 +2693,151 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_KEYDOWN => {
                 use qlite::hotkey::Action;
                 let vk = VIRTUAL_KEY(wparam.0 as u16);
-                // Pressing Esc while the overflow menu is open closes the menu first.
+                let mods = current_mods();
+
+                // Pressing Esc dismisses transient overlays first (never closing the window while one is open).
                 if vk == VK_ESCAPE && !hosted() {
-                    let closed = STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|v| v.chrome.close_more_menu()));
-                    if closed {
+                    let dismissed = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let Some(v) = s.as_mut() else { return 0u8 };
+                        if v.chrome.close_context_menu() {
+                            return 1;
+                        }
+                        if v.chrome.close_more_menu() {
+                            return 1;
+                        }
+                        if v.page_jump.take().is_some() {
+                            return 1;
+                        }
+                        if v.search_open {
+                            return 2;
+                        }
+                        0
+                    });
+                    if dismissed == 1 {
                         let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
+                    if dismissed == 2 {
+                        close_search(hwnd);
+                        return LRESULT(0);
+                    }
                 }
-                let mods = current_mods();
+
+                // Inline page-jump input mode inside the bottom-right page pill.
+                let jumping_page = STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.page_jump.is_some()));
+                if jumping_page {
+                    if vk == VK_RETURN {
+                        commit_page_jump(hwnd);
+                        return LRESULT(0);
+                    }
+                    if vk == VK_BACK {
+                        STATE.with(|s| {
+                            if let Some(buf) = s.borrow_mut().as_mut().and_then(|v| v.page_jump.as_mut()) {
+                                buf.pop();
+                            }
+                        });
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return LRESULT(0);
+                    }
+                    if !mods.ctrl && !mods.alt && !mods.win {
+                        return LRESULT(0);
+                    }
+                }
+
+                // In-document Ctrl+F search capsule keyboard handling.
+                let (search_open, search_focused) = STATE.with(|s| {
+                    s.borrow().as_ref().map_or((false, false), |v| (v.search_open, v.search_focused))
+                });
+                if search_open && vk == VK_F3 && !mods.ctrl && !mods.alt && !mods.win {
+                    step_search_match(hwnd, !mods.shift);
+                    return LRESULT(0);
+                }
+                if search_open && search_focused {
+                    if vk == VK_RETURN && !mods.ctrl && !mods.alt && !mods.win {
+                        step_search_match(hwnd, !mods.shift);
+                        return LRESULT(0);
+                    }
+                    if vk == VK_BACK && !mods.alt && !mods.win {
+                        let changed = STATE.with(|s| {
+                            let mut s = s.borrow_mut();
+                            let Some(v) = s.as_mut() else { return false };
+                            if v.search_query.is_empty() {
+                                return false;
+                            }
+                            if mods.ctrl || v.search_select_all {
+                                v.search_query.clear();
+                                v.search_select_all = false;
+                            } else {
+                                v.search_query.pop();
+                            }
+                            true
+                        });
+                        if changed {
+                            run_search_query(hwnd, true);
+                        }
+                        return LRESULT(0);
+                    }
+                    if vk == VK_DELETE && !mods.ctrl && !mods.alt && !mods.win {
+                        let changed = STATE.with(|s| {
+                            let mut s = s.borrow_mut();
+                            let Some(v) = s.as_mut() else { return false };
+                            if v.search_query.is_empty() {
+                                return false;
+                            }
+                            v.search_query.clear();
+                            v.search_select_all = false;
+                            true
+                        });
+                        if changed {
+                            run_search_query(hwnd, true);
+                        }
+                        return LRESULT(0);
+                    }
+                    if mods.ctrl && !mods.alt && !mods.win {
+                        match vk {
+                            VK_F if !mods.shift => {
+                                open_search(hwnd);
+                                return LRESULT(0);
+                            }
+                            VK_V if !mods.shift => {
+                                paste_into_search(hwnd);
+                                return LRESULT(0);
+                            }
+                            VK_A if !mods.shift => {
+                                STATE.with(|s| {
+                                    if let Some(v) = s.borrow_mut().as_mut() {
+                                        v.search_select_all = !v.search_query.is_empty();
+                                    }
+                                });
+                                let _ = InvalidateRect(hwnd, None, false);
+                                return LRESULT(0);
+                            }
+                            VK_C if !mods.shift => {
+                                let text = STATE.with(|s| {
+                                    s.borrow()
+                                        .as_ref()
+                                        .filter(|v| !v.search_query.is_empty())
+                                        .map(|v| v.search_query.clone())
+                                });
+                                if let Some(q) = text {
+                                    put_on_clipboard(hwnd, &q);
+                                }
+                                return LRESULT(0);
+                            }
+                            VK_G => {
+                                step_search_match(hwnd, !mods.shift);
+                                return LRESULT(0);
+                            }
+                            _ => {}
+                        }
+                    } else if !mods.alt && !mods.win && !matches!(vk, VK_PRIOR | VK_NEXT) {
+                        // Let TranslateMessage -> WM_CHAR handle printable characters without
+                        // firing Space/P/F/T/M/C/R/B window shortcuts.
+                        return LRESULT(0);
+                    }
+                }
+
                 match key_action(vk) {
                     Some(Action::PreviewKey) => close_on_preview_key(hwnd),
                     Some(Action::Close) => dismiss(hwnd),
@@ -1911,6 +2850,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     Some(Action::Pin) => toggle_pin(hwnd),
                     Some(Action::ToggleView) => toggle_view(hwnd),
                     Some(Action::Reload) => reload_with_toast(hwnd),
+                    Some(Action::ZoomIn) => zoom_step(hwnd, 1),
+                    Some(Action::ZoomOut) => zoom_step(hwnd, -1),
+                    Some(Action::ZoomReset) => zoom_reset(hwnd),
                     Some(Action::Play(key)) => {
                         if key == qlite::documents::media::PlayKey::Toggle && !mods.any() {
                             let outcome = STATE.with(|s| {
@@ -1973,7 +2915,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         }
                     }
                     None => {
-                        if vk == VK_OEM_COMMA && mods.ctrl && !mods.shift && !mods.alt && !mods.win {
+                        if vk == VK_F && mods.ctrl && !mods.shift && !mods.alt && !mods.win {
+                            open_search(hwnd);
+                        } else if vk == VK_TAB && mods.ctrl && !mods.alt && !mods.win {
+                            cycle_sheet_tab(hwnd, !mods.shift);
+                        } else if vk == VK_OEM_COMMA && mods.ctrl && !mods.shift && !mods.alt && !mods.win {
                             open_settings(hwnd);
                         } else if vk == VK_L && mods.ctrl && mods.shift && !mods.alt && !mods.win {
                             toggle_toc(hwnd);
@@ -1994,26 +2940,108 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
-            // An Alt+ preview key arrives as a system key.
-            WM_SYSKEYDOWN if key_action(VIRTUAL_KEY(wparam.0 as u16)) == Some(qlite::hotkey::Action::PreviewKey) => {
-                close_on_preview_key(hwnd);
+            WM_CHAR => {
+                let unit = (wparam.0 & 0xFFFF) as u16;
+                // Inline page-jump accepts ASCII digits only.
+                let page_jump_handled = STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let Some(v) = s.as_mut() else { return false };
+                    let Some(buf) = v.page_jump.as_mut() else { return false };
+                    if (b'0' as u16..=b'9' as u16).contains(&unit) && buf.len() < 6 {
+                        buf.push(unit as u8 as char);
+                    }
+                    true
+                });
+                if page_jump_handled {
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+                // Ctrl+F search input text entry (filters control characters < 0x20 and 0x7F).
+                let appended = STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let Some(v) = s.as_mut() else { return false };
+                    if !v.search_open || !v.search_focused {
+                        return false;
+                    }
+                    if (0xD800..=0xDBFF).contains(&unit) {
+                        v.high_surrogate = Some(unit);
+                        return false;
+                    }
+                    let ch = if (0xDC00..=0xDFFF).contains(&unit) {
+                        let Some(hi) = v.high_surrogate.take() else { return false };
+                        let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
+                        match char::from_u32(cp) {
+                            Some(c) => c,
+                            None => return false,
+                        }
+                    } else {
+                        v.high_surrogate = None;
+                        if unit < 0x20 || unit == 0x7F {
+                            return false;
+                        }
+                        match char::from_u32(unit as u32) {
+                            Some(c) => c,
+                            None => return false,
+                        }
+                    };
+                    if v.search_select_all {
+                        v.search_query.clear();
+                        v.search_select_all = false;
+                    }
+                    if v.search_query.chars().count() < 128 {
+                        v.search_query.push(ch);
+                        return true;
+                    }
+                    false
+                });
+                if appended {
+                    run_search_query(hwnd, true);
+                }
                 LRESULT(0)
             }
+            // An Alt+ preview key or Alt+Z line-wrap toggle arrives as a system key.
+            WM_SYSKEYDOWN => {
+                let vk = VIRTUAL_KEY(wparam.0 as u16);
+                if key_action(vk) == Some(qlite::hotkey::Action::PreviewKey) {
+                    close_on_preview_key(hwnd);
+                    return LRESULT(0);
+                }
+                let mods = current_mods();
+                if vk == VK_Z && mods.alt && !mods.ctrl && !mods.shift && !mods.win {
+                    toggle_wrap(hwnd);
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            // Suppress Windows error beep when Alt+Z is handled, keeping Alt+Space system menu intact.
+            WM_SYSCHAR if matches!(wparam.0 as u16, 0x5A | 0x7A) => LRESULT(0),
             WM_LBUTTONDOWN => {
                 let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+                let mut overlay_changed = false;
                 if !hosted() {
-                    let chrome_hit = STATE.with(|s| {
+                    let (chrome_hit, cleared_input) = STATE.with(|s| {
                         let mut s = s.borrow_mut();
-                        let v = s.as_mut()?;
-                        if !v.chrome.is_more_open() && !v.chrome.hit_chrome(x, y) {
-                            return None;
+                        let Some(v) = s.as_mut() else { return (None, false) };
+                        let mut cleared = false;
+                        if v.page_jump.is_some() && !v.chrome.is_over_page_pill(x, y) {
+                            v.page_jump = None;
+                            cleared = true;
                         }
-                        let extent_h = v.shown.preview().extent().height;
+                        if v.search_focused && !v.chrome.is_over_search(x, y) {
+                            v.search_focused = false;
+                            v.search_select_all = false;
+                            cleared = true;
+                        }
+                        if !v.chrome.is_context_menu_open() && !v.chrome.is_more_open() && !v.chrome.hit_chrome(x, y) {
+                            return (None, cleared);
+                        }
+                        let extent = v.shown.preview().extent();
                         let scroll_y = v.shown.preview().viewport().scroll_y;
-                        let action = v.chrome.on_mouse_down(x, y, extent_h, scroll_y);
+                        let action = v.chrome.on_mouse_down(x, y, extent, scroll_y);
                         let dragging = v.chrome.is_chrome_dragging();
-                        Some((action, dragging))
+                        (Some((action, dragging)), cleared)
                     });
+                    overlay_changed = cleared_input;
                     if let Some((action, dragging)) = chrome_hit {
                         let _ = KillTimer(hwnd, TOOLTIP_TIMER);
                         if dragging {
@@ -2079,13 +3107,76 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         query_default_app(hwnd);
                         set_title(hwnd);
                     }
-                    if repaint || subview_changed {
+                    if repaint || subview_changed || overlay_changed {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 } else {
                     click(hwnd, dx, dy, wparam.0 & MK_SHIFT != 0);
+                    if overlay_changed {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
                 set_pointer(hwnd);
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN => {
+                if !hosted() {
+                    let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+                    let repaint = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let Some(v) = s.as_mut() else { return false };
+                        let mut rep = false;
+                        if v.chrome.close_context_menu() {
+                            rep = true;
+                        }
+                        if v.chrome.close_more_menu() {
+                            rep = true;
+                        }
+                        if v.page_jump.take().is_some() {
+                            rep = true;
+                        }
+                        if v.search_focused && !v.chrome.is_over_search(x, y) {
+                            v.search_focused = false;
+                            v.search_select_all = false;
+                            rep = true;
+                        }
+                        rep
+                    });
+                    if repaint {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                if !hosted() {
+                    let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+                    let opened = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let Some(v) = s.as_mut() else { return false };
+                        let dr = v.chrome.doc_rect();
+                        let in_doc = x >= dr.x && x < dr.right() && y >= dr.y && y < dr.bottom();
+                        if in_doc && !v.chrome.hit_chrome(x, y) {
+                            v.chrome.open_context_menu(x, y);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if opened {
+                        let _ = KillTimer(hwnd, TOOLTIP_TIMER);
+                        let _ = InvalidateRect(hwnd, None, false);
+                        set_pointer(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_XBUTTONDOWN => {
+                // Mouse side Back button (XBUTTON1 = 1) navigates back out of drilled-in subviews.
+                if ((wparam.0 >> 16) & 0xFFFF) == 1 {
+                    go_back_subview(hwnd);
+                    return LRESULT(1);
+                }
                 LRESULT(0)
             }
             // The middle button moves the content in any Preview, over text and cells too.
@@ -2095,7 +3186,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let consumed = STATE.with(|s| {
                         let mut s = s.borrow_mut();
                         let Some(v) = s.as_mut() else { return false };
-                        if v.chrome.close_more_menu() {
+                        if v.chrome.close_context_menu() || v.chrome.close_more_menu() {
                             return true;
                         }
                         v.chrome.hit_chrome(x, y)
@@ -2119,7 +3210,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
                 if !hosted() {
                     let on_chrome = STATE.with(|s| {
-                        s.borrow().as_ref().is_some_and(|v| v.chrome.is_more_open() || v.chrome.hit_chrome(x, y))
+                        s.borrow().as_ref().is_some_and(|v| {
+                            v.chrome.is_context_menu_open() || v.chrome.is_more_open() || v.chrome.hit_chrome(x, y)
+                        })
                     });
                     if on_chrome {
                         return LRESULT(0);
@@ -2148,8 +3241,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         if !v.chrome.is_chrome_dragging() {
                             return None;
                         }
-                        let extent_h = v.shown.preview().extent().height;
-                        Some(v.chrome.on_mouse_drag(x, y, extent_h))
+                        let extent = v.shown.preview().extent();
+                        Some(v.chrome.on_mouse_drag(x, y, extent))
                     });
                     if let Some(maybe_action) = chrome_drag {
                         if let Some(action) = maybe_action {
@@ -2408,40 +3501,170 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(1)
             }
             // Windows sends the wheel to the window under the cursor, so this scrolls the
-            // Preview while Explorer keeps the focus.
+            // Preview while Explorer keeps the focus. Accumulates raw sub-notch deltas for
+            // precision touchpads and high-resolution wheels.
             WM_MOUSEWHEEL => {
-                let notches = ((wparam.0 >> 16) as i16) as i32 / 120;
-                if notches == 0 {
-                } else {
+                let delta = ((wparam.0 >> 16) as i16) as i32;
+                if delta != 0 {
                     let mut pt = windows::Win32::Foundation::POINT {
                         x: (lparam.0 & 0xFFFF) as i16 as i32,
                         y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                     };
                     let _ = ScreenToClient(hwnd, &mut pt);
-                    if !hosted() && (wparam.0 & (MK_CONTROL | MK_SHIFT) == 0) {
-                        let toc_took = STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|v| v.chrome.on_toc_wheel(pt.x, pt.y, notches)));
-                        if toc_took {
-                            let _ = InvalidateRect(hwnd, None, false);
+                    let ctrl = wparam.0 & MK_CONTROL != 0;
+                    let shift = wparam.0 & MK_SHIFT != 0;
+
+                    if !hosted() && !ctrl && !shift {
+                        let toc_handled = STATE.with(|s| {
+                            let mut s = s.borrow_mut();
+                            let Some(v) = s.as_mut() else { return None };
+                            if !v.chrome.is_over_toc(pt.x, pt.y) {
+                                return None;
+                            }
+                            if v.toc_wheel_accum != 0 && delta.signum() != v.toc_wheel_accum.signum() {
+                                v.toc_wheel_accum = 0;
+                            }
+                            let step = ((42.0 * v.shown.preview().viewport().scale).round() as i32).max(16);
+                            let total = v.toc_wheel_accum.saturating_add(delta.saturating_mul(step));
+                            let pixels = total / 120;
+                            v.toc_wheel_accum = total % 120;
+                            let moved = pixels != 0 && v.chrome.scroll_toc_pixels(-pixels);
+                            Some(moved)
+                        });
+                        if let Some(moved) = toc_handled {
+                            if moved {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
                             return LRESULT(0);
                         }
                     }
-                    if wparam.0 & MK_SHIFT != 0 {
-                        // Shift+wheel scrolls sideways: away from the user goes left.
-                        navigate(hwnd, Nav::WheelSideways(-notches));
-                    } else if wparam.0 & MK_CONTROL != 0 {
-                        let (dx, dy) = to_doc_coords(pt.x, pt.y);
-                        zoom(hwnd, notches, dx, dy);
+
+                    let (dx, dy) = to_doc_coords(pt.x, pt.y);
+                    if !ctrl {
+                        let tab_handled = STATE.with(|s| {
+                            let mut s = s.borrow_mut();
+                            let Some(v) = s.as_mut() else { return None };
+                            let p = v.shown.preview();
+                            if !p.has_tabs() || !p.is_over_tabs(dy) {
+                                return None;
+                            }
+                            if v.tab_wheel_accum != 0 && delta.signum() != v.tab_wheel_accum.signum() {
+                                v.tab_wheel_accum = 0;
+                            }
+                            let total = v.tab_wheel_accum.saturating_add(delta);
+                            let notches = total / 120;
+                            v.tab_wheel_accum = total % 120;
+                            let moved = notches != 0 && v.shown.preview().scroll_tab_wheel(dy, notches);
+                            Some(moved)
+                        });
+                        if let Some(moved) = tab_handled {
+                            if moved {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return LRESULT(0);
+                        }
+                    }
+
+                    if shift {
+                        // Shift+wheel scrolls sideways: away from the user (delta > 0) goes left.
+                        let h_delta = -delta;
+                        let moved = STATE.with(|s| {
+                            let mut s = s.borrow_mut();
+                            let Some(v) = s.as_mut() else { return false };
+                            if v.wheel_accum_x != 0 && h_delta.signum() != v.wheel_accum_x.signum() {
+                                v.wheel_accum_x = 0;
+                            }
+                            let step = v.shown.preview().steps().line_x.saturating_mul(3).max(1);
+                            let total = v.wheel_accum_x.saturating_add(h_delta.saturating_mul(step));
+                            let pixels = total / 120;
+                            v.wheel_accum_x = total % 120;
+                            pixels != 0 && v.shown.preview_mut().scroll_pixels_x(pixels)
+                        });
+                        if moved {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    } else if ctrl {
+                        let notches = STATE.with(|s| {
+                            let mut s = s.borrow_mut();
+                            let Some(v) = s.as_mut() else { return 0 };
+                            if v.zoom_wheel_accum != 0 && delta.signum() != v.zoom_wheel_accum.signum() {
+                                v.zoom_wheel_accum = 0;
+                            }
+                            let total = v.zoom_wheel_accum.saturating_add(delta);
+                            let n = total / 120;
+                            v.zoom_wheel_accum = total % 120;
+                            n
+                        });
+                        if notches != 0 {
+                            zoom(hwnd, notches, dx, dy);
+                        }
                     } else {
-                        navigate(hwnd, Nav::Wheel(notches));
+                        let moved = STATE.with(|s| {
+                            let mut s = s.borrow_mut();
+                            let Some(v) = s.as_mut() else { return false };
+                            if v.wheel_accum_y != 0 && delta.signum() != v.wheel_accum_y.signum() {
+                                v.wheel_accum_y = 0;
+                            }
+                            let step = v.shown.preview().steps().wheel_y.max(1);
+                            let total = v.wheel_accum_y.saturating_add(delta.saturating_mul(step));
+                            let pixels = total / 120;
+                            v.wheel_accum_y = total % 120;
+                            pixels != 0 && v.shown.preview_mut().scroll_pixels_y(-pixels)
+                        });
+                        if moved {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
                 LRESULT(0)
             }
             // A tilt wheel or a touchpad's sideways swipe: positive is to the right.
             WM_MOUSEHWHEEL => {
-                let notches = ((wparam.0 >> 16) as i16) as i32 / 120;
-                if notches != 0 {
-                    navigate(hwnd, Nav::WheelSideways(notches));
+                let delta = ((wparam.0 >> 16) as i16) as i32;
+                if delta != 0 {
+                    let mut pt = windows::Win32::Foundation::POINT {
+                        x: (lparam.0 & 0xFFFF) as i16 as i32,
+                        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                    };
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    let (_, dy) = to_doc_coords(pt.x, pt.y);
+                    let tab_handled = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let Some(v) = s.as_mut() else { return None };
+                        let p = v.shown.preview();
+                        if !p.has_tabs() || !p.is_over_tabs(dy) {
+                            return None;
+                        }
+                        if v.tab_wheel_accum != 0 && (-delta).signum() != v.tab_wheel_accum.signum() {
+                            v.tab_wheel_accum = 0;
+                        }
+                        let total = v.tab_wheel_accum.saturating_add(-delta);
+                        let notches = total / 120;
+                        v.tab_wheel_accum = total % 120;
+                        let moved = notches != 0 && v.shown.preview().scroll_tab_wheel(dy, notches);
+                        Some(moved)
+                    });
+                    if let Some(moved) = tab_handled {
+                        if moved {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        return LRESULT(0);
+                    }
+                    let moved = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let Some(v) = s.as_mut() else { return false };
+                        if v.wheel_accum_x != 0 && delta.signum() != v.wheel_accum_x.signum() {
+                            v.wheel_accum_x = 0;
+                        }
+                        let step = v.shown.preview().steps().line_x.saturating_mul(3).max(1);
+                        let total = v.wheel_accum_x.saturating_add(delta.saturating_mul(step));
+                        let pixels = total / 120;
+                        v.wheel_accum_x = total % 120;
+                        pixels != 0 && v.shown.preview_mut().scroll_pixels_x(pixels)
+                    });
+                    if moved {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
                 LRESULT(0)
             }
@@ -2526,12 +3749,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 v.settings.ui = loaded.settings.ui;
                                 v.settings.theme = loaded.settings.theme;
                                 v.settings.window = loaded.settings.window;
+                                if v.settings.ui.scheme.is_dark() {
+                                    v.last_dark_scheme = v.settings.ui.scheme;
+                                } else {
+                                    v.last_light_scheme = v.settings.ui.scheme;
+                                }
                                 v.chrome.set_toc_width(v.settings.ui.toc_width);
                                 if size_changed {
                                     resize_dims = Some(v.settings.ui.effective_dimensions());
                                 }
                                 if !hosted() {
-                                    documents::theme::set_scheme(v.settings.ui.scheme);
+                                    let eff = resolve_effective_scheme(
+                                        v.settings.theme,
+                                        v.settings.ui.scheme,
+                                        v.last_light_scheme,
+                                        v.last_dark_scheme,
+                                    );
+                                    documents::theme::set_scheme(eff);
                                     documents::theme::set_accent(v.settings.ui.accent);
                                 }
                             }
@@ -2575,26 +3809,56 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             }
                             if ready.handle != 0 && ready.status == "ok" {
                                 use std::os::windows::io::FromRawHandle;
-                                let f = std::fs::File::from_raw_handle(ready.handle as _);
-                                let ctx = v.settings.open_context(v.pdfium.clone());
-                                match qlite::documents::pdf::open_from_file(f, &ctx) {
-                                    Ok(pdf_doc) => {
-                                        let ratio = v.shown.preview().scroll_ratio();
-                                        if v.shown.preview_mut().document_mut().apply_word_pdf(pdf_doc) {
-                                            v.shown.preview_mut().set_mode(v.settings.view_mode("pdf"));
-                                            let dr = v.chrome.doc_rect();
-                                            if dr.w > 0 && dr.h > 0 {
-                                                let (frame, _) = v.shown.preview_mut().paint(dr.w, dr.h, &v.gdi);
-                                                let max_y = (frame.extent.height - dr.h).max(0);
-                                                let target_y = (ratio * max_y as f64).round() as i32;
-                                                v.shown.preview_mut().scroll_to_y(target_y);
+                                use windows::Win32::{
+                                    Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, GENERIC_READ},
+                                    Storage::FileSystem::{GetFileType, FILE_TYPE_DISK},
+                                };
+                                // Duplicate `ready.handle` into our own local handle so the Broker
+                                // retains exclusive ownership to close `ready.handle` via
+                                // DUPLICATE_CLOSE_SOURCE (prevents double-close crashes under
+                                // ProcessStrictHandleCheckPolicy).
+                                let mut local_h = HANDLE::default();
+                                let me = GetCurrentProcess();
+                                let dup_ok = DuplicateHandle(
+                                    me,
+                                    HANDLE(ready.handle as *mut _),
+                                    me,
+                                    &mut local_h,
+                                    GENERIC_READ.0,
+                                    false,
+                                    DUPLICATE_SAME_ACCESS,
+                                )
+                                .is_ok();
+                                if dup_ok {
+                                    let f = std::fs::File::from_raw_handle(local_h.0);
+                                    if GetFileType(local_h) == FILE_TYPE_DISK {
+                                        let ctx = v.settings.open_context(v.pdfium.clone());
+                                        match qlite::documents::pdf::open_from_file(f, &ctx) {
+                                            Ok(pdf_doc) => {
+                                                let ratio = v.shown.preview().scroll_ratio();
+                                                if v.shown.preview_mut().document_mut().apply_word_pdf(pdf_doc) {
+                                                    v.shown.preview_mut().set_mode(v.settings.view_mode("pdf"));
+                                                    let dr = v.chrome.doc_rect();
+                                                    if dr.w > 0 && dr.h > 0 {
+                                                        let (frame, _) = v.shown.preview_mut().paint(dr.w, dr.h, &v.gdi);
+                                                        let max_y = (frame.extent.height - dr.h).max(0);
+                                                        let target_y = (ratio * max_y as f64).round() as i32;
+                                                        v.shown.preview_mut().scroll_to_y(target_y);
+                                                    }
+                                                    v.has_outline = v.shown.preview().outline().len() >= 2;
+                                                    return (true, Some("已切换 Word 精确打印页"));
+                                                }
                                             }
-                                            return (true, Some("已切换 Word 精确打印页"));
+                                            Err(_) => {
+                                                v.shown.preview_mut().document_mut().word_pdf_failed();
+                                            }
                                         }
-                                    }
-                                    Err(_) => {
+                                    } else {
+                                        drop(f);
                                         v.shown.preview_mut().document_mut().word_pdf_failed();
                                     }
+                                } else {
+                                    v.shown.preview_mut().document_mut().word_pdf_failed();
                                 }
                             } else {
                                 v.shown.preview_mut().document_mut().word_pdf_failed();
@@ -2644,6 +3908,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
+            super::platform::WM_APP_DEFERRED_ACTION => {
+                run_deferred_actions(hwnd);
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 dismiss(hwnd);
                 LRESULT(0)
@@ -2674,6 +3942,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let had_chrome_press = v.chrome.has_pressed();
                     if had_chrome_press {
                         let _ = v.chrome.on_mouse_up();
+                        rep = true;
+                    }
+                    if v.chrome.close_context_menu() {
                         rep = true;
                     }
                     (v.shown.trims_when_inactive(), rep)
@@ -2752,9 +4023,8 @@ unsafe fn paint(hwnd: HWND) {
             kind
         } else {
             let scale = v.shown.preview().viewport().scale;
-            let pre_has_outline = v.shown.preview().document().outline().len() >= 2;
             let is_image = v.shown.preview().document().view_key() == Some("image");
-            let doc_rect = v.chrome.compute_doc_rect(client_w, client_h, scale, &v.settings.ui, pre_has_outline, is_image);
+            let doc_rect = v.chrome.compute_doc_rect(client_w, client_h, scale, &v.settings.ui, v.has_outline, is_image);
 
             let (doc_frame, kind) = v.shown.preview_mut().paint(doc_rect.w.max(1), doc_rect.h.max(1), &v.gdi);
             if v.shown.preview().document().busy() {
@@ -2771,18 +4041,28 @@ unsafe fn paint(hwnd: HWND) {
             trace("view done");
             let viewed = Instant::now();
 
+            // Single-call outline fetch per frame + O(1) page_count (A8).
+            let outline = v.shown.preview().outline();
+            let now_has_outline = outline.len() >= 2;
+            if now_has_outline != v.has_outline {
+                v.has_outline = now_has_outline;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            let active_outline = v.shown.preview().active_outline_in(&outline);
             let vp = v.shown.preview().viewport();
             let extent = v.shown.preview().extent();
+            let has_tabs = v.shown.preview().has_tabs();
+            let has_selection = v.shown.preview().has_selection();
+            let page_count = v.shown.preview().page_count();
             let doc = v.shown.preview().document();
-            let outline = doc.outline();
-            let active_outline = doc.active_outline(&vp);
             let page_info = doc.page_at(&vp).and_then(|p| {
-                let total = count_pages(doc, &vp);
+                let total = page_count.unwrap_or_else(|| count_pages(doc, &vp));
                 (total > 0).then_some((p + 1, total))
             });
             let meta = build_meta_text(v.file_size, doc, page_info);
             let subview_trail = doc.subview_trail();
             let subview_path = doc.subview_path();
+            let in_archive_subview = doc.in_subview() && subview_path.is_none();
             let active_p = subview_path.as_deref().unwrap_or(v.shown.path());
             let is_dir = doc.kind() == "folder";
             let file_icon = FileIconKind::for_path(active_p, is_dir);
@@ -2792,6 +4072,15 @@ unsafe fn paint(hwnd: HWND) {
                 .as_ref()
                 .filter(|(e, _)| *e == ext)
                 .map(|(_, name)| name.as_str());
+            let search_match = if !v.search_query.is_empty() {
+                if v.search_hits.is_empty() {
+                    Some((0, 0))
+                } else {
+                    Some((v.search_index.map_or(1, |i| i + 1), v.search_hits.len()))
+                }
+            } else {
+                None
+            };
 
             let ctx = ChromeContext {
                 client_w,
@@ -2808,10 +4097,21 @@ unsafe fn paint(hwnd: HWND) {
                 pinned: v.shown.pinned(),
                 maximized: IsZoomed(hwnd).as_bool(),
                 extent,
+                scroll_x: vp.scroll_x,
                 scroll_y: vp.scroll_y,
+                zoom: vp.zoom,
+                has_tabs,
+                has_selection,
+                in_archive_subview,
                 outline: &outline,
                 active_outline,
                 page_info,
+                page_jump_input: v.page_jump.as_deref(),
+                search_open: v.search_open,
+                search_focused: v.search_focused,
+                search_select_all: v.search_select_all,
+                search_query: &v.search_query,
+                search_match,
                 docx_exact_mode: doc.docx_exact_mode(),
                 docx_upgrading: doc.docx_upgrading(),
                 md_filter_ai: doc.md_filter_ai(),

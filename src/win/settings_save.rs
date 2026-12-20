@@ -43,18 +43,29 @@ pub fn save(change: Change) {
 /// two saves and lose one. Waits up to two seconds for the other writer; after that, or if
 /// the lock can't be made, it saves anyway rather than drop the user's change.
 pub fn locked<R>(f: impl FnOnce() -> R) -> R {
+    struct MutexGuard {
+        handle: windows::Win32::Foundation::HANDLE,
+        held: bool,
+    }
+    impl Drop for MutexGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.held {
+                    let _ = ReleaseMutex(self.handle);
+                }
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+
     let name: Vec<u16> = settings::SETTINGS_LOCK.encode_utf16().chain(Some(0)).collect();
     let Ok(mutex) = (unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }) else {
         return f();
     };
     let wait = unsafe { WaitForSingleObject(mutex, 2000) };
-    let held = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
-    let out = f();
-    unsafe {
-        if held {
-            let _ = ReleaseMutex(mutex);
-        }
-        let _ = CloseHandle(mutex);
-    }
-    out
+    let _guard = MutexGuard {
+        handle: mutex,
+        held: wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED,
+    };
+    f()
 }

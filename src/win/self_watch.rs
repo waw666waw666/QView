@@ -87,8 +87,9 @@ pub fn start(exit: fn(), started: Option<FileId>) {
 fn run(exit: fn(), started: FileId) {
     let Ok(exe) = std::env::current_exe() else { return };
     let Some(dir) = exe.parent() else { return };
+    let Some(exe_name) = exe.file_name() else { return };
     let Some(mut handle) = watch::open_dir(dir) else { return };
-    let name: Vec<u16> = "qlite.exe".encode_utf16().collect();
+    let name: Vec<u16> = exe_name.to_string_lossy().to_lowercase().encode_utf16().collect();
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
     // The file a restart was tried for and failed, so it isn't tried again.
     let mut failed: Option<FileId> = None;

@@ -160,7 +160,7 @@ pub fn parse(args: Vec<String>) -> Role {
                         _ => Role::Remote(Remote::Nothing),
                     };
                 }
-                file = it.next().map(PathBuf::from);
+                file = it.next().map(|s| normalize_file_arg(&s));
                 break;
             }
             "--copy-out" => copy_out = Some((it.next().and_then(|n| n.parse().ok()), it.next().and_then(|n| n.parse().ok()))),
@@ -201,7 +201,7 @@ pub fn parse(args: Vec<String>) -> Role {
             // version in place) is skipped, never previewed as a file. Paths from a file
             // manager are absolute, so none starts with `--`.
             _ if a.starts_with("--") => {}
-            _ => file = Some(PathBuf::from(a)),
+            _ => file = Some(normalize_file_arg(&a)),
         }
     }
     if let Some(input) = decode {
@@ -282,6 +282,112 @@ pub fn restart_pid(args: &[String]) -> Option<u32> {
     args.get(at + 1)?.parse().ok()
 }
 
+/// Decodes a single ASCII hex digit.
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes RFC 3986 `%XX` percent-encoded UTF-8 byte sequences, preserving literal UTF-8
+/// characters and malformed `%` sequences as-is.
+fn percent_decode_utf8(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(valid) => valid,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
+fn has_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\')
+}
+
+/// Normalizes a CLI file path argument.
+///
+/// If `raw` is a `file://` URI (case-insensitive, e.g. clicked from Windows Terminal or an IDE
+/// link like `file:///D:/path/%E4%B8%AD%E6%96%87.md#L10-L20`), strips any `#fragment` / `?query`,
+/// percent-decodes UTF-8 bytes, and converts local drive (`file:///C:/...`, `file://localhost/C:/...`)
+/// and UNC (`file://server/share/...`) forms into Windows paths.
+///
+/// Normal local paths (`D:\foo\bar.md`, `C:\docs\C#Guide.md`, `\\server\share\a.txt`, `\\?\...`,
+/// relative paths) are returned untouched.
+pub fn normalize_file_arg(raw: &str) -> PathBuf {
+    if raw.len() < 7 || !raw.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
+        return PathBuf::from(raw);
+    }
+    let after_scheme = &raw[7..];
+    // Strip URI fragment (`#...`) and query (`?...`) before percent-decoding so `%23` / `%3F`
+    // in filenames decode back to literal `#` / `?`.
+    let no_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+    let body = no_frag.split('?').next().unwrap_or(no_frag);
+    if body.is_empty() {
+        return PathBuf::from(raw);
+    }
+
+    // `file:////server/share/...` (4-slash UNC form).
+    if let Some(unc_raw) = body.strip_prefix("//") {
+        if !unc_raw.is_empty() && !unc_raw.starts_with('/') {
+            let decoded = percent_decode_utf8(unc_raw);
+            return PathBuf::from(format!(r"\\{}", decoded.replace('/', "\\")));
+        }
+    }
+
+    // `file:///C:/...`, `file:///C:\...`, `file:///d%3A/...`, or POSIX `file:///tmp/...`.
+    if let Some(rest) = body.strip_prefix('/').or_else(|| body.strip_prefix('\\')) {
+        let decoded = percent_decode_utf8(rest);
+        if has_drive_prefix(&decoded) {
+            return PathBuf::from(decoded.replace('/', "\\"));
+        }
+        return PathBuf::from(format!("/{decoded}"));
+    }
+
+    // `file://localhost/C:/...` (case-insensitive `localhost`).
+    if body.len() >= 10
+        && body.as_bytes()[..9].eq_ignore_ascii_case(b"localhost")
+        && matches!(body.as_bytes()[9], b'/' | b'\\')
+    {
+        let decoded = percent_decode_utf8(&body[10..]);
+        if has_drive_prefix(&decoded) {
+            return PathBuf::from(decoded.replace('/', "\\"));
+        }
+        return PathBuf::from(format!("/{decoded}"));
+    }
+
+    // Non-standard 2-slash drive URI (`file://D:/foo/bar.md` or `file://D%3A/foo/bar.md`).
+    let decoded = percent_decode_utf8(body);
+    if has_drive_prefix(&decoded) {
+        return PathBuf::from(decoded.replace('/', "\\"));
+    }
+
+    // Remote authority (`file://server/share/...`) -> UNC `\\server\share\...`.
+    if decoded.contains('/') || decoded.contains('\\') {
+        return PathBuf::from(format!(r"\\{}", decoded.replace('/', "\\")));
+    }
+
+    PathBuf::from(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +401,79 @@ mod tests {
         assert_eq!(parse(args(&["--word-worker"])), Role::WordWorker);
         assert_eq!(parse(args(&["--word-worker", "--debug"])), Role::WordWorker);
         assert!(matches!(parse(args(&["--", "--word-worker"])), Role::Viewer(v) if v.file == PathBuf::from("--word-worker")));
+    }
+
+    #[test]
+    fn normalize_file_arg_decodes_local_and_unc_file_uris() {
+        assert_eq!(normalize_file_arg("file:///D:/a/b.md"), PathBuf::from(r"D:\a\b.md"));
+        assert_eq!(
+            normalize_file_arg("file:///D:/VsCodeProjects/QView/README.md#L10-L20"),
+            PathBuf::from(r"D:\VsCodeProjects\QView\README.md")
+        );
+        assert_eq!(
+            normalize_file_arg("FILE:///C:/Users/foo/hello%20world/%E4%B8%AD%E6%96%87.md"),
+            PathBuf::from(r"C:\Users\foo\hello world\中文.md")
+        );
+        assert_eq!(
+            normalize_file_arg("file:///D:/dir/%E6%B5%8B%E8%AF%95/notes%201.md?plain=1#L12-L34"),
+            PathBuf::from(r"D:\dir\测试\notes 1.md")
+        );
+        assert_eq!(
+            normalize_file_arg("file:///C:/docs/C%23Guide.md#L10-L20"),
+            PathBuf::from(r"C:\docs\C#Guide.md")
+        );
+        assert_eq!(
+            normalize_file_arg("file:///d%3A/work/a%20b.txt#L3"),
+            PathBuf::from(r"d:\work\a b.txt")
+        );
+        assert_eq!(
+            normalize_file_arg("file://localhost/C:/Users/u/hello%20world.pdf#page=2"),
+            PathBuf::from(r"C:\Users\u\hello world.pdf")
+        );
+        assert_eq!(
+            normalize_file_arg("file://LOCALHOST/D:/%E6%B5%8B%E8%AF%95.md"),
+            PathBuf::from(r"D:\测试.md")
+        );
+        assert_eq!(
+            normalize_file_arg("file://server/share/doc.pdf"),
+            PathBuf::from(r"\\server\share\doc.pdf")
+        );
+        assert_eq!(
+            normalize_file_arg("file://server/share/%E6%B5%8B%E8%AF%95/my%20doc.pdf#L5"),
+            PathBuf::from(r"\\server\share\测试\my doc.pdf")
+        );
+        assert_eq!(
+            normalize_file_arg("file:////server/share/doc.pdf"),
+            PathBuf::from(r"\\server\share\doc.pdf")
+        );
+        assert_eq!(
+            normalize_file_arg("file://D:/a/b.md"),
+            PathBuf::from(r"D:\a\b.md")
+        );
+    }
+
+    #[test]
+    fn normalize_file_arg_preserves_plain_local_and_hash_paths() {
+        for raw in [
+            r"D:\foo\bar.md",
+            r"C:\docs\C#Guide.md",
+            r"C:\docs\100%20literal.txt",
+            r"\\server\share\a.txt",
+            r"\\?\C:\foo\bar.txt",
+            "relative/path/file.md",
+            "C#Guide.md",
+        ] {
+            assert_eq!(normalize_file_arg(raw), PathBuf::from(raw), "must not alter {raw}");
+        }
+    }
+
+    #[test]
+    fn parse_normalizes_file_uris_for_viewer_toggle_and_switch() {
+        let uri = "file:///D:/VsCodeProjects/QView/%E6%B5%8B%E8%AF%95.md#L10-L20";
+        let expected = PathBuf::from(r"D:\VsCodeProjects\QView\测试.md");
+        assert!(matches!(parse(args(&[uri])), Role::Viewer(v) if v.file == expected && !v.toggle));
+        assert!(matches!(parse(args(&["--", uri])), Role::Viewer(v) if v.file == expected));
+        assert!(matches!(parse(args(&["--toggle", uri])), Role::Viewer(v) if v.file == expected && v.toggle));
+        assert_eq!(parse(args(&["--switch", uri])), Role::Remote(Remote::Switch(expected, None)));
     }
 }

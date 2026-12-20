@@ -392,6 +392,55 @@ pub trait Document {
     fn list_key(&mut self, _vp: &Viewport, _measure: &dyn Measure, _cmd: i32) -> Option<Viewport> {
         None
     }
+
+    /// Total page count for paged documents (O(1), avoids per-frame binary search).
+    fn page_count(&self) -> Option<usize> {
+        None
+    }
+
+    /// Returns the currently displayed image pixels (BGRA) for clipboard bitmap copy (`Ctrl+C`).
+    fn copy_image(&mut self) -> Option<Bitmap> {
+        None
+    }
+
+    /// Toggles line wrapping (e.g. `Alt+Z` in text/code documents). Returns new wrap state if supported.
+    fn toggle_wrap(&mut self) -> Option<bool> {
+        None
+    }
+
+    /// Encoding label for text documents (e.g. `"UTF-8"`, `"GBK"`, `"UTF-16"`).
+    fn encoding_label(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Jumps back to breadcrumb `depth` (`0` = root listing, `1` = first nested subview, etc.).
+    fn go_back_to(&mut self, _depth: usize) -> Option<Viewport> {
+        None
+    }
+
+    /// In-document text search (`Ctrl+F`). Returns matching hit positions in document order.
+    fn search(&mut self, _query: &str, _vp: &Viewport, _measure: &dyn Measure) -> Vec<SearchHit> {
+        Vec::new()
+    }
+
+    /// Updates active search query/index highlight inside the document (empty query clears).
+    fn set_search_highlight(&mut self, _query: &str, _active: Option<usize>) {}
+
+    /// True if this FileCard offers forcing plain-text preview for an unknown non-empty file.
+    fn force_text_available(&self) -> bool {
+        false
+    }
+}
+
+/// One search match inside a document for `Ctrl+F` navigation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    /// Scroll Y coordinate to bring this match into view.
+    pub y: i32,
+    /// Optional 0-based page index for paged documents.
+    pub page: Option<usize>,
+    /// Optional short snippet/label for UI feedback.
+    pub label: Option<String>,
 }
 
 /// Settings a document needs when it opens. Filled from the settings file by the Viewer.
@@ -753,6 +802,17 @@ pub fn open(path: &Path, ctx: &OpenContext) -> Box<dyn Document> {
     match format_for(path) {
         Some(f) => hand_off(f, path, ctx).unwrap_or_else(|reason| file_card::open(path, Some(&reason))),
         None => unclaimed(path, ctx),
+    }
+}
+
+/// Forces opening `path` as plain text (used by the FileCard "按纯文本查看" button).
+pub fn open_as_text(path: &Path, ctx: &OpenContext) -> Box<dyn Document> {
+    if REFUSE_FILES.load(std::sync::atomic::Ordering::Relaxed) {
+        return file_card::not_on_disk(path, SANDBOX_FAILED);
+    }
+    match text::open_text(path, ctx) {
+        Ok(doc) => Box::new(doc),
+        Err(reason) => file_card::open(path, Some(&reason)),
     }
 }
 

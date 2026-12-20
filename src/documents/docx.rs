@@ -17,10 +17,10 @@ use std::{
 use super::flow::{budget, family_for, hex_color, labels, Budget, FlowDocument, RunStyle, DEFAULT_PT};
 use super::flow::{Block, Cell, Inline, Para, Table};
 use super::media;
-use super::ooxml::{emu_px, on_off, Node, Package, Rel};
+use super::ooxml::{self, emu_px, on_off, Node, Package, PartError, Rel};
 use super::outline::OutlineItem;
 use super::show_all;
-use super::{Align, Color, Document, Format, Frame, Host, Item, Measure, OpenContext, Selectable, Viewport};
+use super::{Align, Color, Document, Format, Frame, Host, Measure, OpenContext, SearchHit, Selectable, Viewport};
 
 pub const EXTENSIONS: &[&str] = &["docx", "docm", "dotx", "dotm"];
 
@@ -40,9 +40,36 @@ const FLOW_MARGIN_Y: i32 = 20;
 fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     let mut pkg = Package::open(path)?;
     let main = pkg.main_part().unwrap_or_else(|| "word/document.xml".to_string());
-    let root = match pkg.main_xml(path, &main, ctx.show_all) {
+    let cap = if ctx.show_all { ooxml::ALL_XML_PART } else { ooxml::MAX_XML_PART };
+    let root = match pkg.xml_part_up_to(&main, cap) {
         Ok(root) => root,
-        Err(card) => return card,
+        Err(PartError::TooLarge) if !ctx.show_all => {
+            let cost = pkg.main_xml_cost(&main);
+            let upgrading = ctx.docx_exact_mode && (ctx.host.platform.request_word_pdf)(path);
+            let reason = if upgrading {
+                "文档体积较大，正在后台生成 Word 精确打印页..."
+            } else {
+                "This document is too large to preview quickly"
+            };
+            let card = super::file_card::open(path, Some(reason));
+            let fast = show_all::offering(card, cost);
+            return Ok(Box::new(WordHybridDoc {
+                fast,
+                pdf: None,
+                use_exact: upgrading,
+                upgrading,
+                path: path.to_path_buf(),
+                docx_outline: Vec::new(),
+                host: ctx.host,
+                pending_scroll_ratio: None,
+                heading_est_y: Vec::new(),
+                est_total_h: 1,
+                last_extent_h: 1,
+                last_scroll_y: 0,
+                fallback_too_large_cost: Some(cost),
+            }));
+        }
+        Err(e) => return Err(e.reason().to_string()),
     };
     let body = root.child("body").ok_or("The document has no body")?;
     let rels = pkg.rels(&main);
@@ -81,7 +108,6 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
         .map(|h| OutlineItem { level: h.level, title: h.title.clone(), target_y: h.est_y, page: None })
         .collect();
     let heading_est_y: Vec<i32> = headings.iter().map(|h| h.est_y).collect();
-    let heading_calibrated = vec![false; docx_outline.len()];
 
     Ok(Box::new(WordHybridDoc {
         fast,
@@ -93,11 +119,10 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
         host: ctx.host,
         pending_scroll_ratio: None,
         heading_est_y,
-        heading_calibrated,
         est_total_h,
         last_extent_h: est_total_h,
         last_scroll_y: 0,
-        last_vp_key: (0, 0),
+        fallback_too_large_cost: None,
     }))
 }
 
@@ -113,11 +138,11 @@ pub struct WordHybridDoc {
     host: Host,
     pending_scroll_ratio: Option<f64>,
     heading_est_y: Vec<i32>,
-    heading_calibrated: Vec<bool>,
     est_total_h: i32,
     last_extent_h: i32,
     last_scroll_y: i32,
-    last_vp_key: (i32, u32),
+    /// Present when `document.xml` exceeded [`ooxml::MAX_XML_PART`] and `fast` is a fallback card.
+    fallback_too_large_cost: Option<show_all::AllCost>,
 }
 
 impl WordHybridDoc {
@@ -153,58 +178,15 @@ impl WordHybridDoc {
         self.fast.as_mut()
     }
 
-    /// Scales estimated heading Y offsets to the current laid-out extent and snaps visible
-    /// headings in fast flow mode to their exact rendered Y coordinates.
-    fn update_flow_outline_targets(&mut self, vp: &Viewport, frame: &Frame, is_pdf: bool) {
-        if self.docx_outline.is_empty() || frame.extent.height <= 0 {
+    /// Scales estimated DOCX heading Y offsets proportionally when viewing a Word-exported PDF
+    /// that lacks native PDF bookmarks (fast flow mode uses `FlowDocument`'s exact heading Ys).
+    fn update_pdf_outline_targets(&mut self, frame: &Frame, is_pdf: bool) {
+        if !is_pdf || self.docx_outline.is_empty() || frame.extent.height <= 0 {
             return;
         }
         let extent_h = frame.extent.height;
-        if is_pdf {
-            for (item, &est_y) in self.docx_outline.iter_mut().zip(&self.heading_est_y) {
-                item.target_y = scale_y(est_y, self.est_total_h, extent_h);
-            }
-            return;
-        }
-        let vp_key = (vp.width, vp.factor().to_bits());
-        if vp_key != self.last_vp_key {
-            self.last_vp_key = vp_key;
-            self.heading_calibrated.fill(false);
-        }
-        for ((item, &est_y), &cal) in self
-            .docx_outline
-            .iter_mut()
-            .zip(&self.heading_est_y)
-            .zip(&self.heading_calibrated)
-        {
-            if !cal {
-                item.target_y = scale_y(est_y, self.est_total_h, extent_h);
-            }
-        }
-        // Snap uncalibrated headings whose text appeared in this frame to exact content Y.
-        let mut search_from = 0usize;
-        for item in &frame.items {
-            let Item::Text { rect, text, .. } = item else { continue };
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let content_y = (rect.y + vp.scroll_y).max(0);
-            for i in search_from..self.docx_outline.len() {
-                if self.heading_calibrated[i] {
-                    continue;
-                }
-                let title = self.docx_outline[i].title.as_str();
-                let matches = title == trimmed
-                    || (trimmed.chars().count() >= 4 && title.starts_with(trimmed))
-                    || (title.chars().count() >= 4 && trimmed.starts_with(title));
-                if matches {
-                    self.docx_outline[i].target_y = content_y;
-                    self.heading_calibrated[i] = true;
-                    search_from = i + 1;
-                    break;
-                }
-            }
+        for (item, &est_y) in self.docx_outline.iter_mut().zip(&self.heading_est_y) {
+            item.target_y = scale_y(est_y, self.est_total_h, extent_h);
         }
     }
 }
@@ -225,7 +207,11 @@ fn is_generic_page_outline(items: &[OutlineItem]) -> bool {
 
 impl Document for WordHybridDoc {
     fn kind(&self) -> &'static str {
-        "docx"
+        if self.using_pdf() || self.upgrading || self.fallback_too_large_cost.is_none() {
+            "docx"
+        } else {
+            self.fast.kind()
+        }
     }
 
     fn view(&mut self, vp: &Viewport, measure: &dyn Measure) -> Frame {
@@ -237,7 +223,7 @@ impl Document for WordHybridDoc {
         if !vp.text_only {
             self.last_extent_h = frame.extent.height;
             self.last_scroll_y = vp.scroll_y;
-            self.update_flow_outline_targets(vp, &frame, is_pdf);
+            self.update_pdf_outline_targets(&frame, is_pdf);
         }
         frame
     }
@@ -310,8 +296,27 @@ impl Document for WordHybridDoc {
         self.active().page_at(vp)
     }
 
+    fn page_count(&self) -> Option<usize> {
+        self.active().page_count()
+    }
+
     fn page_scroll(&self, vp: &Viewport, page: usize) -> Option<i32> {
         self.active().page_scroll(vp, page)
+    }
+
+    fn search(&mut self, query: &str, vp: &Viewport, measure: &dyn Measure) -> Vec<SearchHit> {
+        self.active_mut().search(query, vp, measure)
+    }
+
+    fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        if query.is_empty() {
+            self.fast.set_search_highlight("", None);
+            if let Some(pdf) = &mut self.pdf {
+                pdf.set_search_highlight("", None);
+            }
+            return;
+        }
+        self.active_mut().set_search_highlight(query, active);
     }
 
     fn media_key(&mut self, key: media::PlayKey) -> bool {
@@ -433,6 +438,10 @@ impl Document for WordHybridDoc {
         self.upgrading = false;
         if self.pdf.is_none() {
             self.use_exact = false;
+            if let Some(cost) = self.fallback_too_large_cost {
+                let card = super::file_card::open(&self.path, Some("文档体积较大，暂无法快速预览（未能生成 Word 精确打印页）"));
+                self.fast = show_all::offering(card, cost);
+            }
         }
     }
 }
@@ -1082,17 +1091,26 @@ mod tests {
         fn page_at(&self, vp: &Viewport) -> Option<usize> {
             (self.pages > 0).then(|| (vp.scroll_y.max(0) as usize / 800).min(self.pages - 1))
         }
+        fn page_count(&self) -> Option<usize> {
+            (self.pages > 0).then_some(self.pages)
+        }
         fn page_scroll(&self, _vp: &Viewport, page: usize) -> Option<i32> {
             (page < self.pages).then_some(page as i32 * 800)
         }
         fn outline(&self) -> Vec<OutlineItem> {
             self.outline.clone()
         }
+        fn search(&mut self, query: &str, _vp: &Viewport, _m: &dyn Measure) -> Vec<SearchHit> {
+            if query.is_empty() {
+                Vec::new()
+            } else {
+                vec![SearchHit { y: 120, page: (self.pages > 0).then_some(0), label: Some(self.kind.to_string()) }]
+            }
+        }
     }
 
     fn make_hybrid(docx_outline: Vec<OutlineItem>, host: Host) -> WordHybridDoc {
         let heading_est_y = docx_outline.iter().map(|i| i.target_y).collect();
-        let heading_calibrated = vec![false; docx_outline.len()];
         WordHybridDoc {
             fast: Box::new(FakeDoc { kind: "docx", outline: Vec::new(), pages: 0, extent_h: 2000 }),
             pdf: None,
@@ -1103,11 +1121,10 @@ mod tests {
             host,
             pending_scroll_ratio: None,
             heading_est_y,
-            heading_calibrated,
             est_total_h: 2000,
             last_extent_h: 2000,
             last_scroll_y: 0,
-            last_vp_key: (0, 0),
+            fallback_too_large_cost: None,
         }
     }
 
@@ -1217,6 +1234,55 @@ mod tests {
             extent_h: 1600,
         })));
         assert_eq!(plain.outline(), generic_pages);
+        assert_eq!(plain.page_count(), Some(2));
+        let hits = plain.search("test", &Viewport::new(800, 600), &FixedMeasure);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].label.as_deref(), Some("pdf"));
+    }
+
+    #[test]
+    fn large_docx_still_wraps_in_hybrid_doc_when_word_pdf_available() {
+        use std::io::Write;
+        static REQ: AtomicUsize = AtomicUsize::new(0);
+        fn accept_word(_p: &Path) -> bool {
+            REQ.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        static WORD_PLATFORM: Platform = Platform {
+            request_word_pdf: accept_word,
+            ..crate::documents::platform::PORTABLE
+        };
+        let host = Host { platform: &WORD_PLATFORM, ..Host::INLINE };
+        let dir = std::env::temp_dir().join(format!("qview-big-docx-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("big.docx");
+        {
+            let f = std::fs::File::create(&p).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("_rels/.rels", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).unwrap();
+            z.start_file("word/document.xml", opts).unwrap();
+            z.write_all(b"<w:document><w:body>").unwrap();
+            let para = b"<w:p><w:r><w:t>Large Word document paragraph text.</w:t></w:r></w:p>";
+            for _ in 0..((ooxml::MAX_XML_PART as usize) / para.len() + 10) {
+                z.write_all(para).unwrap();
+            }
+            z.write_all(b"</w:body></w:document>").unwrap();
+            z.finish().unwrap();
+        }
+        let ctx = OpenContext { host, docx_exact_mode: true, ..OpenContext::default() };
+        let mut doc = open(&p, &ctx).unwrap();
+        assert_eq!(doc.kind(), "docx");
+        assert!(doc.docx_upgrading());
+        assert!(REQ.load(Ordering::Relaxed) >= 1);
+        let t = doc.view(&Viewport::new(800, 600), &FixedMeasure).texts().join(" ");
+        assert!(t.contains("文档体积较大，正在后台生成 Word 精确打印页"), "{t}");
+        assert!(doc.apply_word_pdf(Box::new(FakeDoc { kind: "pdf", outline: Vec::new(), pages: 12, extent_h: 9600 })));
+        assert_eq!(doc.docx_exact_mode(), Some(true));
+        assert_eq!(doc.page_count(), Some(12));
+        drop(doc);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

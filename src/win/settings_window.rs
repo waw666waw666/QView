@@ -2,7 +2,7 @@
 //! (`--admin-settings`).
 //!
 //! The user settings window is a custom-drawn, zero-scrollbar Win32 window rendered via
-//! `qlite::documents::{Frame, ui_icons, theme}` and `super::paint::{Gdi, paint_buffered}`.
+//! `qlite::documents::{Frame, ui_icons, theme}` and `super::paint::{Canvas, Gdi, paint_on_canvas}`.
 //! It runs in a short-lived child process so the resident Helper stays ultra-low-RAM, edits
 //! a live preview draft, and persists atomically on Save before signalling `RELOAD_SETTINGS`.
 
@@ -18,7 +18,7 @@ use qlite::{
     documents::{
         theme::{Accent, Choice, Scheme, UiColors},
         ui_icons::{self, rounded_box, UiIcon},
-        Align, Color, Dash, Family, Frame, Measure, Pen, Rect, Seg, Size, Steps, TextStyle, Vector,
+        Align, Bitmap, Color, Dash, Family, Frame, Item, Measure, Pen, Rect, Seg, Size, Steps, TextStyle, Vector,
     },
     file_managers::FileManager,
     handover::RELOAD_SETTINGS,
@@ -36,8 +36,9 @@ use windows::{
             Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE},
             Gdi::{
                 BeginPaint, CreateFontIndirectW, DeleteObject, EndPaint, GetMonitorInfoW, GetSysColorBrush,
-                InvalidateRect, MonitorFromPoint, ScreenToClient, SetBkMode, SetTextColor, COLOR_WINDOW, HDC, HFONT,
-                MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
+                InvalidateRect, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ScreenToClient, SetBkMode,
+                SetTextColor, COLOR_WINDOW, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+                TRANSPARENT,
             },
         },
         System::{
@@ -48,7 +49,8 @@ use windows::{
             Controls::{INITCOMMONCONTROLSEX, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES},
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SystemParametersInfoForDpi},
             Input::KeyboardAndMouse::{
-                ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+                ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE, VK_RETURN,
+                VK_TAB,
             },
             WindowsAndMessaging::*,
         },
@@ -57,7 +59,7 @@ use windows::{
 
 use super::{
     cursor, instance,
-    paint::{paint_buffered, Gdi},
+    paint::{paint_on_canvas, Canvas, Gdi},
     theme, tray,
 };
 
@@ -77,6 +79,8 @@ const MAX_OUTER_BUTTONS: usize = 6;
 const WIN_SIZE_STEP: i32 = 20;
 const ANIM_TIMER: usize = 1;
 const ANIM_TICK_MS: u32 = 16;
+const CARET_TIMER: usize = 2;
+const CARET_BLINK_MS: u32 = 530;
 const FLIP_DURATION: Duration = Duration::from_millis(190);
 const TOAST_DURATION: Duration = Duration::from_millis(2200);
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -205,18 +209,21 @@ impl FlipAnim {
 // ---------------------------------------------------------------------------------------------
 // Button Definitions & UI State
 
-fn button_meta(id: &str) -> (&'static str, UiIcon) {
+fn button_meta(id: &str) -> (&'static str, &'static str, UiIcon) {
     match id {
-        "toc" => ("大纲", UiIcon::Toc),
-        "pin" => ("置顶", UiIcon::Pin),
-        "open" => ("打开", UiIcon::OpenDoc),
-        "context" => ("版式", UiIcon::DocMode),
-        "clean" => ("净化", UiIcon::Clean),
-        "folder" => ("目录", UiIcon::Folder),
-        "copy" => ("复制", UiIcon::Copy),
-        "reload" => ("刷新", UiIcon::Reload),
-        "theme" => ("主题", UiIcon::Theme),
-        _ => ("更多", UiIcon::More),
+        "toc" => ("大纲", "大纲 · 展开或收起文档目录", UiIcon::Toc),
+        "pin" => ("置顶", "置顶 · 独立窗口保持前置", UiIcon::Pin),
+        "open" => ("打开", "打开 · 使用系统默认应用打开", UiIcon::OpenDoc),
+        "context" => ("打印页", "打印页 · 切换打印页与适应视图", UiIcon::DocMode),
+        "docx_mode" => ("打印页", "打印页 · 切换 Word 精确打印页", UiIcon::DocMode),
+        "clean" => ("AI 净化", "AI 净化 · 自动折叠思考块", UiIcon::Clean),
+        "folder" => ("定位", "定位 · 在资源管理器中选中文件", UiIcon::Folder),
+        "copy" => ("复制", "复制 · 复制选中内容或路径", UiIcon::Copy),
+        "reload" => ("刷新", "刷新 · 重新加载当前文件", UiIcon::Reload),
+        "theme" => ("主题", "主题 · 切换浅色/深色配色", UiIcon::Theme),
+        "rotate" | "img_rotate" => ("旋转", "旋转 · 顺时针旋转图片 90°", UiIcon::Rotate),
+        "checker" | "img_checker" => ("棋盘格", "棋盘格 · 切换透明背景棋盘格", UiIcon::Fit),
+        _ => ("更多", "更多操作", UiIcon::More),
     }
 }
 
@@ -274,6 +281,12 @@ enum Zone {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditingField {
+    Width,
+    Height,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HoverTarget {
     Minimize,
     Close,
@@ -292,22 +305,38 @@ enum HoverTarget {
     WinSizeSeg(WinSize),
     WidthSlider,
     WidthDec,
+    WidthPill,
     WidthInc,
     HeightSlider,
     HeightDec,
+    HeightPill,
     HeightInc,
     RememberWinSize,
     PreviewRow(usize),
     OpenConfigFile,
     ClearWordCache,
+    ModalCancel,
+    ModalDiscard,
+    ModalSaveClose,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Deferred disk write + IPC payload extracted while `APP` is borrowed, then executed strictly
+/// AFTER `APP.borrow_mut()` is released so synchronous Win32 IPC never triggers RefCell reentrancy.
+struct PendingSave {
+    path: Option<PathBuf>,
+    edits: Vec<Edit>,
+    autostart_change: Option<bool>,
+    close_after: bool,
+}
+
 enum WinAction {
     None,
     Close,
     Minimize,
     Capture,
+    Save(PendingSave),
+    OpenConfig(PathBuf),
+    OpenStartupSettings,
 }
 
 #[derive(Clone, Debug)]
@@ -437,11 +466,16 @@ struct LayoutGeom {
 struct Customizer {
     hwnd: HWND,
     gdi: Gdi,
+    canvas: Canvas,
+    dpi: u32,
     scale: f32,
+    monitor_res: (i32, i32),
     path: Option<PathBuf>,
     locked: Vec<(&'static str, &'static str)>,
     committed: Settings,
     draft: Settings,
+    autostart_committed: bool,
+    autostart_draft: bool,
     tab: Tab,
     hover: Option<HoverTarget>,
     drag: Option<DragState>,
@@ -449,6 +483,11 @@ struct Customizer {
     geom: LayoutGeom,
     toast: Option<Toast>,
     word_cache: WordCacheStats,
+    confirm_close: bool,
+    editing: Option<(EditingField, String)>,
+    editing_select_all: bool,
+    caret_visible: bool,
+    caret_timer_on: bool,
     timer_on: bool,
     tracking_mouse: bool,
 }
@@ -462,11 +501,191 @@ impl Customizer {
         UiColors::for_scheme(self.draft.ui.scheme, self.draft.ui.accent)
     }
 
+    fn editing_has_change(&self) -> bool {
+        let Some((field, buf)) = &self.editing else { return false };
+        let Ok(val) = buf.parse::<i32>() else { return false };
+        let (cur_w, cur_h) = self.committed.ui.effective_dimensions();
+        match field {
+            EditingField::Width => val.clamp(WIN_W_MIN, WIN_W_MAX) != cur_w,
+            EditingField::Height => val.clamp(WIN_H_MIN, WIN_H_MAX) != cur_h,
+        }
+    }
+
     fn is_dirty(&self) -> bool {
         self.draft.ui != self.committed.ui
             || self.draft.theme != self.committed.theme
             || self.draft.autoplay != self.committed.autoplay
             || self.draft.apps.on(FileManager::Everything) != self.committed.apps.on(FileManager::Everything)
+            || self.autostart_draft != self.autostart_committed
+            || self.editing_has_change()
+    }
+
+    fn start_caret_timer(&mut self) {
+        self.caret_visible = true;
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                SetTimer(self.hwnd, CARET_TIMER, CARET_BLINK_MS, None);
+            }
+            self.caret_timer_on = true;
+        }
+    }
+
+    fn stop_caret_timer(&mut self) {
+        if self.caret_timer_on && !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, CARET_TIMER);
+            }
+            self.caret_timer_on = false;
+        }
+        self.caret_visible = false;
+    }
+
+    fn start_editing(&mut self, field: EditingField) {
+        if let Some(active) = self.editing.as_ref().map(|(f, _)| *f) {
+            if active == field {
+                self.editing_select_all = false;
+                self.start_caret_timer();
+                self.invalidate();
+                return;
+            }
+            self.commit_editing();
+        }
+        let (cur_w, cur_h) = self.draft.ui.effective_dimensions();
+        let initial = match field {
+            EditingField::Width => cur_w.to_string(),
+            EditingField::Height => cur_h.to_string(),
+        };
+        self.editing = Some((field, initial));
+        self.editing_select_all = true;
+        self.start_caret_timer();
+        self.invalidate();
+    }
+
+    fn commit_editing(&mut self) {
+        let Some((field, buf)) = self.editing.take() else { return };
+        self.editing_select_all = false;
+        self.stop_caret_timer();
+        if let Ok(raw) = buf.trim().parse::<i32>() {
+            let (cur_w, cur_h) = self.draft.ui.effective_dimensions();
+            match field {
+                EditingField::Width => {
+                    let clamped = raw.clamp(WIN_W_MIN, WIN_W_MAX);
+                    if clamped != cur_w {
+                        self.set_custom_width(clamped);
+                    }
+                }
+                EditingField::Height => {
+                    let clamped = raw.clamp(WIN_H_MIN, WIN_H_MAX);
+                    if clamped != cur_h {
+                        self.set_custom_height(clamped);
+                    }
+                }
+            }
+        }
+    }
+
+    fn cancel_editing(&mut self) {
+        if self.editing.take().is_some() {
+            self.editing_select_all = false;
+            self.stop_caret_timer();
+        }
+    }
+
+    fn on_char(&mut self, ch: char) {
+        if self.confirm_close || !ch.is_ascii_digit() {
+            return;
+        }
+        let changed = if let Some((_, buf)) = &mut self.editing {
+            if self.editing_select_all {
+                buf.clear();
+                self.editing_select_all = false;
+            }
+            if buf.len() < 4 {
+                buf.push(ch);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.start_caret_timer();
+            self.invalidate();
+        }
+    }
+
+    fn on_key_down(&mut self, vk: u16) -> (bool, WinAction) {
+        if vk == VK_ESCAPE.0 {
+            if self.drag.take().is_some() {
+                self.invalidate();
+                return (true, WinAction::None);
+            }
+            if self.editing.is_some() {
+                self.cancel_editing();
+                self.invalidate();
+                return (false, WinAction::None);
+            }
+            if self.confirm_close {
+                self.confirm_close = false;
+                self.hover = None;
+                self.invalidate();
+                return (false, WinAction::None);
+            }
+            return (false, self.request_close());
+        }
+        if vk == VK_RETURN.0 {
+            if self.confirm_close {
+                return (false, self.prepare_save(true));
+            }
+            if self.editing.is_some() {
+                self.commit_editing();
+                self.invalidate();
+            }
+            return (false, WinAction::None);
+        }
+        if vk == VK_BACK.0 && !self.confirm_close {
+            let had_edit = if let Some((_, buf)) = &mut self.editing {
+                if self.editing_select_all {
+                    buf.clear();
+                    self.editing_select_all = false;
+                } else {
+                    buf.pop();
+                }
+                true
+            } else {
+                false
+            };
+            if had_edit {
+                self.start_caret_timer();
+                self.invalidate();
+            }
+            return (false, WinAction::None);
+        }
+        if vk == VK_TAB.0 && !self.confirm_close {
+            if let Some(field) = self.editing.as_ref().map(|(f, _)| *f) {
+                let next = match field {
+                    EditingField::Width => EditingField::Height,
+                    EditingField::Height => EditingField::Width,
+                };
+                self.commit_editing();
+                self.start_editing(next);
+            }
+            return (false, WinAction::None);
+        }
+        (false, WinAction::None)
+    }
+
+    fn request_close(&mut self) -> WinAction {
+        self.commit_editing();
+        if self.is_dirty() {
+            self.confirm_close = true;
+            self.hover = None;
+            self.invalidate();
+            WinAction::None
+        } else {
+            WinAction::Close
+        }
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -608,6 +827,7 @@ impl Customizer {
     }
 
     fn reset_defaults(&mut self) {
+        self.cancel_editing();
         self.draft.ui = UiSettings::default();
         normalize_toolbar(&mut self.draft.ui);
         self.draft.theme = Choice::Light;
@@ -619,43 +839,72 @@ impl Customizer {
         self.invalidate();
     }
 
-    fn save_and_close(&mut self) -> WinAction {
+    /// Builds a deferred [`PendingSave`] payload without performing disk I/O or IPC while
+    /// `APP.borrow_mut()` is active (prevents RefCell reentrancy during `RELOAD_SETTINGS`).
+    fn prepare_save(&mut self, close_after: bool) -> WinAction {
+        self.commit_editing();
         normalize_toolbar(&mut self.draft.ui);
         self.draft.ui.custom_width = self.draft.ui.custom_width.clamp(WIN_W_MIN, WIN_W_MAX);
         self.draft.ui.custom_height = self.draft.ui.custom_height.clamp(WIN_H_MIN, WIN_H_MAX);
-        if let Some(path) = &self.path {
-            let mut edits = settings::ui_edits(&self.draft.ui);
+
+        let scheme_changed = self.draft.ui.scheme != self.committed.ui.scheme;
+        if scheme_changed {
+            self.draft.theme = if self.draft.ui.scheme.is_dark() {
+                Choice::Dark
+            } else {
+                Choice::Light
+            };
+        }
+
+        let size_changed = self.draft.ui.win_size != self.committed.ui.win_size
+            || self.draft.ui.custom_width != self.committed.ui.custom_width
+            || self.draft.ui.custom_height != self.committed.ui.custom_height;
+
+        let mut edits = Vec::new();
+        if self.draft.ui != self.committed.ui {
+            edits.extend(settings::ui_edits(&self.draft.ui));
+        }
+        if scheme_changed || self.draft.theme != self.committed.theme {
             edits.push(Edit::Set {
                 section: "view",
                 key: "theme",
                 value: format!("\"{}\"", self.draft.theme.name()),
             });
+        }
+        // Clear cached [window] geometry so new default size takes effect immediately even when
+        // remember_window_size = true.
+        if size_changed {
+            edits.push(Edit::ForgetWindow);
+        }
+        if self.draft.apps.on(FileManager::Everything) != self.committed.apps.on(FileManager::Everything) {
             edits.push(Edit::Set {
                 section: "apps",
                 key: "everything",
                 value: self.draft.apps.on(FileManager::Everything).to_string(),
             });
-            if self.draft.autoplay != self.committed.autoplay {
-                edits.push(Edit::Set {
-                    section: "media",
-                    key: "autoplay",
-                    value: self.draft.autoplay.to_string(),
-                });
-            }
-            let unlocked = settings::unlocked(edits, &self.locked);
-            if let Err(e) = super::settings_save::locked(|| settings::save_edits(path, &unlocked)) {
-                self.show_toast(format!("保存配置失败：{e}"));
-                self.invalidate();
-                return WinAction::None;
-            }
         }
-        if let Some(helper) = instance::helper_window() {
-            instance::send(helper, RELOAD_SETTINGS, None);
+        if self.draft.autoplay != self.committed.autoplay {
+            edits.push(Edit::Set {
+                section: "media",
+                key: "autoplay",
+                value: self.draft.autoplay.to_string(),
+            });
         }
-        WinAction::Close
+
+        let unlocked = settings::unlocked(edits, &self.locked);
+        let autostart_change = (self.autostart_draft != self.autostart_committed).then_some(self.autostart_draft);
+        self.confirm_close = false;
+        WinAction::Save(PendingSave {
+            path: self.path.clone(),
+            edits: unlocked,
+            autostart_change,
+            close_after,
+        })
     }
 
     fn discard_and_close(&mut self) -> WinAction {
+        self.cancel_editing();
+        self.confirm_close = false;
         WinAction::Close
     }
 }
@@ -733,6 +982,10 @@ fn tab2_width_dec_rect() -> RectF {
     RectF::new(560.0, 471.0, 26.0, 26.0)
 }
 
+fn tab2_width_pill_rect() -> RectF {
+    RectF::new(590.0, 471.0, 76.0, 26.0)
+}
+
 fn tab2_width_inc_rect() -> RectF {
     RectF::new(670.0, 471.0, 26.0, 26.0)
 }
@@ -749,6 +1002,10 @@ fn tab2_height_dec_rect() -> RectF {
     RectF::new(560.0, 513.0, 26.0, 26.0)
 }
 
+fn tab2_height_pill_rect() -> RectF {
+    RectF::new(590.0, 513.0, 76.0, 26.0)
+}
+
 fn tab2_height_inc_rect() -> RectF {
     RectF::new(670.0, 513.0, 26.0, 26.0)
 }
@@ -759,6 +1016,25 @@ fn tab2_remember_row_rect() -> RectF {
 
 fn tab2_preview_card_rect() -> RectF {
     RectF::new(720.0, 466.0, 226.0, 134.0)
+}
+
+fn modal_card_rect() -> RectF {
+    RectF::new((LOGICAL_W - 408.0) * 0.5, (LOGICAL_H - 178.0) * 0.5, 408.0, 178.0)
+}
+
+fn modal_cancel_rect() -> RectF {
+    let c = modal_card_rect();
+    RectF::new(c.x + 24.0, c.y + 122.0, 104.0, 34.0)
+}
+
+fn modal_discard_rect() -> RectF {
+    let c = modal_card_rect();
+    RectF::new(c.x + 138.0, c.y + 122.0, 104.0, 34.0)
+}
+
+fn modal_save_rect() -> RectF {
+    let c = modal_card_rect();
+    RectF::new(c.x + 252.0, c.y + 122.0, 132.0, 34.0)
 }
 
 fn slider_thumb_x(val: i32, track: RectF, min: i32, max: i32) -> f32 {
@@ -774,7 +1050,7 @@ fn slider_value_from_x(x: f32, track: RectF, min: i32, max: i32, step: i32) -> i
 }
 
 fn tab3_row_rect(idx: usize) -> RectF {
-    RectF::new(190.0, 94.0 + idx as f32 * 67.0, 768.0, 67.0)
+    RectF::new(190.0, 92.0 + idx as f32 * 58.0, 768.0, 58.0)
 }
 
 fn tab3_open_file_btn_rect() -> RectF {
@@ -837,7 +1113,7 @@ fn compute_layout_geom(ui: &UiSettings) -> LayoutGeom {
 
     let (toolbar_box, toolbar_grip, more_btn) = if !is_vertical {
         let btn_w = if ui.show_labels {
-            if in_topbar { 52.0 } else { 58.0 }
+            if in_topbar { 64.0 } else { 68.0 }
         } else if in_topbar {
             28.0
         } else {
@@ -884,7 +1160,7 @@ fn compute_layout_geom(ui: &UiSettings) -> LayoutGeom {
         let more_r = RectF::new(cursor_x, by + pad, more_w, btn_h);
         (box_r, grip_r, more_r)
     } else {
-        let btn_w = if ui.show_labels { 66.0 } else { 32.0 };
+        let btn_w = if ui.show_labels { 74.0 } else { 32.0 };
         let btn_h = 28.0;
         let grip_h = 18.0;
         let more_h = 28.0;
@@ -911,7 +1187,7 @@ fn compute_layout_geom(ui: &UiSettings) -> LayoutGeom {
     };
 
     // Always-expanded `···` Overflow Menu anchored dynamically right beside `more_btn`.
-    let menu_w = 136.0;
+    let menu_w = 146.0;
     let menu_header_h = 24.0;
     let item_h = 28.0;
     let item_gap = 3.0;
@@ -1256,7 +1532,122 @@ impl Customizer {
             }
         }
 
+        // Centered themed draft-loss confirmation modal overlay on Esc / × when dirty.
+        if self.confirm_close {
+            self.paint_confirm_modal(&mut frame, outer, &ui, sc);
+        }
+
         frame
+    }
+
+    fn paint_confirm_modal(&self, frame: &mut Frame, outer: Rect, ui: &UiColors, sc: f32) {
+        let scrim_a: u8 = if ui.dark { 0x84 } else { 0x52 };
+        frame.items.push(Item::Bitmap {
+            rect: outer,
+            bitmap: Arc::new(Bitmap {
+                alpha: true,
+                width: 1,
+                height: 1,
+                bgrx: vec![0, 0, 0, scrim_a],
+            }),
+        });
+
+        let card = modal_card_rect();
+        draw_rbox(
+            frame,
+            RectF::new(card.x + 2.0, card.y + 6.0, card.w, card.h),
+            sc,
+            12.0,
+            Some(ui.paper_shadow),
+            None,
+        );
+        draw_rbox(
+            frame,
+            card,
+            sc,
+            12.0,
+            Some(ui.popover_bg),
+            Some((ui.border_strong, 1.2, Dash::Solid)),
+        );
+
+        draw_text(
+            frame,
+            RectF::new(card.x + 24.0, card.y + 24.0, card.w - 48.0, 26.0),
+            sc,
+            "有未保存的更改",
+            15.0,
+            ui.text,
+            true,
+            Align::Left,
+        );
+        draw_text(
+            frame,
+            RectF::new(card.x + 24.0, card.y + 56.0, card.w - 48.0, 24.0),
+            sc,
+            "关闭前是否保存当前布局与偏好设置？",
+            12.5,
+            ui.text_2,
+            false,
+            Align::Left,
+        );
+        frame.fill(
+            RectF::new(card.x + 20.0, card.y + 104.0, card.w - 40.0, 1.0).to_px(sc),
+            ui.border,
+        );
+
+        // Button 1: Secondary "继续编辑"
+        let cancel_r = modal_cancel_rect();
+        let cancel_hot = self.hover == Some(HoverTarget::ModalCancel);
+        draw_rbox(
+            frame,
+            cancel_r,
+            sc,
+            7.0,
+            Some(if cancel_hot { ui.surface_hover } else { ui.surface }),
+            Some((ui.border_strong, 1.0, Dash::Solid)),
+        );
+        draw_text(frame, cancel_r, sc, "继续编辑", 12.2, ui.text, false, Align::Center);
+
+        // Button 2: Danger/Subtle "放弃更改"
+        let discard_r = modal_discard_rect();
+        let discard_hot = self.hover == Some(HoverTarget::ModalDiscard);
+        let danger_fg = if discard_hot {
+            Color::WHITE
+        } else if ui.dark {
+            Color::hex(0xF87171)
+        } else {
+            Color::hex(0xC62828)
+        };
+        let discard_bg = if discard_hot {
+            ui.danger_hover
+        } else {
+            mix(ui.popover_bg, ui.danger_hover, if ui.dark { 0.14 } else { 0.08 })
+        };
+        let discard_border = if discard_hot {
+            ui.danger_hover
+        } else {
+            mix(ui.border_strong, ui.danger_hover, 0.35)
+        };
+        draw_rbox(
+            frame,
+            discard_r,
+            sc,
+            7.0,
+            Some(discard_bg),
+            Some((discard_border, 1.0, Dash::Solid)),
+        );
+        draw_text(frame, discard_r, sc, "放弃更改", 12.2, danger_fg, discard_hot, Align::Center);
+
+        // Button 3: Primary Accent "保存并关闭"
+        let save_r = modal_save_rect();
+        let save_hot = self.hover == Some(HoverTarget::ModalSaveClose);
+        let save_bg = if save_hot {
+            mix(ui.accent, if ui.dark { Color::WHITE } else { Color::BLACK }, 0.12)
+        } else {
+            ui.accent
+        };
+        draw_rbox(frame, save_r, sc, 7.0, Some(save_bg), None);
+        draw_text(frame, save_r, sc, "保存并关闭", 12.4, ui.accent_fg, true, Align::Center);
     }
 
     fn paint_topbar(&self, frame: &mut Frame, ui: &UiColors, sc: f32) {
@@ -1429,14 +1820,26 @@ impl Customizer {
         draw_text(frame, discard_r, sc, "返回 / 放弃修改", 12.0, ui.text, false, Align::Center);
 
         let save_r = footer_save_rect();
-        let save_hot = self.hover == Some(HoverTarget::Save);
-        let save_bg = if save_hot {
-            mix(ui.accent, if ui.dark { Color::WHITE } else { Color::BLACK }, 0.12)
+        if dirty {
+            let save_hot = self.hover == Some(HoverTarget::Save);
+            let save_bg = if save_hot {
+                mix(ui.accent, if ui.dark { Color::WHITE } else { Color::BLACK }, 0.12)
+            } else {
+                ui.accent
+            };
+            draw_rbox(frame, save_r, sc, 7.0, Some(save_bg), None);
+            draw_text(frame, save_r, sc, "保存并生效", 12.5, ui.accent_fg, true, Align::Center);
         } else {
-            ui.accent
-        };
-        draw_rbox(frame, save_r, sc, 7.0, Some(save_bg), None);
-        draw_text(frame, save_r, sc, "保存并生效", 12.5, ui.accent_fg, true, Align::Center);
+            draw_rbox(
+                frame,
+                save_r,
+                sc,
+                7.0,
+                Some(ui.surface),
+                Some((ui.border, 1.0, Dash::Solid)),
+            );
+            draw_text(frame, save_r, sc, "保存并生效", 12.5, ui.text_muted, false, Align::Center);
+        }
     }
 
     fn paint_tab_layout(&self, frame: &mut Frame, ui: &UiColors, sc: f32, now: Instant) {
@@ -1818,6 +2221,51 @@ impl Customizer {
             }
             _ => {}
         }
+
+        // Wireframe brick hover tooltip pill (drawn above wireframe controls when not dragging).
+        if self.drag.is_none() && !self.confirm_close {
+            let tip_info: Option<(RectF, &str)> = match self.hover {
+                Some(HoverTarget::Button(_, id)) => {
+                    let anchor = self
+                        .button_rect_visual(id, now)
+                        .or_else(|| self.button_target_rect(id).map(|(_, r)| r));
+                    anchor.map(|r| (r, button_meta(id).1))
+                }
+                Some(HoverTarget::SettingsGear) => {
+                    Some((g.settings_btn, "设置入口 · 拖拽调整停靠角落"))
+                }
+                _ => None,
+            };
+            if let Some((anchor, tip_text)) = tip_info {
+                self.paint_layout_tooltip(frame, anchor, tip_text, ui, sc);
+            }
+        }
+    }
+
+    fn paint_layout_tooltip(&self, frame: &mut Frame, anchor: RectF, text: &str, ui: &UiColors, sc: f32) {
+        let style = TextStyle::sized((11.0 * sc).round().max(10.0) as i32);
+        let tw = (self.gdi.text_width(text, &style) as f32 / sc).clamp(48.0, 260.0);
+        let tip_w = tw + 18.0;
+        let tip_h = 24.0;
+        let wf = self.geom.wireframe;
+        let tx = (anchor.cx() - tip_w * 0.5).clamp(wf.x + 6.0, (wf.right() - tip_w - 6.0).max(wf.x + 6.0));
+        let above_y = anchor.y - tip_h - 6.0;
+        let ty = if above_y >= wf.y + 4.0 {
+            above_y
+        } else {
+            (anchor.bottom() + 6.0).min(wf.bottom() - tip_h - 6.0)
+        };
+        let tip_r = RectF::new(tx, ty, tip_w, tip_h);
+        draw_rbox(
+            frame,
+            RectF::new(tip_r.x + 1.0, tip_r.y + 2.0, tip_r.w, tip_r.h),
+            sc,
+            6.0,
+            Some(ui.paper_shadow),
+            None,
+        );
+        draw_rbox(frame, tip_r, sc, 6.0, Some(ui.tip_bg), None);
+        draw_text(frame, tip_r, sc, text, 11.0, ui.tip_text, false, Align::Center);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1832,7 +2280,7 @@ impl Customizer {
         ui: &UiColors,
         sc: f32,
     ) {
-        let (label, icon) = button_meta(id);
+        let (label, _, icon) = button_meta(id);
         let fill = if ghost {
             ui.popover_bg
         } else if hovered {
@@ -1852,13 +2300,20 @@ impl Customizer {
         let show_text = zone == Zone::Overflow || self.draft.ui.show_labels;
         let icon_color = if ghost { ui.accent } else { ui.text };
         if show_text {
-            ui_icons::draw(frame, RectF::new(r.x + 7.0, r.cy() - 7.0, 14.0, 14.0).to_px(sc), icon, icon_color, 1.25 * sc);
+            let icon_x = if zone == Zone::Overflow { r.x + 7.0 } else { r.x + 5.5 };
+            let text_x = if zone == Zone::Overflow { r.x + 25.0 } else { r.x + 22.0 };
+            let text_w = if zone == Zone::Overflow {
+                (r.w - 41.0).max(12.0)
+            } else {
+                (r.w - 25.0).max(12.0)
+            };
+            ui_icons::draw(frame, RectF::new(icon_x, r.cy() - 7.0, 14.0, 14.0).to_px(sc), icon, icon_color, 1.25 * sc);
             draw_text(
                 frame,
-                RectF::new(r.x + 25.0, r.y, (r.w - 30.0).max(12.0), r.h),
+                RectF::new(text_x, r.y, text_w, r.h),
                 sc,
                 label,
-                11.5,
+                11.0,
                 ui.text,
                 ghost,
                 Align::Left,
@@ -2045,7 +2500,7 @@ impl Customizer {
             );
         }
 
-        // Section 3: Default preview window size presets + custom sliders + live 16:9 preview (y: 354..612).
+        // Section 3: Default preview window size presets + custom sliders + real-monitor ratio preview (y: 354..612).
         draw_text(
             frame,
             RectF::new(190.0, 354.0, 140.0, 20.0),
@@ -2060,7 +2515,7 @@ impl Customizer {
             frame,
             RectF::new(314.0, 355.0, 644.0, 18.0),
             sc,
-            "支持预设快速切换或自由调节宽高，右侧实时呈现 1080p 屏幕占比",
+            "支持预设切换、滑块微调或点击数值精准输入，右侧实时呈现当前屏幕占比",
             11.0,
             ui.text_muted,
             false,
@@ -2141,9 +2596,15 @@ impl Customizer {
             cur_w <= WIN_W_MIN,
             ui,
         );
-        let w_pill = RectF::new(590.0, 471.0, 76.0, 26.0);
-        draw_rbox(frame, w_pill, sc, 6.0, Some(ui.win_bg), Some((ui.border, 1.0, Dash::Solid)));
-        draw_mono_text(frame, w_pill, sc, &format!("{cur_w} px"), 12.0, ui.text, true, Align::Center);
+        self.paint_dim_pill(
+            frame,
+            tab2_width_pill_rect(),
+            EditingField::Width,
+            cur_w,
+            self.hover == Some(HoverTarget::WidthPill),
+            ui,
+            sc,
+        );
         draw_step_btn(
             frame,
             tab2_width_inc_rect(),
@@ -2176,9 +2637,15 @@ impl Customizer {
             cur_h <= WIN_H_MIN,
             ui,
         );
-        let h_pill = RectF::new(590.0, 513.0, 76.0, 26.0);
-        draw_rbox(frame, h_pill, sc, 6.0, Some(ui.win_bg), Some((ui.border, 1.0, Dash::Solid)));
-        draw_mono_text(frame, h_pill, sc, &format!("{cur_h} px"), 12.0, ui.text, true, Align::Center);
+        self.paint_dim_pill(
+            frame,
+            tab2_height_pill_rect(),
+            EditingField::Height,
+            cur_h,
+            self.hover == Some(HoverTarget::HeightPill),
+            ui,
+            sc,
+        );
         draw_step_btn(
             frame,
             tab2_height_inc_rect(),
@@ -2223,15 +2690,22 @@ impl Customizer {
             ui,
         );
 
-        // Bottom-right: Real-time 16:9 desktop proportion preview card (x: 720..946, y: 466..600).
+        // Bottom-right: Real-time current-monitor proportion preview card (x: 720..946, y: 466..600).
         let pv = tab2_preview_card_rect();
         draw_rbox(frame, pv, sc, 9.0, Some(ui.win_bg), Some((ui.border, 1.0, Dash::Solid)));
 
-        // Exact 16:9 mini monitor desktop frame (176 × 99, reference 1920 × 1080).
-        let sw = 176.0;
-        let sh = 99.0;
+        // Fit mini monitor frame to the real monitor's exact aspect ratio.
+        let (mon_w, mon_h) = self.monitor_res;
+        let aspect = (mon_w as f32 / mon_h.max(1) as f32).clamp(0.5, 3.0);
+        let max_sw = 196.0_f32;
+        let max_sh = 96.0_f32;
+        let (sw, sh) = if max_sw / max_sh > aspect {
+            (max_sh * aspect, max_sh)
+        } else {
+            (max_sw, max_sw / aspect)
+        };
         let sx = pv.x + (pv.w - sw) * 0.5;
-        let sy = pv.y + 7.0;
+        let sy = pv.y + 8.0 + (max_sh - sh) * 0.5;
         let screen = RectF::new(sx, sy, sw, sh);
         draw_rbox(frame, screen, sc, 5.0, Some(ui.stage_bg), None);
         // Subtle taskbar strip along bottom of mini desktop.
@@ -2241,11 +2715,14 @@ impl Customizer {
         );
         draw_rbox(frame, screen, sc, 5.0, None, Some((ui.border_strong, 1.2, Dash::Solid)));
 
-        // Centered proportional mini QView preview window inside 1920x1080 desktop.
+        // Centered proportional mini QView preview window using real monitor resolution + DPI.
+        let dpi_scale = self.dpi.max(96) as f32 / 96.0;
         let uw = sw - 6.0;
         let uh = sh - 9.0;
-        let w_frac = (cur_w as f32 / 1920.0).clamp(0.15, 1.0);
-        let h_frac = (cur_h as f32 / 1080.0).clamp(0.15, 1.0);
+        let phys_w = cur_w as f32 * dpi_scale;
+        let phys_h = cur_h as f32 * dpi_scale;
+        let w_frac = (phys_w / mon_w.max(1) as f32).clamp(0.15, 1.0);
+        let h_frac = (phys_h / mon_h.max(1) as f32).clamp(0.15, 1.0);
         let mw = (w_frac * uw).clamp(32.0, uw);
         let mh = (h_frac * uh).clamp(24.0, uh);
         let mx = sx + (sw - mw) * 0.5;
@@ -2261,7 +2738,6 @@ impl Customizer {
             None,
         );
         draw_rbox(frame, mini_win, sc, 3.5, Some(ui.popover_bg), None);
-        // Mini topbar inside preview window (accent border drawn afterwards so corners stay crisp).
         let mini_bar_h = 8.0;
         draw_rbox(
             frame,
@@ -2280,8 +2756,8 @@ impl Customizer {
         }
         draw_rbox(frame, mini_win, sc, 3.5, None, Some((ui.accent, 1.3, Dash::Solid)));
 
-        let pct_w = ((cur_w as f32 / 1920.0) * 100.0).round() as i32;
-        let pct_h = ((cur_h as f32 / 1080.0) * 100.0).round() as i32;
+        let pct_w = ((phys_w / mon_w.max(1) as f32) * 100.0).round().clamp(1.0, 100.0) as i32;
+        let pct_h = ((phys_h / mon_h.max(1) as f32) * 100.0).round().clamp(1.0, 100.0) as i32;
         let fits_inside = mw >= 58.0 && mh >= 30.0;
         if fits_inside {
             let dim_label = if mw >= 76.0 {
@@ -2300,7 +2776,6 @@ impl Customizer {
                 Align::Center,
             );
         } else {
-            // Very compact window: draw subtle skeleton lines inside and show full dimensions in caption below.
             let bx = mx + 5.0;
             let bw = (mw - 10.0).max(8.0);
             draw_rbox(frame, RectF::new(bx, my + mini_bar_h + 5.0, bw * 0.72, 3.0), sc, 1.5, Some(ui.skel_strong), None);
@@ -2309,21 +2784,73 @@ impl Customizer {
             }
         }
 
-        let caption = if fits_inside {
-            format!("宽 {pct_w}% · 高 {pct_h}%（1080p）")
-        } else {
-            format!("{cur_w} × {cur_h}（宽 {pct_w}% · 高 {pct_h}%）")
-        };
+        let caption = format!("当前屏幕 {mon_w} × {mon_h} · {pct_w}%×{pct_h}%");
         draw_text(
             frame,
-            RectF::new(pv.x + 4.0, sy + sh + 5.0, pv.w - 8.0, 18.0),
+            RectF::new(pv.x + 4.0, pv.y + 109.0, pv.w - 8.0, 18.0),
             sc,
             &caption,
-            10.5,
+            10.2,
             ui.text_muted,
             false,
             Align::Center,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_dim_pill(
+        &self,
+        frame: &mut Frame,
+        pill: RectF,
+        field: EditingField,
+        val: i32,
+        hovered: bool,
+        ui: &UiColors,
+        sc: f32,
+    ) {
+        let active_buf = self
+            .editing
+            .as_ref()
+            .filter(|(f, _)| *f == field)
+            .map(|(_, buf)| buf.as_str());
+        if let Some(buf) = active_buf {
+            let fill = mix(ui.win_bg, ui.accent, if ui.dark { 0.08 } else { 0.03 });
+            draw_rbox(frame, pill, sc, 6.0, Some(fill), Some((ui.accent, 1.8, Dash::Solid)));
+            let style = TextStyle {
+                size: (12.0 * sc).round().max(10.0) as i32,
+                family: Family::Mono,
+                bold: true,
+                color: ui.text,
+                align: Align::Center,
+                ..TextStyle::default()
+            };
+            let text_w = if buf.is_empty() {
+                0.0
+            } else {
+                self.gdi.text_width(buf, &style) as f32 / sc
+            };
+            if self.editing_select_all && !buf.is_empty() {
+                let sel_w = (text_w + 6.0).min(pill.w - 8.0);
+                let sel_r = RectF::new(pill.cx() - sel_w * 0.5, pill.y + 4.0, sel_w, pill.h - 8.0);
+                draw_rbox(frame, sel_r, sc, 3.0, Some(ui.accent_soft), None);
+            }
+            if !buf.is_empty() {
+                draw_mono_text(frame, pill, sc, buf, 12.0, ui.text, true, Align::Center);
+            }
+            if self.caret_visible {
+                let caret_x = (pill.cx() + text_w * 0.5 + 1.5).min(pill.right() - 6.0);
+                let caret = RectF::new(caret_x, pill.y + 5.0, 1.5, pill.h - 10.0);
+                frame.fill(caret.to_px(sc), ui.accent);
+            }
+        } else {
+            let border = if hovered {
+                (ui.accent, 1.2, Dash::Solid)
+            } else {
+                (ui.border, 1.0, Dash::Solid)
+            };
+            draw_rbox(frame, pill, sc, 6.0, Some(ui.win_bg), Some(border));
+            draw_mono_text(frame, pill, sc, &format!("{val} px"), 12.0, ui.text, true, Align::Center);
+        }
     }
 
     fn paint_tab_preview(&self, frame: &mut Frame, ui: &UiColors, sc: f32) {
@@ -2333,18 +2860,18 @@ impl Customizer {
             frame,
             RectF::new(280.0, 56.0, 660.0, 28.0),
             sc,
-            "配置文档渲染引擎、大纲与媒体播放行为，以及本地缓存与配置文件",
+            "配置文档渲染引擎、大纲与启动行为，以及本地缓存与配置文件",
             11.5,
             ui.text_muted,
             false,
             Align::Left,
         );
 
-        // Card 1: Document rendering & interaction toggles (y: 94..496, 6 rows × 67px = 402px).
-        let card = RectF::new(190.0, 94.0, 768.0, 67.0 * 6.0);
+        // Card 1: Document rendering, interaction & autostart toggles (y: 92..498, 7 rows × 58px = 406px).
+        let card = RectF::new(190.0, 92.0, 768.0, 58.0 * 7.0);
         draw_rbox(frame, card, sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
 
-        let rows: [(&str, &str, bool); 6] = [
+        let rows: [(&str, &str, bool); 7] = [
             (
                 "DOCX 精确打印页热身引擎",
                 "后台调用纯净无插件 Word 渲染原版打印页并本地缓存，兼顾秒开与零走样",
@@ -2375,6 +2902,11 @@ impl Customizer {
                 "在 Everything 搜索结果列表中选中文件按空格直接预览，方向键实时跟随",
                 self.draft.apps.on(FileManager::Everything),
             ),
+            (
+                "开机自动启动 QView",
+                "登录 Windows 时自动在后台驻留托盘，随时按空格极速预览",
+                self.autostart_draft,
+            ),
         ];
 
         for (i, (title, desc, on)) in rows.into_iter().enumerate() {
@@ -2388,25 +2920,25 @@ impl Customizer {
             }
             draw_text(
                 frame,
-                RectF::new(r.x + 20.0, r.y + 11.0, r.w - 110.0, 23.0),
+                RectF::new(r.x + 20.0, r.y + 8.0, r.w - 110.0, 21.0),
                 sc,
                 title,
-                13.0,
+                12.8,
                 ui.text,
                 true,
                 Align::Left,
             );
             draw_text(
                 frame,
-                RectF::new(r.x + 20.0, r.y + 36.0, r.w - 110.0, 20.0),
+                RectF::new(r.x + 20.0, r.y + 31.0, r.w - 110.0, 19.0),
                 sc,
                 desc,
-                11.5,
+                11.2,
                 ui.text_muted,
                 false,
                 Align::Left,
             );
-            draw_toggle(frame, RectF::new(r.right() - 62.0, r.cy() - 12.0, 42.0, 24.0), sc, on, ui);
+            draw_toggle(frame, RectF::new(r.right() - 62.0, r.cy() - 11.0, 42.0, 22.0), sc, on, ui);
         }
 
         // Card 2: Config file & local cache management (y: 510..612, height 102px = 2 × 51px).
@@ -2519,6 +3051,18 @@ impl Customizer {
 
 impl Customizer {
     fn hit_test(&self, x: f32, y: f32) -> Option<HoverTarget> {
+        if self.confirm_close {
+            if modal_save_rect().contains(x, y) {
+                return Some(HoverTarget::ModalSaveClose);
+            }
+            if modal_discard_rect().contains(x, y) {
+                return Some(HoverTarget::ModalDiscard);
+            }
+            if modal_cancel_rect().contains(x, y) {
+                return Some(HoverTarget::ModalCancel);
+            }
+            return None;
+        }
         if topbar_close_rect().contains(x, y) {
             return Some(HoverTarget::Close);
         }
@@ -2597,6 +3141,9 @@ impl Customizer {
                 if tab2_width_dec_rect().contains(x, y) {
                     return Some(HoverTarget::WidthDec);
                 }
+                if tab2_width_pill_rect().contains(x, y) {
+                    return Some(HoverTarget::WidthPill);
+                }
                 if tab2_width_inc_rect().contains(x, y) {
                     return Some(HoverTarget::WidthInc);
                 }
@@ -2605,6 +3152,9 @@ impl Customizer {
                 }
                 if tab2_height_dec_rect().contains(x, y) {
                     return Some(HoverTarget::HeightDec);
+                }
+                if tab2_height_pill_rect().contains(x, y) {
+                    return Some(HoverTarget::HeightPill);
                 }
                 if tab2_height_inc_rect().contains(x, y) {
                     return Some(HoverTarget::HeightInc);
@@ -2621,7 +3171,7 @@ impl Customizer {
                 if tab3_clear_cache_btn_rect().contains(x, y) {
                     return Some(HoverTarget::ClearWordCache);
                 }
-                for i in 0..6 {
+                for i in 0..7 {
                     if tab3_row_rect(i).contains(x, y) {
                         return Some(HoverTarget::PreviewRow(i));
                     }
@@ -2633,10 +3183,37 @@ impl Customizer {
 
     fn on_mouse_down(&mut self, x: f32, y: f32) -> WinAction {
         let hit = self.hit_test(x, y);
+        if self.confirm_close {
+            return match hit {
+                Some(HoverTarget::ModalSaveClose) => self.prepare_save(true),
+                Some(HoverTarget::ModalDiscard) => self.discard_and_close(),
+                Some(HoverTarget::ModalCancel) => {
+                    self.confirm_close = false;
+                    self.hover = None;
+                    self.invalidate();
+                    WinAction::None
+                }
+                _ => WinAction::None,
+            };
+        }
+
+        // Click outside active numeric pill commits the typed value cleanly first.
+        if self.editing.is_some() && !matches!(hit, Some(HoverTarget::WidthPill | HoverTarget::HeightPill)) {
+            self.commit_editing();
+            self.invalidate();
+        }
+
         match hit {
             Some(HoverTarget::Minimize) => WinAction::Minimize,
-            Some(HoverTarget::Close) | Some(HoverTarget::Discard) => self.discard_and_close(),
-            Some(HoverTarget::Save) => self.save_and_close(),
+            Some(HoverTarget::Close) => self.request_close(),
+            Some(HoverTarget::Discard) => self.discard_and_close(),
+            Some(HoverTarget::Save) => {
+                if self.is_dirty() {
+                    self.prepare_save(true)
+                } else {
+                    WinAction::None
+                }
+            }
             Some(HoverTarget::NavTab(t)) => {
                 if self.tab != t {
                     self.tab = t;
@@ -2750,6 +3327,10 @@ impl Customizer {
                 self.invalidate();
                 WinAction::None
             }
+            Some(HoverTarget::WidthPill) => {
+                self.start_editing(EditingField::Width);
+                WinAction::None
+            }
             Some(HoverTarget::WidthInc) => {
                 self.step_custom_width(WIN_SIZE_STEP);
                 self.invalidate();
@@ -2758,6 +3339,10 @@ impl Customizer {
             Some(HoverTarget::HeightDec) => {
                 self.step_custom_height(-WIN_SIZE_STEP);
                 self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::HeightPill) => {
+                self.start_editing(EditingField::Height);
                 WinAction::None
             }
             Some(HoverTarget::HeightInc) => {
@@ -2781,17 +3366,21 @@ impl Customizer {
                         let next = !self.draft.apps.on(FileManager::Everything);
                         self.draft.apps.set(FileManager::Everything, next);
                     }
+                    6 => {
+                        if super::package::packaged() {
+                            return WinAction::OpenStartupSettings;
+                        }
+                        self.autostart_draft = !self.autostart_draft;
+                    }
                     _ => {}
                 }
                 self.invalidate();
                 WinAction::None
             }
-            Some(HoverTarget::OpenConfigFile) => {
-                if let Some(path) = &self.path {
-                    tray::open_in_notepad(path);
-                }
-                WinAction::None
-            }
+            Some(HoverTarget::OpenConfigFile) => match &self.path {
+                Some(path) => WinAction::OpenConfig(path.clone()),
+                None => WinAction::None,
+            },
             Some(HoverTarget::ClearWordCache) => {
                 let before = self.word_cache.count;
                 let (removed, failed) = clear_word_cache();
@@ -2810,7 +3399,9 @@ impl Customizer {
                 self.invalidate();
                 WinAction::None
             }
-            None => WinAction::None,
+            Some(HoverTarget::ModalCancel | HoverTarget::ModalDiscard | HoverTarget::ModalSaveClose) | None => {
+                WinAction::None
+            }
         }
     }
 
@@ -3051,6 +3642,12 @@ impl Customizer {
                     Some(HoverTarget::Button(..) | HoverTarget::ToolbarGrip | HoverTarget::TocGrip | HoverTarget::SettingsGear) => {
                         cursor::open_hand()
                     }
+                    Some(HoverTarget::WidthPill | HoverTarget::HeightPill) => {
+                        LoadCursorW(None, IDC_IBEAM).unwrap_or_default()
+                    }
+                    Some(HoverTarget::Save) if !self.is_dirty() => {
+                        LoadCursorW(None, IDC_ARROW).unwrap_or_default()
+                    }
                     Some(_) => LoadCursorW(None, IDC_HAND).unwrap_or_default(),
                     None => LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 },
@@ -3063,7 +3660,47 @@ impl Customizer {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Settings Window Entry Point & Win32 Window Procedure
+// Monitor & DPI Helpers + Settings Window Entry Point
+
+fn scale_and_res_from_mi(dpi: u32, mi: &MONITORINFO) -> (f32, (i32, i32)) {
+    let work_w = (mi.rcWork.right - mi.rcWork.left - 24).max(640) as f32;
+    let work_h = (mi.rcWork.bottom - mi.rcWork.top - 24).max(480) as f32;
+    let scale = (dpi.max(96) as f32 / 96.0)
+        .min(work_w / LOGICAL_W)
+        .min(work_h / LOGICAL_H)
+        .max(0.5);
+    let mon_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(640);
+    let mon_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(480);
+    (scale, (mon_w, mon_h))
+}
+
+unsafe fn query_monitor_res(hwnd: HWND) -> (i32, i32) {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+        let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(640);
+        let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(480);
+        (mw, mh)
+    } else {
+        (1920, 1080)
+    }
+}
+
+unsafe fn scale_and_res_for_rect(dpi: u32, rect: &RECT) -> (f32, (i32, i32)) {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mon = MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST);
+    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+        scale_and_res_from_mi(dpi, &mi)
+    } else {
+        ((dpi.max(96) as f32 / 96.0).max(0.5), (1920, 1080))
+    }
+}
 
 /// Runs QView's modern zero-scroll Visual Layout Customizer (`qview.exe --settings`).
 pub fn run(_updated_from: Option<&str>) {
@@ -3104,6 +3741,7 @@ pub fn run(_updated_from: Option<&str>) {
         let mut committed = loaded.settings;
         normalize_toolbar(&mut committed.ui);
         let draft = committed.clone();
+        let autostart = tray::startup_on();
 
         // Borderless Win11 rounded window with native DWM drop shadow (via WS_THICKFRAME + WM_NCCALCSIZE -> 0).
         let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
@@ -3125,9 +3763,7 @@ pub fn run(_updated_from: Option<&str>) {
         };
 
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let work_w = (mi.rcWork.right - mi.rcWork.left - 24).max(640) as f32;
-        let work_h = (mi.rcWork.bottom - mi.rcWork.top - 24).max(480) as f32;
-        let scale = (dpi as f32 / 96.0).min(work_w / LOGICAL_W).min(work_h / LOGICAL_H);
+        let (scale, monitor_res) = scale_and_res_from_mi(dpi, &mi);
         let win_w = (LOGICAL_W * scale).round() as i32;
         let win_h = (LOGICAL_H * scale).round() as i32;
         let x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - win_w) / 2;
@@ -3146,11 +3782,16 @@ pub fn run(_updated_from: Option<&str>) {
         let mut app = Customizer {
             hwnd,
             gdi: Gdi::new(),
+            canvas: Canvas::new(),
+            dpi,
             scale,
+            monitor_res,
             path,
             locked: loaded.locked,
             committed,
             draft,
+            autostart_committed: autostart,
+            autostart_draft: autostart,
             tab: Tab::Layout,
             hover: None,
             drag: None,
@@ -3158,6 +3799,11 @@ pub fn run(_updated_from: Option<&str>) {
             geom: LayoutGeom::default(),
             toast: None,
             word_cache: scan_word_cache(),
+            confirm_close: false,
+            editing: None,
+            editing_select_all: false,
+            caret_visible: false,
+            caret_timer_on: false,
             timer_on: false,
             tracking_mouse: false,
         };
@@ -3165,6 +3811,8 @@ pub fn run(_updated_from: Option<&str>) {
         APP.with(|cell| *cell.borrow_mut() = Some(app));
 
         let _ = SetWindowPos(hwnd, None, x, y, win_w, win_h, SWP_NOZORDER | SWP_FRAMECHANGED);
+        let actual_res = query_monitor_res(hwnd);
+        with_app(|a| a.monitor_res = actual_res);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
 
@@ -3187,6 +3835,70 @@ fn lparam_xy(lparam: LPARAM, scale: f32) -> (f32, f32) {
     (x / scale, y / scale)
 }
 
+/// Runs side-effectful Win32/disk/IPC actions strictly AFTER `APP.borrow_mut()` has been dropped,
+/// eliminating RefCell reentrancy during `SendMessageTimeoutW` (`RELOAD_SETTINGS`) or `DestroyWindow`.
+unsafe fn execute_win_action(hwnd: HWND, action: WinAction) {
+    match action {
+        WinAction::None => {}
+        WinAction::Close => {
+            let _ = DestroyWindow(hwnd);
+        }
+        WinAction::Minimize => {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        WinAction::Capture => {
+            SetCapture(hwnd);
+        }
+        WinAction::OpenConfig(path) => {
+            tray::open_in_notepad(&path);
+        }
+        WinAction::OpenStartupSettings => {
+            super::package::open_startup_settings();
+        }
+        WinAction::Save(pending) => {
+            if !pending.edits.is_empty() {
+                if let Some(path) = &pending.path {
+                    if let Err(e) = super::settings_save::locked(|| settings::save_edits(path, &pending.edits)) {
+                        with_app(|a| {
+                            a.confirm_close = false;
+                            a.show_toast(format!("保存配置失败：{e}"));
+                            a.invalidate();
+                        });
+                        return;
+                    }
+                }
+            }
+            if let Some(on) = pending.autostart_change {
+                let ok = std::env::current_exe()
+                    .map(|exe| tray::set_startup_enabled(on, &exe))
+                    .unwrap_or(false);
+                if !ok {
+                    with_app(|a| {
+                        a.confirm_close = false;
+                        a.show_toast("设置开机自启失败，请检查系统权限");
+                        a.invalidate();
+                    });
+                    return;
+                }
+            }
+            if !pending.edits.is_empty() {
+                if let Some(helper) = instance::helper_window() {
+                    instance::send(helper, RELOAD_SETTINGS, None);
+                }
+            }
+            if pending.close_after {
+                let _ = DestroyWindow(hwnd);
+            } else {
+                with_app(|a| {
+                    a.committed = a.draft.clone();
+                    a.autostart_committed = a.autostart_draft;
+                    a.invalidate();
+                });
+            }
+        }
+    }
+}
+
 extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -3201,7 +3913,7 @@ extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 };
                 let _ = ScreenToClient(hwnd, &mut pt);
                 let is_caption = with_app(|a| {
-                    if a.drag.is_some() {
+                    if a.drag.is_some() || a.confirm_close {
                         return false;
                     }
                     let lx = pt.x as f32 / a.scale;
@@ -3243,18 +3955,7 @@ extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     act
                 })
                 .unwrap_or(WinAction::None);
-                match action {
-                    WinAction::Close => {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                    WinAction::Minimize => {
-                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                    }
-                    WinAction::Capture => {
-                        SetCapture(hwnd);
-                    }
-                    WinAction::None => {}
-                }
+                execute_win_action(hwnd, action);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
@@ -3277,21 +3978,17 @@ extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 LRESULT(0)
             }
             WM_KEYDOWN => {
-                if wparam.0 as u16 == VK_ESCAPE.0 {
-                    let (cancelled_drag, should_close) = with_app(|a| {
-                        if a.drag.take().is_some() {
-                            a.invalidate();
-                            (true, false)
-                        } else {
-                            (false, true)
-                        }
-                    })
-                    .unwrap_or((false, false));
-                    if cancelled_drag {
-                        let _ = ReleaseCapture();
-                    } else if should_close {
-                        let _ = DestroyWindow(hwnd);
-                    }
+                let (release_capture, action) = with_app(|a| a.on_key_down(wparam.0 as u16))
+                    .unwrap_or((false, WinAction::None));
+                if release_capture {
+                    let _ = ReleaseCapture();
+                }
+                execute_win_action(hwnd, action);
+                LRESULT(0)
+            }
+            WM_CHAR => {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    with_app(|a| a.on_char(ch));
                 }
                 LRESULT(0)
             }
@@ -3302,18 +3999,51 @@ extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 });
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == CARET_TIMER => {
+                with_app(|a| {
+                    if a.editing.is_some() {
+                        a.caret_visible = !a.caret_visible;
+                        a.invalidate();
+                    } else {
+                        a.stop_caret_timer();
+                    }
+                });
+                LRESULT(0)
+            }
             WM_DPICHANGED => {
-                let dpi = (wparam.0 & 0xFFFF) as u32;
+                let dpi = ((wparam.0 & 0xFFFF) as u32).max(96);
                 let suggested = &*(lparam.0 as *const RECT);
-                let scale = dpi.max(96) as f32 / 96.0;
+                let (scale, monitor_res) = scale_and_res_for_rect(dpi, suggested);
                 let w = (LOGICAL_W * scale).round() as i32;
                 let h = (LOGICAL_H * scale).round() as i32;
                 with_app(|a| {
+                    a.dpi = dpi;
                     a.scale = scale;
+                    a.monitor_res = monitor_res;
                 });
-                let _ = SetWindowPos(hwnd, None, suggested.left, suggested.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
+            }
+            WM_MOVE | WM_DISPLAYCHANGE => {
+                let res = query_monitor_res(hwnd);
+                with_app(|a| {
+                    if a.monitor_res != res {
+                        a.monitor_res = res;
+                        if a.tab == Tab::Appearance {
+                            a.invalidate();
+                        }
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -3323,15 +4053,22 @@ extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let cw = (rc.right - rc.left).max(1);
                 let ch = (rc.bottom - rc.top).max(1);
                 with_app(|a| {
-                    a.scale = (cw as f32 / LOGICAL_W).min(ch as f32 / LOGICAL_H).max(0.5);
                     let frame = a.build_frame(cw, ch);
-                    paint_buffered(hdc, &a.gdi, &frame, rc);
+                    paint_on_canvas(hdc, &mut a.canvas, &a.gdi, &frame, rc);
                 });
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
             WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
+                let action = with_app(|a| {
+                    if a.confirm_close {
+                        WinAction::Close
+                    } else {
+                        a.request_close()
+                    }
+                })
+                .unwrap_or(WinAction::Close);
+                execute_win_action(hwnd, action);
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -3340,6 +4077,8 @@ extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let _ = KillTimer(hwnd, ANIM_TIMER);
                         a.timer_on = false;
                     }
+                    a.stop_caret_timer();
+                    a.canvas.release();
                 });
                 PostQuitMessage(0);
                 LRESULT(0)

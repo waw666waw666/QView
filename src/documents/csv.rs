@@ -15,9 +15,9 @@ use std::path::Path;
 
 use crate::documents::FileBytes;
 
-use super::grid::{self, GridCell, GridSource};
+use super::grid::{self, CondLook, GridCell, GridSource};
 use super::row_index::{ByteMark, RowIndex, Scan};
-use super::{theme, Align, Document, Format, Frame, Measure, OpenContext, Selectable, Viewport};
+use super::{theme, Align, Color, Document, Format, Frame, Measure, OpenContext, SearchHit, Selectable, Viewport};
 
 pub const EXTENSIONS: &[&str] = &["csv", "tsv"];
 
@@ -32,13 +32,25 @@ const MAX_CELL: usize = 1024;
 /// Parsed rows kept around; the visible window is far smaller.
 const MAX_CACHED: usize = 512;
 
+/// Maximum rows scanned during `Ctrl+F` search so multi-GB CSVs stay responsive.
+const SEARCH_MAX_ROWS: usize = 50_000;
+/// Maximum byte span scanned during `Ctrl+F` search (32 MiB).
+const SEARCH_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum hits returned by `Ctrl+F` search.
+const SEARCH_MAX_HITS: usize = 500;
+
 pub struct CsvDocument {
     map: Option<FileBytes>,
+    start: usize,
     delim: u8,
     max_cols: usize,
     /// Where records start, as far as the file has been scanned.
     index: RowIndex<Records>,
     cache: Cache,
+    search_query: String,
+    search_query_lower: String,
+    search_active: Option<usize>,
+    search_hits: Vec<(usize, usize)>,
 }
 
 /// Splits CSV into records, one row each (a quoted field may hold line breaks).
@@ -79,7 +91,18 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     let delim = if super::extension(path) == "tsv" { b'\t' } else { b',' };
     let max_rows = ctx.embedded_rows.map_or(MAX_ROWS, |n| n.min(MAX_ROWS));
     let index = RowIndex::new(Records, start, bytes.len(), max_rows as u64);
-    let mut doc = CsvDocument { map, delim, max_cols: ctx.max_cols.max(1), index, cache: Cache::default() };
+    let mut doc = CsvDocument {
+        map,
+        start,
+        delim,
+        max_cols: ctx.max_cols.max(1),
+        index,
+        cache: Cache::default(),
+        search_query: String::new(),
+        search_query_lower: String::new(),
+        search_active: None,
+        search_hits: Vec::new(),
+    };
     // The first record gives the grid its columns before the first paint; wider rows
     // found while scrolling widen it.
     doc.load(0);
@@ -174,9 +197,11 @@ fn parse_record(bytes: &[u8], at: usize, end: usize, delim: u8, max_cols: usize)
 fn display(field: &[u8]) -> (String, Align) {
     let text = match std::str::from_utf8(field) {
         Ok(s) => s.to_string(),
-        // A cut at MAX_CELL may split a character; keep the valid part.
-        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&field[..e.valid_up_to()]).into_owned(),
-        Err(_) => field.iter().map(|&b| cp1252(b)).collect(),
+        // A cut at MAX_CELL may split a UTF-8 character; keep the valid part.
+        Err(e) if e.error_len().is_none() && field.len() == MAX_CELL => {
+            String::from_utf8_lossy(&field[..e.valid_up_to()]).into_owned()
+        }
+        Err(_) => (super::locale::get().ansi_decode)(field),
     };
     let text = text.replace("\r\n", " ").replace(['\n', '\r'], " ");
     let trimmed = text.trim();
@@ -188,16 +213,17 @@ fn display(field: &[u8]) -> (String, Align) {
     (text, align)
 }
 
-/// Windows-1252, the usual codepage for a CSV saved by Excel on a Western system.
-fn cp1252(b: u8) -> char {
-    const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž', '\u{8F}', '\u{90}',
-        '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}', 'ž', 'Ÿ',
-    ];
-    match b {
-        0x80..=0x9F => HIGH[(b - 0x80) as usize],
-        _ => b as char,
+fn col_label(mut col: usize) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push(b'A' + (col % 26) as u8);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
     }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
 }
 
 impl CsvDocument {
@@ -269,6 +295,27 @@ impl GridSource for CsvDocument {
         let (text, align) = self.cache.rows[row - self.cache.first].get(col)?;
         Some(GridCell { align: *align, ..GridCell::left(text) })
     }
+    fn cond(&self, row: usize, col: usize) -> Option<CondLook> {
+        if self.search_query_lower.is_empty() {
+            return None;
+        }
+        let c = &self.cache;
+        if row < c.first || row >= c.first + c.rows.len() {
+            return None;
+        }
+        let (text, _) = c.rows[row - c.first].get(col)?;
+        if super::text::find_matches_ci(text, &self.search_query_lower).is_empty() {
+            return None;
+        }
+        let active = self.search_active.and_then(|i| self.search_hits.get(i).copied()) == Some((row, col));
+        let fill = match (theme::is_dark(), active) {
+            (false, true) => Color::hex(0xFFBF47),
+            (false, false) => Color::hex(0xFFF0A6),
+            (true, true) => Color::hex(0x8C6818),
+            (true, false) => Color::hex(0x5C4B16),
+        };
+        Some(CondLook { fill: Some(fill), bar: None })
+    }
 }
 
 impl Document for CsvDocument {
@@ -282,6 +329,98 @@ impl Document for CsvDocument {
 
     fn capped(&self) -> bool {
         self.index.capped(self.map.as_deref().map_or(0, <[u8]>::len))
+    }
+
+    fn search(&mut self, query: &str, vp: &Viewport, _m: &dyn Measure) -> Vec<SearchHit> {
+        self.search_hits.clear();
+        if query.is_empty() {
+            self.search_query.clear();
+            self.search_query_lower.clear();
+            self.search_active = None;
+            return Vec::new();
+        }
+        self.search_query = query.to_string();
+        self.search_query_lower = query.to_lowercase();
+        let q_lower = self.search_query_lower.clone();
+        let bytes = self.map.as_deref().unwrap_or(&[]);
+        let limit = bytes.len().min(self.start.saturating_add(SEARCH_MAX_BYTES));
+        let row_unit = grid::DEFAULT_ROWS.default_size() as f64;
+        let factor = vp.factor() as f64;
+        let mut at = self.start;
+        let mut row = 0usize;
+        let mut last_hit_row = 0usize;
+        let mut hits = Vec::new();
+        let mut found = Vec::new();
+
+        while at < limit && row < SEARCH_MAX_ROWS && hits.len() < SEARCH_MAX_HITS {
+            let end = record_end(bytes, at);
+            let cells = parse_record(bytes, at, end, self.delim, self.max_cols);
+            for (col, (text, _)) in cells.iter().enumerate() {
+                if !super::text::find_matches_ci(text, &q_lower).is_empty() {
+                    let y = ((row as f64 * row_unit * factor).round() as i64).clamp(0, i32::MAX as i64) as i32;
+                    found.push((row, col));
+                    hits.push(SearchHit { y, page: None, label: Some(format!("{}{}", col_label(col), row + 1)) });
+                    last_hit_row = row;
+                    if hits.len() >= SEARCH_MAX_HITS {
+                        break;
+                    }
+                }
+            }
+            if end <= at {
+                break;
+            }
+            at = end;
+            row += 1;
+        }
+        self.search_hits = found;
+        if !hits.is_empty() {
+            self.scan_to(last_hit_row);
+        }
+        hits
+    }
+
+    fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        if query.is_empty() {
+            self.search_query.clear();
+            self.search_query_lower.clear();
+            self.search_active = None;
+            self.search_hits.clear();
+            return;
+        }
+        let changed = self.search_query != query;
+        if changed {
+            self.search_query = query.to_string();
+            self.search_query_lower = query.to_lowercase();
+            self.search_hits.clear();
+        }
+        self.search_active = active;
+        if active.is_some() && (changed || self.search_hits.is_empty()) {
+            let need = active.unwrap().saturating_add(1).min(SEARCH_MAX_HITS);
+            let q_lower = self.search_query_lower.clone();
+            let bytes = self.map.as_deref().unwrap_or(&[]);
+            let limit = bytes.len().min(self.start.saturating_add(SEARCH_MAX_BYTES));
+            let mut at = self.start;
+            let mut row = 0usize;
+            let mut found = Vec::new();
+            while at < limit && row < SEARCH_MAX_ROWS && found.len() < need {
+                let end = record_end(bytes, at);
+                let cells = parse_record(bytes, at, end, self.delim, self.max_cols);
+                for (col, (text, _)) in cells.iter().enumerate() {
+                    if !super::text::find_matches_ci(text, &q_lower).is_empty() {
+                        found.push((row, col));
+                        if found.len() >= need {
+                            break;
+                        }
+                    }
+                }
+                if end <= at {
+                    break;
+                }
+                at = end;
+                row += 1;
+            }
+            self.search_hits = found;
+        }
     }
 
     /// Lays out the grid, then again if the visible rows changed what it knew (a wider row,

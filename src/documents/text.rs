@@ -12,7 +12,8 @@ use crate::documents::FileBytes;
 use super::{
     row_index::{RowIndex, RowMark, Scan},
     syntax::{self, State, Syntax},
-    theme, wrap::wrap_with, Color, Document, Family, Format, Frame, Measure, OpenContext, Rect, Size, Steps, TextStyle, Viewport, Wrapped};
+    theme, wrap::wrap_with, Align, Color, Document, Family, Format, Frame, Measure, OpenContext, Rect, SearchHit, Size, Steps, TextStyle, Viewport, Wrapped,
+};
 
 /// Plain text, logs, config and source code. The settings defaults offer this list; csv/tsv
 /// belong to the grid format, and Markdown and SVG to their own (which fall back to this view).
@@ -42,14 +43,124 @@ const MARK_EVERY: usize = 256;
 /// No cap on rows: the view keeps the pixel height inside `i32` itself.
 const MAX_ROWS: u64 = u64::MAX;
 
+/// Maximum hits returned by in-document `Ctrl+F` search so huge files stay responsive.
+const SEARCH_MAX_HITS: usize = 500;
+/// Maximum byte stretch scanned during `Ctrl+F` search (32 MiB) so multi-GB logs don't stall.
+const SEARCH_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 pub struct TextDocument {
     map: Option<FileBytes>,
-    /// How lines are coloured (JSON, XML).
+    /// How lines are coloured (JSON, XML, source code).
     syntax: Syntax,
     /// How far the file has been split into rows, at one wrap width.
     index: RowIndex<Lines>,
     /// Text cut short (decompressed out of a .gz up to a cap): what "Show all" would cost.
     offer: Option<super::show_all::AllCost>,
+    /// Soft line wrapping (`Alt+Z` toggles).
+    wrap_enabled: bool,
+    /// Widest rendered line width (px) when `wrap_enabled == false`, for horizontal scrolling.
+    max_line_w: i32,
+    /// Font pixel height for which `max_line_w` was measured.
+    max_line_font: i32,
+    /// Cached `(byte_offset, 1-based line_no)` so scrolling code files doesn't rescan from 0.
+    line_no_cache: (usize, usize),
+    /// Active `Ctrl+F` query and hit index.
+    search_query: String,
+    search_query_lower: String,
+    search_active: Option<usize>,
+    /// Cached match coordinates `(line_byte_start, decoded_start, decoded_end)` from `search()`.
+    search_hits: Vec<(usize, usize, usize)>,
+}
+
+/// True for East Asian Wide / Fullwidth characters (CJK ideographs, Kana, Hangul,
+/// fullwidth punctuation/forms, emoji) that occupy ~2 monospace columns.
+fn is_wide_char(c: char) -> bool {
+    let u = c as u32;
+    if u < 0x1100 {
+        return false;
+    }
+    matches!(
+        u,
+        0x1100..=0x115F
+        | 0x2329..=0x232A
+        | 0x2E80..=0x303E
+        | 0x3040..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0xA4CF
+        | 0xA960..=0xA97C
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE10..=0xFE19
+        | 0xFE30..=0xFE6F
+        | 0xFF01..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1FAFF
+        | 0x20000..=0x2FFFD
+        | 0x30000..=0x3FFFD
+    )
+}
+
+/// Finds all non-overlapping case-insensitive UTF-8 byte ranges of `query_lower` in `haystack`.
+/// Works cleanly for both ASCII and Unicode/CJK queries.
+pub(crate) fn find_matches_ci(haystack: &str, query_lower: &str) -> Vec<std::ops::Range<usize>> {
+    if query_lower.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    if query_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let qb = query_lower.as_bytes();
+        let qlen = qb.len();
+        if hb.len() < qlen {
+            return Vec::new();
+        }
+        let first_lo = qb[0];
+        let first_hi = first_lo.to_ascii_uppercase();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + qlen <= hb.len() {
+            let b = hb[i];
+            if (b == first_lo || b == first_hi)
+                && hb[i..i + qlen].eq_ignore_ascii_case(qb)
+                && haystack.is_char_boundary(i)
+                && haystack.is_char_boundary(i + qlen)
+            {
+                out.push(i..i + qlen);
+                i += qlen;
+            } else {
+                i += 1;
+            }
+        }
+        return out;
+    }
+    if haystack.is_ascii() {
+        return Vec::new();
+    }
+    let mut lowered = String::with_capacity(haystack.len());
+    let mut byte_map: Vec<usize> = Vec::with_capacity(haystack.len() + 1);
+    for (orig_idx, ch) in haystack.char_indices() {
+        for lc in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let s = lc.encode_utf8(&mut buf);
+            lowered.push_str(s);
+            for _ in 0..s.len() {
+                byte_map.push(orig_idx);
+            }
+        }
+    }
+    byte_map.push(haystack.len());
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = lowered[pos..].find(query_lower) {
+        let ls = pos + rel;
+        let le = ls + query_lower.len();
+        let orig_s = byte_map[ls];
+        let orig_e = byte_map[le];
+        if orig_s < orig_e && haystack.is_char_boundary(orig_s) && haystack.is_char_boundary(orig_e) {
+            out.push(orig_s..orig_e);
+        }
+        pos = le;
+    }
+    out
 }
 
 /// Splits text into lines, and lines into rows at one wrap width.
@@ -67,12 +178,15 @@ impl Lines {
     }
 
     /// Rows a line wraps into. Most lines are short enough to skip decoding: a line without
-    /// tabs can't have more characters than code units.
+    /// tabs can't exceed its byte length times the maximum per-byte visual advance.
     #[inline]
     fn rows_of(&self, line: &[u8]) -> u64 {
         let w = self.wrap;
-        let max_chars = (line.len() / self.encoding.unit()) as i64;
-        if max_chars * (w.advance as i64) <= w.width as i64 && memchr::memchr(b'\t', line).is_none() {
+        if !w.enabled {
+            return 1;
+        }
+        let max_per_byte = ((w.wide_advance + 1) / 2).max(w.advance) as i64;
+        if (line.len() as i64) * max_per_byte <= w.width as i64 && memchr::memchr(b'\t', line).is_none() {
             return 1;
         }
         w.rows(&self.encoding.decode(line)).len() as u64
@@ -90,17 +204,30 @@ impl Scan for Lines {
     }
 }
 
-/// Text is drawn monospaced, so wrapping only needs the row width and one character's advance.
+/// Text is drawn monospaced, accounting for East Asian Wide (2-column) characters.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Wrap {
     width: i32,
     advance: i32,
+    wide_advance: i32,
+    enabled: bool,
 }
 
 impl Wrap {
+    fn width_of(&self, s: &str) -> i32 {
+        let mut w = 0i32;
+        for c in s.chars() {
+            w = w.saturating_add(if is_wide_char(c) { self.wide_advance } else { self.advance });
+        }
+        w
+    }
+
     /// Splits a decoded line into rows.
     fn rows(&self, line: &str) -> Vec<std::ops::Range<usize>> {
-        wrap_with(line, self.width, |s| s.chars().count() as i32 * self.advance)
+        if !self.enabled {
+            return vec![0..line.len()];
+        }
+        wrap_with(line, self.width, |s| self.width_of(s))
     }
 }
 
@@ -135,9 +262,22 @@ pub fn from_bytes(mut map: Option<FileBytes>, ext: &str) -> TextDocument {
         map = Some(pretty);
         (encoding, start) = (Encoding::Utf8, 0);
     }
-    let lines = Lines { encoding, start, wrap: Wrap { width: 0, advance: 1 } };
+    let lines = Lines { encoding, start, wrap: Wrap { width: 0, advance: 1, wide_advance: 2, enabled: true } };
     let len = map.as_deref().map_or(0, <[u8]>::len);
-    TextDocument { map, syntax, index: RowIndex::new(lines, start, len, MAX_ROWS), offer: None }
+    TextDocument {
+        map,
+        syntax,
+        index: RowIndex::new(lines, start, len, MAX_ROWS),
+        offer: None,
+        wrap_enabled: true,
+        max_line_w: 0,
+        max_line_font: 0,
+        line_no_cache: (start, 1),
+        search_query: String::new(),
+        search_query_lower: String::new(),
+        search_active: None,
+        search_hits: Vec::new(),
+    }
 }
 
 impl TextDocument {
@@ -314,10 +454,21 @@ fn expand_tabs(text: String) -> String {
             col += n;
         } else {
             out.push(c);
-            col += 1;
+            col += if is_wide_char(c) { 2 } else { 1 };
         }
     }
     out
+}
+
+struct Metrics {
+    style: TextStyle,
+    lh: i32,
+    margin: i32,
+    gutter_w: i32,
+    gutter_pad: i32,
+    text_x: i32,
+    text_w: i32,
+    wrap: Wrap,
 }
 
 impl TextDocument {
@@ -329,6 +480,78 @@ impl TextDocument {
         *self.index.scan()
     }
 
+    /// Source code files show a muted line-number gutter on the left.
+    fn shows_gutter(&self) -> bool {
+        matches!(self.syntax, Syntax::Code(_))
+    }
+
+    fn layout_metrics(&self, vp: &Viewport, m: &dyn Measure, pal: &theme::Palette) -> Metrics {
+        let style = TextStyle { family: Family::Mono, ..TextStyle::sized(vp.px(FONT)).colored(pal.text) };
+        let lh = m.line_height(&style).max(1);
+        let margin = vp.px(MARGIN);
+        let advance = m.text_width("M", &style).max(1);
+        let wide_advance = m.text_width("中", &style).max(advance * 2);
+        let gutter_pad = vp.px(8).max(4);
+        let gutter_w = if self.shows_gutter() {
+            let est_lines = (self.bytes().len() / 24).max(1);
+            let digits = est_lines.max(999).to_string().len().clamp(4, 7) as i32;
+            let w = digits * advance + 2 * gutter_pad;
+            if vp.width > w + 4 * margin { w } else { 0 }
+        } else {
+            0
+        };
+        let text_x = if gutter_w > 0 { gutter_w + margin } else { margin };
+        let text_w = (vp.width - text_x - margin).max(1);
+        let wrap = Wrap { width: text_w, advance, wide_advance, enabled: self.wrap_enabled };
+        Metrics { style, lh, margin, gutter_w, gutter_pad, text_x, text_w, wrap }
+    }
+
+    fn sync_wrap(&mut self, wrap: Wrap) {
+        let lines = self.lines();
+        if lines.wrap != wrap {
+            self.index = RowIndex::new(Lines { wrap, ..lines }, lines.start, self.bytes().len(), MAX_ROWS);
+        }
+    }
+
+    /// The 1-based logical line number at byte offset `at`, and whether `at` starts a fresh line
+    /// (rather than a `MAX_LINE` continuation chunk).
+    fn line_number_at(&mut self, at: usize) -> (usize, bool) {
+        let lines = self.lines();
+        let bytes = self.map.as_deref().unwrap_or(&[]);
+        let start = lines.start;
+        if at <= start {
+            self.line_no_cache = (start, 1);
+            return (1, true);
+        }
+        let unit = lines.encoding.unit();
+        let is_line_start = at >= start + unit && lines.encoding.decode_unit(&bytes[at - unit..at]) == Some(b'\n');
+
+        let count_nl = |slice: &[u8], base_off: usize| -> usize {
+            match lines.encoding {
+                Encoding::Utf8 | Encoding::Ansi => memchr::memchr_iter(b'\n', slice).count(),
+                Encoding::Utf16Le => memchr::memchr_iter(b'\n', slice)
+                    .filter(|&i| (base_off + i - start).is_multiple_of(2) && bytes.get(base_off + i + 1) == Some(&0))
+                    .count(),
+                Encoding::Utf16Be => memchr::memchr_iter(b'\n', slice)
+                    .filter(|&i| (base_off + i - start) % 2 == 1 && base_off + i > start && bytes[base_off + i - 1] == 0)
+                    .count(),
+            }
+        };
+
+        let (cached_at, cached_no) = self.line_no_cache;
+        let line_no = if at >= cached_at && at - cached_at <= 8 * 1024 * 1024 {
+            cached_no + count_nl(&bytes[cached_at..at], cached_at)
+        } else if cached_at > at && cached_at - at <= 8 * 1024 * 1024 {
+            cached_no.saturating_sub(count_nl(&bytes[at..cached_at], at)).max(1)
+        } else if at - start <= 32 * 1024 * 1024 {
+            1 + count_nl(&bytes[start..at], start)
+        } else {
+            1 + (at - start) / 40
+        };
+        self.line_no_cache = (at, line_no);
+        (line_no, is_line_start)
+    }
+
     /// The line holding row `target`, and how many of its rows are above `target`.
     /// `None` past the end of the text.
     fn locate(&mut self, target: u64) -> Option<(usize, u64)> {
@@ -336,7 +559,7 @@ impl TextDocument {
         index.locate(map.as_deref().unwrap_or(&[]), target)
     }
 
-    /// The XML lexer's state at byte `at`, found by lexing the stretch just before it.
+    /// The XML/code lexer's state at byte `at`, found by lexing the stretch just before it.
     fn state_before(&self, at: usize) -> State {
         let lines = self.lines();
         let unit = lines.encoding.unit();
@@ -359,16 +582,161 @@ impl Document for TextDocument {
         self.offer
     }
 
+    fn toggle_wrap(&mut self) -> Option<bool> {
+        self.wrap_enabled = !self.wrap_enabled;
+        self.max_line_w = 0;
+        Some(self.wrap_enabled)
+    }
+
+    fn encoding_label(&self) -> Option<&'static str> {
+        Some(match self.lines().encoding {
+            Encoding::Utf8 => "UTF-8",
+            Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16Be => "UTF-16 BE",
+            Encoding::Ansi => "GBK / ANSI",
+        })
+    }
+
+    fn search(&mut self, query: &str, vp: &Viewport, m: &dyn Measure) -> Vec<SearchHit> {
+        self.search_hits.clear();
+        if query.is_empty() {
+            self.search_query.clear();
+            self.search_query_lower.clear();
+            self.search_active = None;
+            return Vec::new();
+        }
+        self.search_query = query.to_string();
+        self.search_query_lower = query.to_lowercase();
+        let pal = theme::palette();
+        let met = self.layout_metrics(vp, m, &pal);
+        self.sync_wrap(met.wrap);
+
+        let lines = self.lines();
+        let bytes = self.map.as_deref().unwrap_or(&[]);
+        let limit = bytes.len().min(lines.start.saturating_add(SEARCH_MAX_BYTES));
+        let q_lower = self.search_query_lower.clone();
+        let q_ascii = q_lower.is_ascii();
+        let q_exact_utf8 = !q_ascii && q_lower == self.search_query;
+        let mut hits = Vec::new();
+        let mut found_hits = Vec::new();
+        let mut row = 0u64;
+        let mut line_no = 1usize;
+        let mut at = lines.start;
+
+        while at < limit && hits.len() < SEARCH_MAX_HITS {
+            let (end, next) = lines.line_at(bytes, at);
+            let raw = &bytes[at..end];
+            let maybe = match lines.encoding {
+                Encoding::Utf8 if q_ascii => {
+                    raw.len() >= q_lower.len()
+                        && raw.windows(q_lower.len()).any(|w| w.eq_ignore_ascii_case(q_lower.as_bytes()))
+                }
+                Encoding::Utf8 if q_exact_utf8 => memchr::memmem::find(raw, q_lower.as_bytes()).is_some(),
+                Encoding::Utf8 => !raw.is_ascii(),
+                _ => true,
+            };
+            if maybe {
+                let decoded = lines.encoding.decode(raw);
+                let matches = find_matches_ci(&decoded, &q_lower);
+                let pieces = met.wrap.rows(&decoded);
+                if !matches.is_empty() {
+                    for mr in matches {
+                        if hits.len() >= SEARCH_MAX_HITS {
+                            break;
+                        }
+                        let piece_idx = pieces
+                            .iter()
+                            .position(|p| mr.start < p.end)
+                            .unwrap_or(0);
+                        let hit_row = row + piece_idx as u64;
+                        let y = (met.margin as i64 + hit_row as i64 * met.lh as i64).min(i32::MAX as i64) as i32;
+                        found_hits.push((at, mr.start, mr.end));
+                        hits.push(SearchHit { y, page: None, label: Some(format!("第 {line_no} 行")) });
+                    }
+                }
+                row += pieces.len() as u64;
+            } else {
+                row += lines.rows_of(raw);
+            }
+            if next > end {
+                line_no += 1;
+            }
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+        self.search_hits = found_hits;
+        hits
+    }
+
+    fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        if query.is_empty() {
+            self.search_query.clear();
+            self.search_query_lower.clear();
+            self.search_active = None;
+            self.search_hits.clear();
+            return;
+        }
+        let changed = self.search_query != query;
+        if changed {
+            self.search_query = query.to_string();
+            self.search_query_lower = query.to_lowercase();
+            self.search_hits.clear();
+        }
+        self.search_active = active;
+        if active.is_some() && (changed || self.search_hits.is_empty()) {
+            let need = active.unwrap().saturating_add(1).min(SEARCH_MAX_HITS);
+            let lines = self.lines();
+            let bytes = self.map.as_deref().unwrap_or(&[]);
+            let limit = bytes.len().min(lines.start.saturating_add(SEARCH_MAX_BYTES));
+            let q_lower = self.search_query_lower.clone();
+            let q_ascii = q_lower.is_ascii();
+            let q_exact_utf8 = !q_ascii && q_lower == self.search_query;
+            let mut found = Vec::new();
+            let mut at = lines.start;
+            while at < limit && found.len() < need {
+                let (end, next) = lines.line_at(bytes, at);
+                let raw = &bytes[at..end];
+                let maybe = match lines.encoding {
+                    Encoding::Utf8 if q_ascii => {
+                        raw.len() >= q_lower.len()
+                            && raw.windows(q_lower.len()).any(|w| w.eq_ignore_ascii_case(q_lower.as_bytes()))
+                    }
+                    Encoding::Utf8 if q_exact_utf8 => memchr::memmem::find(raw, q_lower.as_bytes()).is_some(),
+                    Encoding::Utf8 => !raw.is_ascii(),
+                    _ => true,
+                };
+                if maybe {
+                    let decoded = lines.encoding.decode(raw);
+                    for mr in find_matches_ci(&decoded, &q_lower) {
+                        found.push((at, mr.start, mr.end));
+                        if found.len() >= need {
+                            break;
+                        }
+                    }
+                }
+                if next <= at {
+                    break;
+                }
+                at = next;
+            }
+            self.search_hits = found;
+        }
+    }
+
     fn view(&mut self, vp: &Viewport, m: &dyn Measure) -> Frame {
         let pal = theme::palette();
-        let style = TextStyle { family: Family::Mono, ..TextStyle::sized(vp.px(FONT)).colored(pal.text) };
-        let lh = m.line_height(&style).max(1);
-        let margin = vp.px(MARGIN);
-        let text_w = (vp.width - 2 * margin).max(1);
-        let wrap = Wrap { width: text_w, advance: m.text_width("M", &style).max(1) };
-        let lines = self.lines();
-        if lines.wrap != wrap {
-            self.index = RowIndex::new(Lines { wrap, ..lines }, lines.start, self.bytes().len(), MAX_ROWS);
+        let ui = theme::ui_colors();
+        let met = self.layout_metrics(vp, m, &pal);
+        let style = met.style;
+        let lh = met.lh;
+        let margin = met.margin;
+        let wrap = met.wrap;
+        self.sync_wrap(wrap);
+        if self.max_line_font != style.size {
+            self.max_line_w = 0;
+            self.max_line_font = style.size;
         }
         let lines = self.lines();
 
@@ -376,34 +744,99 @@ impl Document for TextDocument {
         let top = (vp.scroll_y - margin).max(0) as u64 / lh as u64;
         let last = vp.scroll_y.saturating_add(vp.height - margin).max(0) as u64 / lh as u64;
 
+        let scroll_x = if self.wrap_enabled { 0 } else { vp.scroll_x.max(0) };
         let mut items = Vec::new();
+        let mut gutter_rows: Vec<(i32, usize)> = Vec::new();
+        let mut search_fills: Vec<(Rect, bool)> = Vec::new();
+        let active_hit = self.search_active.and_then(|i| self.search_hits.get(i).copied());
+        let search_on = !vp.text_only && !self.search_query_lower.is_empty();
+
         if let Some((mut at, mut skip)) = self.locate(top) {
             let mut state = if self.syntax.carries_state() { self.state_before(at) } else { State::Text };
+            let (mut cur_line_no, mut cur_is_start) = if met.gutter_w > 0 && !vp.text_only {
+                self.line_number_at(at)
+            } else {
+                (1, true)
+            };
             let mut row = top;
             let len = self.bytes().len();
             while row <= last && at < len {
                 let (end, next) = lines.line_at(self.bytes(), at);
                 let line = lines.encoding.decode(&self.bytes()[at..end]);
                 let spans = syntax::spans(self.syntax, &line, &mut state);
+                let line_matches = if search_on {
+                    find_matches_ci(&line, &self.search_query_lower)
+                } else {
+                    Vec::new()
+                };
                 for (i, piece) in wrap.rows(&line).into_iter().enumerate().skip(skip as usize) {
                     if row > last {
                         break;
                     }
                     let y = margin + (row as i64 * lh as i64 - vp.scroll_y as i64) as i32;
+                    let text_slice = &line[piece.clone()];
+                    let draw_w = if self.wrap_enabled {
+                        met.text_w
+                    } else {
+                        let lw = m.text_width(text_slice, &style);
+                        self.max_line_w = self.max_line_w.max(lw);
+                        lw.max(met.text_w) + wrap.advance
+                    };
+                    let rect = Rect::new(met.text_x - scroll_x, y, draw_w, lh);
+                    if i == 0 && cur_is_start && met.gutter_w > 0 && !vp.text_only {
+                        gutter_rows.push((y, cur_line_no));
+                    }
+                    if !line_matches.is_empty() {
+                        for mr in &line_matches {
+                            if mr.end <= piece.start || mr.start >= piece.end {
+                                continue;
+                            }
+                            let s = mr.start.max(piece.start) - piece.start;
+                            let e = mr.end.min(piece.end) - piece.start;
+                            let hx = rect.x + m.text_width(&text_slice[..s], &style);
+                            let hw = m.text_width(&text_slice[s..e], &style).max(2);
+                            let is_active = active_hit == Some((at, mr.start, mr.end));
+                            search_fills.push((Rect::new(hx, y, hw, lh), is_active));
+                        }
+                    }
                     let segments = segments(&spans, piece.clone(), style.color);
                     // Rows after a line's first are the rest of it, wrapped to fit.
-                    items.push((Rect::new(margin, y, text_w, lh), line[piece.clone()].to_string(), segments, piece.start, i > 0));
+                    items.push((rect, text_slice.to_string(), segments, piece.start, i > 0));
                     row += 1;
                 }
                 skip = 0;
+                if next > end {
+                    cur_line_no += 1;
+                    cur_is_start = true;
+                } else {
+                    cur_is_start = false;
+                }
                 at = next;
             }
         }
 
         let rows = self.index.rows_estimate(self.bytes().len());
         let height = (rows as i64 * lh as i64 + 2 * margin as i64).min(i32::MAX as i64) as i32;
-        let steps = Steps { line_x: lh, line_y: lh, page_y: (vp.height - lh).max(lh), wheel_y: 3 * lh };
-        let mut f = Frame::new(pal.paper, Size { width: vp.width, height }, steps);
+        let extent_w = if self.wrap_enabled {
+            vp.width
+        } else {
+            (met.text_x + self.max_line_w + margin).max(vp.width)
+        };
+        let steps = Steps { line_x: (wrap.advance * 4).max(lh), line_y: lh, page_y: (vp.height - lh).max(lh), wheel_y: 3 * lh };
+        let mut f = Frame::new(pal.paper, Size { width: extent_w, height }, steps);
+
+        // Search highlight fills sit cleanly behind the text.
+        if !search_fills.is_empty() {
+            let (hl_normal, hl_active) = if pal.dark {
+                (Color::hex(0x5C4B16), Color::hex(0x8C6818))
+            } else {
+                (Color::hex(0xFFF0A6), Color::hex(0xFFBF47))
+            };
+            for (r, active) in search_fills {
+                f.fill(r, if active { hl_active } else { hl_normal });
+            }
+        }
+
         // Syntax colours have their own dark set (VS Code's Dark+).
         let dark = pal.dark;
         for (rect, text, segments, base, wrapped) in items {
@@ -412,14 +845,28 @@ impl Document for TextDocument {
                 f.text(rect, text, style);
                 continue;
             }
-            // Monospaced: a segment's x is its column times the advance.
+            // Measure each token's real pixel width so CJK characters inside strings/comments
+            // never collide with or clip the following syntax token.
+            let mut cx = rect.x;
             for (range, color) in segments {
                 let color = if dark && color != style.color { syntax::dark(self.syntax, color) } else { color };
                 let (from, to) = (range.start - base, range.end - base);
-                let col = text[..from].chars().count() as i32;
                 let s = &text[from..to];
-                let w = (s.chars().count() as i32 + 1) * wrap.advance;
-                f.text(Rect::new(rect.x + col * wrap.advance, rect.y, w, rect.h), s, style.colored(color));
+                let seg_style = style.colored(color);
+                let sw = m.text_width(s, &seg_style);
+                f.text(Rect::new(cx, rect.y, sw + 2, rect.h), s, seg_style);
+                cx += sw;
+            }
+        }
+
+        // Pinned line-number gutter for source code files (omitted in `text_only` selection views).
+        if met.gutter_w > 0 && !vp.text_only {
+            f.fill(Rect::new(0, 0, met.gutter_w, vp.height), ui.toc_bg);
+            f.fill(Rect::new(met.gutter_w - 1, 0, 1, vp.height), ui.border);
+            let num_style = TextStyle { align: Align::Right, color: ui.text_muted, ..style };
+            let num_w = (met.gutter_w - met.gutter_pad).max(1);
+            for (y, line_no) in gutter_rows {
+                f.text(Rect::new(0, y, num_w, lh), line_no.to_string(), num_style);
             }
         }
         f
@@ -456,4 +903,82 @@ fn segments(spans: &[(std::ops::Range<usize>, Color)], piece: std::ops::Range<us
     }
     push(at..piece.end, plain);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::{FixedMeasure, Item};
+
+    struct CjkMeasure;
+
+    impl Measure for CjkMeasure {
+        fn text_width(&self, text: &str, style: &TextStyle) -> i32 {
+            let narrow = (style.size as f32 * 0.6).ceil() as i32;
+            let wide = narrow * 2;
+            text.chars().map(|c| if is_wide_char(c) { wide } else { narrow }).sum()
+        }
+        fn line_height(&self, style: &TextStyle) -> i32 {
+            FixedMeasure.line_height(style)
+        }
+    }
+
+    fn doc_of(text: &str, ext: &str) -> TextDocument {
+        from_bytes(Some(FileBytes::Owned(text.as_bytes().to_vec().into_boxed_slice())), ext)
+    }
+
+    #[test]
+    fn cjk_lines_wrap_using_wide_width_and_syntax_tokens_never_overlap() {
+        let mut plain = doc_of(&"中文排版测试".repeat(12), "txt");
+        let f = plain.view(&Viewport::new(200, 400), &CjkMeasure);
+        assert!(f.texts().len() > 2, "CJK line must wrap cleanly: {:?}", f.texts());
+        for item in &f.items {
+            if let Item::Text { rect, text, style } = item {
+                assert!(CjkMeasure.text_width(text.trim_end(), style) <= rect.w, "row overflowed: {text:?}");
+            }
+        }
+
+        let mut json = doc_of("{\"名称\": \"中文测试内容\", \"ok\": true}\n", "json");
+        let jf = json.view(&Viewport::new(800, 200), &CjkMeasure);
+        let segs: Vec<(i32, i32, &str)> = jf
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Text { rect, text, style } => Some((rect.x, rect.x + CjkMeasure.text_width(text, style), text.as_str())),
+                _ => None,
+            })
+            .collect();
+        for w in segs.windows(2) {
+            assert!(w[1].0 >= w[0].1, "syntax tokens overlapped: {segs:?}");
+        }
+    }
+
+    #[test]
+    fn code_files_show_gutter_and_omit_it_in_text_only_views() {
+        let mut rs = doc_of("fn main() {\n    let x = 1;\n}\n", "rs");
+        let vp = Viewport::new(600, 300);
+        let f = rs.view(&vp, &FixedMeasure);
+        assert!(f.texts().contains(&"1") && f.texts().contains(&"2") && f.texts().contains(&"3"), "{:?}", f.texts());
+        let tf = rs.view(&vp.text(), &FixedMeasure);
+        assert!(!tf.texts().contains(&"2"), "text_only view must not copy line numbers: {:?}", tf.texts());
+    }
+
+    #[test]
+    fn toggle_wrap_encoding_label_and_search_work() {
+        let mut doc = doc_of(&format!("hello world\n{}\n第二行测试\n", "a".repeat(200)), "txt");
+        assert_eq!(doc.encoding_label(), Some("UTF-8"));
+        let vp = Viewport::new(300, 400);
+        let wrapped = doc.view(&vp, &FixedMeasure);
+        assert_eq!(wrapped.extent.width, 300);
+        assert_eq!(doc.toggle_wrap(), Some(false));
+        let unwrapped = doc.view(&vp, &FixedMeasure);
+        assert!(unwrapped.extent.width > 300, "unwrapped text expands horizontal extent: {:?}", unwrapped.extent);
+
+        let hits = doc.search("测试", &vp, &FixedMeasure);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].label.as_deref(), Some("第 3 行"));
+        doc.set_search_highlight("测试", Some(0));
+        let hf = doc.view(&vp, &FixedMeasure);
+        assert!(hf.items.iter().any(|i| matches!(i, Item::Fill { color, .. } if *color == Color::hex(0xFFBF47))));
+    }
 }

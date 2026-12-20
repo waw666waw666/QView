@@ -5,30 +5,64 @@
 use std::{
     io,
     path::Path,
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use super::{
     file_icons::{self, FileIconKind},
     locale::{self, CivilTime},
-    theme, ui_icons, wrap, Align, Dash, Document, Frame, Measure, Rect, Selectable, Size, Steps, TextStyle, Viewport,
+    theme, ui_icons, wrap, Align, Color, Dash, Document, Frame, Measure, Rect, Selectable, Size, Steps, TextStyle, Viewport,
 };
+use crate::host_frame::mix;
 
+/// Files up to 2 MB that failed simply because their extension is unrecognized can be viewed
+/// as plain text via the FileCard "按纯文本查看" action button.
+const FORCE_TEXT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+static ACTION_HOOK: OnceLock<fn(&str)> = OnceLock::new();
+
+/// Installs the Viewer action hook (`"open_external"`, `"reveal_explorer"`, `"open_as_text"`),
+/// once at startup from `win::platform::install()`.
+pub fn install_action_hook(f: fn(&str)) -> bool {
+    ACTION_HOOK.set(f).is_ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActionBtn {
+    label: &'static str,
+    action: &'static str,
+    primary: bool,
+}
 
 pub struct FileCard {
     name: String,
     icon_kind: FileIconKind,
     /// "PDF 文件", "文件夹", "普通文件".
     kind: String,
-    /// Size and date, when the file could be read: "2.5 KB · 2021-03-04 12:00".
-    details: Option<String>,
+    /// File byte size when on disk and not a directory (formatted at paint time).
+    file_size: Option<u64>,
+    /// Last modified time when available on disk.
+    modified: Option<SystemTime>,
     reason: String,
+    /// True when the item exists on disk (offers default-app open and Explorer reveal).
+    on_disk: bool,
+    /// True when the file exists on disk, is non-empty, <= 2 MB, and failed simply due to
+    /// an unrecognized file type (offers "按纯文本查看").
+    can_force_text: bool,
+    /// Action buttons as last laid out in window coordinates.
+    buttons: Vec<(Rect, &'static str)>,
+    /// Index of the currently hovered action button.
+    hover_btn: Option<usize>,
+    /// Optional per-instance action hook (for tests); falls back to [`ACTION_HOOK`].
+    action_hook: Option<fn(&str)>,
 }
 
 /// A File card for `path`. `reason` = why it could not be previewed; `None` = unsupported type.
 /// A file that cannot be found or read says so, whatever `reason` was given.
 pub fn open(path: &Path, reason: Option<&str>) -> Box<dyn Document> {
     let meta = crate::documents::file_access::metadata(path);
+    let unknown_type = meta.as_ref().is_ok_and(|m| m.is_file()) && reason.is_none();
     let reason = match (&meta, reason) {
         (Err(e), _) => io_reason(e),
         (Ok(_), Some(r)) => r.to_string(),
@@ -38,7 +72,7 @@ pub fn open(path: &Path, reason: Option<&str>) -> Box<dyn Document> {
             None => "暂不支持预览此文件类型".to_string(),
         },
     };
-    card(path, meta.ok(), reason)
+    card(path, meta.ok(), reason, unknown_type)
 }
 
 /// The card a fresh Viewer shows for the file the previous Viewer died on, without
@@ -48,25 +82,27 @@ pub fn couldnt_preview(path: &Path) -> Box<dyn Document> {
         path,
         crate::documents::file_access::metadata(path).ok(),
         "预览此文件时窗口异常退出，已跳过自动重试".to_string(),
+        false,
     )
 }
 
 /// The card for a file that isn't on disk to look at (one inside an archive that couldn't
 /// be copied out), saying why.
 pub fn not_on_disk(path: &Path, reason: &str) -> Box<dyn Document> {
-    card(path, None, reason.to_string())
+    card(path, None, reason.to_string(), false)
 }
 
 /// The card a pinned window shows when its file is renamed, moved or deleted while pinned.
 pub fn moved_or_deleted(path: &Path) -> Box<dyn Document> {
-    card(path, None, "此文件已被移动或删除".to_string())
+    card(path, None, "此文件已被移动或删除".to_string(), false)
 }
 
-fn card(path: &Path, meta: Option<std::fs::Metadata>, reason: String) -> Box<dyn Document> {
+fn card(path: &Path, meta: Option<std::fs::Metadata>, reason: String, unknown_type: bool) -> Box<dyn Document> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
+    let on_disk = meta.is_some();
     let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
     let icon_kind = FileIconKind::for_path(path, is_dir);
     let kind = if is_dir {
@@ -77,17 +113,22 @@ fn card(path: &Path, meta: Option<std::fs::Metadata>, reason: String) -> Box<dyn
             None => "普通文件".to_string(),
         }
     };
-    let details = meta.map(|m| {
-        let mut parts = Vec::new();
-        if !m.is_dir() {
-            parts.push(size_text(m.len()));
-        }
-        if let Ok(t) = m.modified() {
-            parts.push(date_text(t));
-        }
-        parts.join("  \u{b7}  ")
-    });
-    Box::new(FileCard { name, icon_kind, kind, details: details.filter(|d| !d.is_empty()), reason })
+    let file_size = meta.as_ref().filter(|m| !m.is_dir()).map(|m| m.len());
+    let modified = meta.as_ref().and_then(|m| m.modified().ok());
+    let can_force_text = unknown_type && file_size.is_some_and(|n| n > 0 && n <= FORCE_TEXT_MAX_BYTES);
+    Box::new(FileCard {
+        name,
+        icon_kind,
+        kind,
+        file_size,
+        modified,
+        reason,
+        on_disk,
+        can_force_text,
+        buttons: Vec::new(),
+        hover_btn: None,
+        action_hook: None,
+    })
 }
 
 fn io_reason(e: &io::Error) -> String {
@@ -106,6 +147,27 @@ pub fn size_text(n: u64) -> String {
         n if (n as f64) < KB * KB => format!("{:.1} KB", n as f64 / KB),
         n if (n as f64) < KB * KB * KB => format!("{:.1} MB", n as f64 / (KB * KB)),
         n => format!("{:.1} GB", n as f64 / (KB * KB * KB)),
+    }
+}
+
+/// Compact size string (`B / KB / MB / GB`) matching the QView topbar format.
+pub fn size_text_short(n: u64) -> String {
+    const KB: f64 = 1024.0;
+    match n {
+        n if n < 1024 => format!("{n} B"),
+        n if (n as f64) < KB * KB => format!("{:.1} KB", n as f64 / KB),
+        n if (n as f64) < KB * KB * KB => format!("{:.1} MB", n as f64 / (KB * KB)),
+        n => format!("{:.1} GB", n as f64 / (KB * KB * KB)),
+    }
+}
+
+/// Display size matching the active chrome mode: compact `B / KB / MB / GB` in modern QView
+/// chrome, preserving `"bytes"` / `"byte"` in legacy / headless unit tests.
+pub(super) fn display_size(n: u64) -> String {
+    if super::page_stack::legacy_chrome() {
+        size_text(n)
+    } else {
+        size_text_short(n)
     }
 }
 
@@ -140,23 +202,72 @@ pub(super) fn civil(secs: i64) -> CivilTime {
     CivilTime { year, month, day, hour: (rem / 3600) as u32, minute: (rem % 3600 / 60) as u32 }
 }
 
-impl Document for FileCard {
-    fn selectable(&mut self) -> Selectable<'_> {
-        Selectable::Nothing
+fn hit_rect(r: Rect, x: i32, y: i32) -> bool {
+    r.w > 0 && r.h > 0 && x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
+struct CardLayout {
+    card_rect: Rect,
+    extent_h: i32,
+    pad_x: i32,
+    pad_top: i32,
+    inner_w: i32,
+    icon_sz: i32,
+    gap_icon: i32,
+    gap_meta: i32,
+    gap_pill: i32,
+    line_gap: i32,
+    title_style: TextStyle,
+    meta_style: TextStyle,
+    reason_style: TextStyle,
+    btn_style: TextStyle,
+    title_lh: i32,
+    meta_lh: i32,
+    reason_lh: i32,
+    btn_lh: i32,
+    title_lines: Vec<String>,
+    meta_lines: Vec<String>,
+    reason_lines: Vec<String>,
+    pill_pad_x: i32,
+    pill_pad_y: i32,
+    pill_w: i32,
+    pill_h: i32,
+    buttons: Vec<(Rect, ActionBtn)>,
+}
+
+impl FileCard {
+    fn action_defs(&self) -> Vec<ActionBtn> {
+        if !self.on_disk {
+            return Vec::new();
+        }
+        let mut out = vec![
+            ActionBtn { label: "用默认应用打开", action: "open_external", primary: true },
+            ActionBtn { label: "定位文件", action: "reveal_explorer", primary: false },
+        ];
+        if self.can_force_text {
+            out.push(ActionBtn { label: "按纯文本查看", action: "open_as_text", primary: false });
+        }
+        out
     }
 
-    fn kind(&self) -> &'static str {
-        "file-card"
+    fn details_text(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(n) = self.file_size {
+            parts.push(display_size(n));
+        }
+        if let Some(t) = self.modified {
+            parts.push(date_text(t));
+        }
+        (!parts.is_empty()).then(|| parts.join("  \u{b7}  "))
     }
 
-    fn view(&mut self, vp: &Viewport, m: &dyn Measure) -> Frame {
+    fn compute_layout(&self, vp: &Viewport, m: &dyn Measure) -> CardLayout {
         let u = vp.zoomed(1.0);
         let ui = theme::ui_colors();
-        let surround = theme::surround();
 
         let margin = u.px(24);
         let avail_w = (vp.width - 2 * margin).max(0);
-        let card_w = avail_w.clamp(u.px(240), u.px(440)).min(vp.width.max(u.px(120)));
+        let card_w = avail_w.clamp(u.px(240), u.px(480)).min(vp.width.max(u.px(120)));
         let pad_x = u.px(28).min(card_w / 6);
         let pad_top = u.px(32);
         let pad_bot = u.px(28);
@@ -166,6 +277,7 @@ impl Document for FileCard {
         let title_style = TextStyle { bold: true, align: Align::Center, ..TextStyle::sized(u.px(16)) }.colored(ui.text);
         let meta_style = TextStyle { align: Align::Center, ..TextStyle::sized(u.px(12)) }.colored(ui.text_muted);
         let reason_style = TextStyle { align: Align::Center, ..TextStyle::sized(u.px(12)) }.colored(ui.text_2);
+        let btn_style = TextStyle { align: Align::Center, ..TextStyle::sized(u.px(12)) }.colored(ui.text);
 
         let wrap_lines = |text: &str, max_w: i32, st: &TextStyle| -> Vec<String> {
             let mut out: Vec<String> = wrap::wrap(text, max_w.max(u.px(40)), st, m)
@@ -180,7 +292,7 @@ impl Document for FileCard {
         };
 
         let title_lines = wrap_lines(&self.name, inner_w, &title_style);
-        let meta = match &self.details {
+        let meta = match self.details_text() {
             Some(d) => format!("{}  \u{b7}  {d}", self.kind),
             None => self.kind.clone(),
         };
@@ -194,9 +306,11 @@ impl Document for FileCard {
         let title_lh = m.line_height(&title_style);
         let meta_lh = m.line_height(&meta_style);
         let reason_lh = m.line_height(&reason_style);
+        let btn_lh = m.line_height(&btn_style);
         let gap_icon = u.px(16);
         let gap_meta = u.px(6);
         let gap_pill = u.px(18);
+        let gap_btns = u.px(16);
         let line_gap = u.px(2);
 
         let block_h = |count: usize, lh: i32| -> i32 {
@@ -218,6 +332,31 @@ impl Document for FileCard {
             inner_w
         };
 
+        // Arrange action buttons into centered wrapped rows inside `inner_w`.
+        let defs = self.action_defs();
+        let btn_h = (btn_lh + u.px(12)).max(u.px(30));
+        let btn_pad_x = u.px(14);
+        let btn_gap_x = u.px(8);
+        let btn_gap_y = u.px(8);
+        let mut rows: Vec<Vec<(ActionBtn, i32)>> = Vec::new();
+        for b in defs {
+            let bw = (m.text_width(b.label, &btn_style) + 2 * btn_pad_x).min(inner_w);
+            let fits = rows.last().is_some_and(|row| {
+                let cur_w: i32 = row.iter().map(|(_, w)| *w).sum::<i32>() + row.len() as i32 * btn_gap_x;
+                cur_w + bw <= inner_w
+            });
+            if fits {
+                rows.last_mut().unwrap().push((b, bw));
+            } else {
+                rows.push(vec![(b, bw)]);
+            }
+        }
+        let btns_h = if rows.is_empty() {
+            0
+        } else {
+            rows.len() as i32 * btn_h + (rows.len() as i32 - 1) * btn_gap_y
+        };
+
         let card_h = pad_top
             + icon_sz
             + gap_icon
@@ -225,14 +364,118 @@ impl Document for FileCard {
             + gap_meta
             + meta_h
             + if pill_h > 0 { gap_pill + pill_h } else { 0 }
+            + if btns_h > 0 { gap_btns + btns_h } else { 0 }
             + pad_bot;
 
         let extent_h = vp.height.max(card_h + 2 * margin);
-        let mut f = Frame::new(surround.bg, Size { width: vp.width, height: extent_h }, Steps::for_viewport(vp));
-
         let card_x = (vp.width - card_w) / 2;
         let card_y = (((vp.height - card_h) * 44) / 100).max(margin) - vp.scroll_y;
         let card_rect = Rect::new(card_x, card_y, card_w, card_h);
+
+        let mut buttons = Vec::new();
+        if !rows.is_empty() {
+            let mut by = card_y + pad_top + icon_sz + gap_icon + title_h + gap_meta + meta_h
+                + if pill_h > 0 { gap_pill + pill_h } else { 0 }
+                + gap_btns;
+            for row in rows {
+                let row_w: i32 = row.iter().map(|(_, w)| *w).sum::<i32>() + (row.len().saturating_sub(1) as i32) * btn_gap_x;
+                let mut bx = card_x + (card_w - row_w) / 2;
+                for (b, bw) in row {
+                    buttons.push((Rect::new(bx, by, bw, btn_h), b));
+                    bx += bw + btn_gap_x;
+                }
+                by += btn_h + btn_gap_y;
+            }
+        }
+
+        CardLayout {
+            card_rect,
+            extent_h,
+            pad_x,
+            pad_top,
+            inner_w,
+            icon_sz,
+            gap_icon,
+            gap_meta,
+            gap_pill,
+            line_gap,
+            title_style,
+            meta_style,
+            reason_style,
+            btn_style,
+            title_lh,
+            meta_lh,
+            reason_lh,
+            btn_lh,
+            title_lines,
+            meta_lines,
+            reason_lines,
+            pill_pad_x,
+            pill_pad_y,
+            pill_w,
+            pill_h,
+            buttons,
+        }
+    }
+
+    fn ensure_buttons(&mut self, vp: &Viewport, m: &dyn Measure) {
+        if self.buttons.is_empty() && self.on_disk {
+            let l = self.compute_layout(vp, m);
+            self.buttons = l.buttons.into_iter().map(|(r, b)| (r, b.action)).collect();
+        }
+    }
+}
+
+impl Document for FileCard {
+    fn selectable(&mut self) -> Selectable<'_> {
+        Selectable::Nothing
+    }
+
+    fn kind(&self) -> &'static str {
+        "file-card"
+    }
+
+    fn force_text_available(&self) -> bool {
+        self.can_force_text
+    }
+
+    fn clickable_at(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        self.ensure_buttons(vp, m);
+        self.buttons.iter().any(|&(r, _)| hit_rect(r, x, y))
+    }
+
+    fn hover(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        self.ensure_buttons(vp, m);
+        let next = if x < 0 || y < 0 {
+            None
+        } else {
+            self.buttons.iter().position(|&(r, _)| hit_rect(r, x, y))
+        };
+        std::mem::replace(&mut self.hover_btn, next) != next
+    }
+
+    fn click(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
+        self.ensure_buttons(vp, m);
+        let action = self.buttons.iter().find_map(|&(r, act)| hit_rect(r, x, y).then_some(act))?;
+        if let Some(hook) = self.action_hook.or_else(|| ACTION_HOOK.get().copied()) {
+            hook(action);
+        }
+        Some(*vp)
+    }
+
+    fn view(&mut self, vp: &Viewport, m: &dyn Measure) -> Frame {
+        let u = vp.zoomed(1.0);
+        let ui = theme::ui_colors();
+        let surround = theme::surround();
+        let l = self.compute_layout(vp, m);
+        self.buttons = l.buttons.iter().map(|&(r, b)| (r, b.action)).collect();
+
+        let mut f = Frame::new(surround.bg, Size { width: vp.width, height: l.extent_h }, Steps::for_viewport(vp));
+
+        let card_rect = l.card_rect;
+        let card_x = card_rect.x;
+        let card_y = card_rect.y;
+        let card_w = card_rect.w;
         let card_r = u.px(14) as f32;
         let stroke_w = u.px(1).max(1) as f32;
 
@@ -252,33 +495,33 @@ impl Document for FileCard {
             Some((ui.border, stroke_w, Dash::Solid)),
         );
 
-        let mut y = card_y + pad_top;
+        let mut y = card_y + l.pad_top;
         file_icons::draw(
             &mut f,
-            Rect::new(card_x + (card_w - icon_sz) / 2, y, icon_sz, icon_sz),
+            Rect::new(card_x + (card_w - l.icon_sz) / 2, y, l.icon_sz, l.icon_sz),
             self.icon_kind,
             ui.dark,
         );
-        y += icon_sz + gap_icon;
+        y += l.icon_sz + l.gap_icon;
 
-        let text_x = card_x + pad_x;
-        for (i, line) in title_lines.iter().enumerate() {
-            f.text(Rect::new(text_x, y, inner_w, title_lh), line.clone(), title_style);
-            y += title_lh + if i + 1 < title_lines.len() { line_gap } else { 0 };
+        let text_x = card_x + l.pad_x;
+        for (i, line) in l.title_lines.iter().enumerate() {
+            f.text(Rect::new(text_x, y, l.inner_w, l.title_lh), line.clone(), l.title_style);
+            y += l.title_lh + if i + 1 < l.title_lines.len() { l.line_gap } else { 0 };
         }
-        y += gap_meta;
+        y += l.gap_meta;
 
-        for (i, line) in meta_lines.iter().enumerate() {
-            f.text(Rect::new(text_x, y, inner_w, meta_lh), line.clone(), meta_style);
-            y += meta_lh + if i + 1 < meta_lines.len() { line_gap } else { 0 };
+        for (i, line) in l.meta_lines.iter().enumerate() {
+            f.text(Rect::new(text_x, y, l.inner_w, l.meta_lh), line.clone(), l.meta_style);
+            y += l.meta_lh + if i + 1 < l.meta_lines.len() { l.line_gap } else { 0 };
         }
 
-        if pill_h > 0 {
-            y += gap_pill;
-            let pill_x = card_x + (card_w - pill_w) / 2;
-            let pill_rect = Rect::new(pill_x, y, pill_w, pill_h);
-            let pill_r = if reason_lines.len() == 1 {
-                (pill_h as f32 * 0.5).min(u.px(16) as f32)
+        if l.pill_h > 0 {
+            y += l.gap_pill;
+            let pill_x = card_x + (card_w - l.pill_w) / 2;
+            let pill_rect = Rect::new(pill_x, y, l.pill_w, l.pill_h);
+            let pill_r = if l.reason_lines.len() == 1 {
+                (l.pill_h as f32 * 0.5).min(u.px(16) as f32)
             } else {
                 u.px(10) as f32
             };
@@ -289,14 +532,118 @@ impl Document for FileCard {
                 Some(ui.surface),
                 Some((ui.border, stroke_w, Dash::Solid)),
             );
-            let mut ry = y + pill_pad_y;
-            let rx = pill_x + pill_pad_x;
-            let rw = (pill_w - 2 * pill_pad_x).max(0);
-            for (i, line) in reason_lines.iter().enumerate() {
-                f.text(Rect::new(rx, ry, rw, reason_lh), line.clone(), reason_style);
-                ry += reason_lh + if i + 1 < reason_lines.len() { line_gap } else { 0 };
+            let mut ry = y + l.pill_pad_y;
+            let rx = pill_x + l.pill_pad_x;
+            let rw = (l.pill_w - 2 * l.pill_pad_x).max(0);
+            for (i, line) in l.reason_lines.iter().enumerate() {
+                f.text(Rect::new(rx, ry, rw, l.reason_lh), line.clone(), l.reason_style);
+                ry += l.reason_lh + if i + 1 < l.reason_lines.len() { l.line_gap } else { 0 };
             }
         }
+
+        let btn_r = u.px(8) as f32;
+        for (idx, &(rect, btn)) in l.buttons.iter().enumerate() {
+            let hovered = self.hover_btn == Some(idx);
+            let (fill, border, fg) = if btn.primary {
+                let bg = if hovered {
+                    mix(ui.accent, if ui.dark { Color::BLACK } else { Color::WHITE }, 0.16)
+                } else {
+                    ui.accent
+                };
+                (bg, None, ui.accent_fg)
+            } else {
+                let bg = if hovered { ui.surface_hover } else { ui.surface };
+                let bd = if hovered { ui.text_muted } else { ui.border_strong };
+                (bg, Some((bd, stroke_w, Dash::Solid)), ui.text)
+            };
+            ui_icons::rounded_box(&mut f, rect, btn_r, Some(fill), border);
+            let st = TextStyle { color: fg, ..l.btn_style };
+            f.text(Rect::new(rect.x, rect.y + (rect.h - l.btn_lh) / 2, rect.w, l.btn_lh), btn.label, st);
+        }
         f
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::{page_stack, FixedMeasure, Item};
+    use std::sync::Mutex;
+
+    static RECORDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn record_action(act: &str) {
+        RECORDED.lock().unwrap().push(act.to_string());
+    }
+
+    #[test]
+    fn size_text_short_matches_topbar_units() {
+        assert_eq!(size_text_short(0), "0 B");
+        assert_eq!(size_text_short(1), "1 B");
+        assert_eq!(size_text_short(107), "107 B");
+        assert_eq!(size_text_short(1024), "1.0 KB");
+        assert_eq!(size_text_short(1024 * 1024 * 3), "3.0 MB");
+    }
+
+    #[test]
+    fn file_card_buttons_hover_click_and_force_text_eligibility() {
+        let dir = std::env::temp_dir().join(format!("qlite-fc-btn-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("blob.mystery");
+        std::fs::write(&p, vec![0u8; 107]).unwrap();
+
+        let meta = std::fs::metadata(&p).unwrap();
+        let mut fc = FileCard {
+            name: "blob.mystery".into(),
+            icon_kind: FileIconKind::for_path(&p, false),
+            kind: "MYSTERY 文件".into(),
+            file_size: Some(meta.len()),
+            modified: meta.modified().ok(),
+            reason: "暂不支持预览 .mystery 文件".into(),
+            on_disk: true,
+            can_force_text: true,
+            buttons: Vec::new(),
+            hover_btn: None,
+            action_hook: Some(record_action),
+        };
+        assert!(fc.force_text_available());
+
+        // In modern chrome, size formats with "107 B".
+        page_stack::set_show_label(false);
+        let vp = Viewport::new(700, 500);
+        let f = fc.view(&vp, &FixedMeasure);
+        page_stack::set_show_label(true);
+        let texts = f.texts();
+        assert!(texts.iter().any(|t| t.contains("107 B")), "{texts:?}");
+        assert!(texts.contains(&"用默认应用打开"));
+        assert!(texts.contains(&"定位文件"));
+        assert!(texts.contains(&"按纯文本查看"));
+
+        let btn_center = |label: &str| {
+            f.items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Text { rect, text, .. } if text == label => Some((rect.x + rect.w / 2, rect.y + rect.h / 2)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        RECORDED.lock().unwrap().clear();
+        for (label, want) in [
+            ("用默认应用打开", "open_external"),
+            ("定位文件", "reveal_explorer"),
+            ("按纯文本查看", "open_as_text"),
+        ] {
+            let (x, y) = btn_center(label);
+            assert!(fc.clickable_at(&vp, &FixedMeasure, x, y), "{label}");
+            assert!(fc.hover(&vp, &FixedMeasure, x, y), "hover {label}");
+            assert!(fc.click(&vp, &FixedMeasure, x, y).is_some(), "click {label}");
+            assert_eq!(RECORDED.lock().unwrap().last().map(String::as_str), Some(want));
+        }
+        assert!(fc.hover(&vp, &FixedMeasure, -1, -1));
+
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

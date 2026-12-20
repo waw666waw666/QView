@@ -24,7 +24,7 @@ use super::{
     flow::{FlowDocument, Flowed, PictureSource},
     later::{Answer, Later},
     theme::{self, Palette},
-    Host, Document, Format, Frame, Item, Measure, OpenContext, Rect, Viewport,
+    Document, Format, Frame, Host, Item, Measure, OpenContext, Rect, SearchHit, Viewport,
 };
 use hash::{Check, Hash, Wait};
 
@@ -215,8 +215,24 @@ impl Document for ProgramDocument {
         Some(vp.clone())
     }
 
+    fn clickable_at(&mut self, _vp: &Viewport, _m: &dyn Measure, x: i32, y: i32) -> bool {
+        self.links.iter().any(|(r, _)| x >= r.x && x < r.right() && y >= r.y && y < r.bottom())
+    }
+
     fn busy(&self) -> bool {
         self.inner.busy()
+    }
+
+    fn repaint_after(&self) -> Option<u32> {
+        self.inner.repaint_after()
+    }
+
+    fn search(&mut self, query: &str, vp: &Viewport, m: &dyn Measure) -> Vec<SearchHit> {
+        self.inner.search(query, vp, m)
+    }
+
+    fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        self.inner.set_search_highlight(query, active);
     }
 
     fn capped(&self) -> bool {
@@ -229,8 +245,8 @@ impl Document for ProgramDocument {
 }
 
 fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
-    let file = crate::documents::file_access::open(path).map_err(|e| format!("This file can't be read: {e}"))?;
-    let map = super::map_file(file.file(), ctx).map_err(|e| format!("This file can't be read: {e}"))?;
+    let file = crate::documents::file_access::open(path).map_err(|e| format!("无法读取此文件：{e}"))?;
+    let map = super::map_file(file.file(), ctx).map_err(|e| format!("无法读取此文件：{e}"))?;
     let program = Program::read(&map, path)?;
     drop(map);
     Ok(Box::new(check_in_background(program, path.to_path_buf(), ctx)))
@@ -289,17 +305,17 @@ impl Program {
     pub fn read(bytes: &[u8], path: &Path) -> Result<Program, String> {
         let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (info, sig) = if pe::is_pe(bytes) {
-            let pe = pe::parse(bytes).ok_or("This program's headers are damaged")?;
+            let pe = pe::parse(bytes).ok_or("程序文件头已损坏")?;
             let sig = pe.signature.clone().and_then(|r| bytes.get(r)).map(<[u8]>::to_vec);
             (Info::Pe(pe), sig)
         } else if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
-            let m = msi::parse(bytes).ok_or("This installer package is damaged")?;
+            let m = msi::parse(bytes).ok_or("安装包文件已损坏")?;
             let sig = m.signature.clone();
             (Info::Msi(m), sig)
         } else if bytes.starts_with(b"MZ") {
             return Err("This is an old DOS or 16-bit program, which qlite can't describe".to_string());
         } else {
-            return Err("This isn't a Windows program or installer, or it is damaged".to_string());
+            return Err("不是有效的 Windows 程序或安装包，或文件已损坏".to_string());
         };
         let signer = sig.as_deref().and_then(pe::signer);
         Ok(Program { file_name, info, signer, has_signature: sig.is_some(), trust: None, hash: Hash::Off, virustotal: false, copied: false })
@@ -342,34 +358,34 @@ impl Program {
         c.start(Some(&format!("{kind} \u{2022} {}", pe.machine)), title);
         c.subtitle(pe.string("CompanyName"));
         if product != title {
-            c.row("Product", product);
+            c.row("产品", product);
         }
         let file_version = match pe.string("FileVersion") {
             "" => pe.file_version.clone(),
             v => v.to_string(),
         };
-        c.row("Version", &file_version);
+        c.row("版本", &file_version);
         let product_version = match pe.string("ProductVersion") {
             "" => pe.product_version.clone(),
             v => v.to_string(),
         };
         if product_version != file_version {
-            c.row("Product version", &product_version);
+            c.row("产品版本", &product_version);
         }
-        c.row("Copyright", pe.string("LegalCopyright"));
-        c.row("Trademarks", pe.string("LegalTrademarks"));
+        c.row("版权", pe.string("LegalCopyright"));
+        c.row("商标", pe.string("LegalTrademarks"));
         let original = pe.string("OriginalFilename");
         if !original.eq_ignore_ascii_case(&self.file_name) {
-            c.row("Original name", original);
+            c.row("原始文件名", original);
         }
-        c.row("Comments", pe.string("Comments"));
+        c.row("备注", pe.string("Comments"));
         if let Some(t) = pe.built {
-            c.row("Built", &date_text_civil(civil(t)));
+            c.row("构建时间", &date_text_civil(civil(t)));
         }
     }
 
     fn msi_card(&self, c: &mut Cards, m: &msi::Msi) {
-        let kicker = if m.patch || self.file_name.to_ascii_lowercase().ends_with(".msp") { "Windows Installer patch" } else { "Windows Installer package" };
+        let kicker = if m.patch || self.file_name.to_ascii_lowercase().ends_with(".msp") { "Windows 安装程序补丁" } else { "Windows Installer package" };
         let title = [m.property("ProductName"), m.subject.as_str(), m.title.as_str(), self.file_name.as_str()].into_iter().find(|s| !s.trim().is_empty()).unwrap_or_default();
         c.start(Some(kicker), title);
         let maker = match m.property("Manufacturer") {
@@ -377,7 +393,7 @@ impl Program {
             v => v,
         };
         c.subtitle(maker);
-        c.row("Version", m.property("ProductVersion"));
+        c.row("版本", m.property("ProductVersion"));
         let (platform, langs) = m.template.split_once(';').unwrap_or((m.template.as_str(), ""));
         let platform = match platform.trim() {
             "Intel" | "" => "32-bit (x86)".to_string(),
@@ -387,36 +403,36 @@ impl Program {
             p => p.to_string(),
         };
         if !m.template.is_empty() {
-            c.row("Runs on", &platform);
+            c.row("运行平台", &platform);
         }
-        c.row("Languages", langs);
-        c.row("Installs for", match m.property("ALLUSERS") {
+        c.row("语言", langs);
+        c.row("安装范围", match m.property("ALLUSERS") {
             "1" => "All users",
             "2" => "All users or just you (the installer asks)",
             _ => "",
         });
-        c.row("Product code", m.property("ProductCode"));
-        c.row("Upgrade code", m.property("UpgradeCode"));
-        c.row("Comments", &m.comments);
-        c.row("Help", m.property("ARPHELPLINK"));
+        c.row("产品代码", m.property("ProductCode"));
+        c.row("升级代码", m.property("UpgradeCode"));
+        c.row("备注", &m.comments);
+        c.row("帮助链接", m.property("ARPHELPLINK"));
     }
 
     fn signature_rows(&self, c: &mut Cards) {
         let verdict = match &self.trust {
-            None => "Checking\u{2026}".to_string(),
-            Some(Trust::NotSigned) if self.has_signature => "Signed, but the signature can't be read".to_string(),
+            None => "正在校验\u{2026}".to_string(),
+            Some(Trust::NotSigned) if self.has_signature => "已签名，但无法读取签名信息".to_string(),
             Some(t) => t.text(),
         };
-        c.row("Signature", &verdict);
+        c.row("数字签名", &verdict);
         if let Some(s) = &self.signer {
             let org = s.subject.iter().rev().find(|a| a.0 == "O").map(|a| a.1.as_str()).unwrap_or_default();
             let who = x509::short_name(&s.subject);
             c.row("Signed by", &if org.is_empty() || org == who { who } else { format!("{who} ({org})") });
-            c.row("Certificate from", &x509::short_name(&s.issuer));
+            c.row("证书颁发者", &x509::short_name(&s.issuer));
             if let Some(t) = &s.not_after {
-                c.row("Certificate valid until", &format!("{:04}-{:02}-{:02}", t.year, t.month, t.day));
+                c.row("证书有效期至", &format!("{:04}-{:02}-{:02}", t.year, t.month, t.day));
             }
-            c.row("Certificate thumbprint", &s.sha1);
+            c.row("证书指纹", &s.sha1);
         }
     }
 
