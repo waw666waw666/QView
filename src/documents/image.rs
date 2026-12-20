@@ -14,12 +14,14 @@
 //! A multi-page TIFF (scans, faxes) is shown as a stack of pages like a PDF, with a page label.
 //! Only the tiles of pages on screen are decoded, under a 4 MB cache like PDF's.
 
-use std::{path::Path, sync::Arc};
+use std::{collections::VecDeque, path::Path, sync::Arc, time::Instant};
 
 use super::platform::Platform;
 use super::{
-    theme, page_stack::{self, PageSource, PageStack, PagedDocument, PlacedPage, TileCache},
-    Bitmap, Color, Document, Format, Selectable, Frame, Item, Measure, OpenContext, Rect, Size, Steps, TextStyle, ViewMode, Viewport,
+    theme, ui_icons,
+    page_stack::{self, PageSource, PageStack, PagedDocument, PlacedPage, TileCache},
+    Align, Bitmap, Brush, Color, Dash, Document, Format, Frame, Item, Measure, OpenContext, Rect, Seg, Selectable, Size, Steps, TextStyle, Vector,
+    ViewMode, Viewport,
 };
 
 pub const EXTENSIONS: &[&str] = &[
@@ -87,6 +89,28 @@ pub trait Source {
     fn render_page_alpha(&mut self, index: usize, full: Size, src: Rect, bg: Color) -> Result<Bitmap, String> {
         self.render_page(index, full, src, bg)
     }
+
+    /// Number of animation frames (> 1 ONLY for animated GIF/WebP, never for multi-page TIFFs).
+    fn anim_frames(&self) -> usize {
+        1
+    }
+
+    /// Short format tag shown on the animation control pill ("GIF" or "WebP").
+    fn anim_label(&self) -> &'static str {
+        "GIF"
+    }
+
+    /// Decodes animation frame `index` upright at [`fit_within`]`(self.size(), max)`, returning
+    /// `(bitmap, delay_ms)`. When `alpha` is true, keeps premultiplied BGRA alpha; otherwise
+    /// composites over `bg`.
+    fn anim_frame(&mut self, _index: usize, max: Size, bg: Color, alpha: bool) -> Result<(Bitmap, u32), String> {
+        let b = if alpha {
+            self.decode_alpha(max, bg)?
+        } else {
+            self.decode(max, bg)?
+        };
+        Ok((b, 100))
+    }
 }
 
 /// The pages of a multi-page image, stacked and scrolled like a PDF's.
@@ -146,6 +170,9 @@ fn paper_bg() -> Color {
     theme::palette().paper
 }
 
+/// Maximum RAM held by decoded animation frames inside one `ImageDoc` (16 MiB).
+const ANIM_CACHE_BUDGET: usize = 16 * 1024 * 1024;
+
 struct ImageDoc {
     src: Box<dyn Source>,
     /// The picture fitted to the window (Fit, or Fill when it fits anyway).
@@ -170,10 +197,32 @@ struct ImageDoc {
     rotate_steps: u8,
     /// Draw transparent checkerboard backdrop behind the image.
     checker: bool,
+    /// Total animation frames (`> 1` for animated GIF/WebP).
+    anim_frames: usize,
+    /// Current animation frame index (`0..anim_frames`).
+    anim_index: usize,
+    /// Whether animation playback is active (starts playing by default).
+    anim_playing: bool,
+    /// Timestamp when the current frame began displaying.
+    anim_last: Option<Instant>,
+    /// Delay (ms) of the current animation frame.
+    anim_delay_ms: u32,
+    /// Bounded cache of decoded animation frames `(bitmap, delay_ms)` up to [`ANIM_CACHE_BUDGET`].
+    anim_cache: Vec<Option<(Arc<Bitmap>, u32)>>,
+    /// FIFO insertion order of indices stored in `anim_cache`, for bounded eviction.
+    anim_cache_order: VecDeque<usize>,
+    /// Total pixel bytes currently resident in `anim_cache`.
+    anim_cache_bytes: usize,
+    /// Parameters `(target_size, bg, checker, rotate_steps)` that `anim_cache` was built for.
+    anim_cache_key: Option<(Size, Color, bool, u8)>,
+    /// Whether the pointer currently hovers over the animation control pill.
+    anim_pill_hover: bool,
 }
 
 impl ImageDoc {
     fn new(src: Box<dyn Source>, backdrop: fn() -> Color) -> Self {
+        let anim_frames = src.anim_frames().max(1);
+        let anim_cache = if anim_frames > 1 { vec![None; anim_frames] } else { Vec::new() };
         ImageDoc {
             src,
             cache: None,
@@ -186,7 +235,124 @@ impl ImageDoc {
             backdrop,
             rotate_steps: 0,
             checker: false,
+            anim_frames,
+            anim_index: 0,
+            anim_playing: true,
+            anim_last: None,
+            anim_delay_ms: 100,
+            anim_cache,
+            anim_cache_order: VecDeque::new(),
+            anim_cache_bytes: 0,
+            anim_cache_key: None,
+            anim_pill_hover: false,
         }
+    }
+
+    fn clear_anim_cache(&mut self) {
+        for slot in &mut self.anim_cache {
+            *slot = None;
+        }
+        self.anim_cache_order.clear();
+        self.anim_cache_bytes = 0;
+        self.anim_cache_key = None;
+    }
+
+    fn store_anim_cache(&mut self, index: usize, bitmap: Arc<Bitmap>, delay_ms: u32) {
+        if index >= self.anim_cache.len() {
+            return;
+        }
+        let bytes = bitmap.bgrx.len();
+        if bytes > ANIM_CACHE_BUDGET {
+            return;
+        }
+        if let Some((old, _)) = self.anim_cache[index].take() {
+            self.anim_cache_bytes = self.anim_cache_bytes.saturating_sub(old.bgrx.len());
+            self.anim_cache_order.retain(|&i| i != index);
+        }
+        while self.anim_cache_bytes.saturating_add(bytes) > ANIM_CACHE_BUDGET {
+            let Some(evict) = self.anim_cache_order.pop_front() else {
+                self.anim_cache_bytes = 0;
+                break;
+            };
+            if let Some((old, _)) = self.anim_cache[evict].take() {
+                self.anim_cache_bytes = self.anim_cache_bytes.saturating_sub(old.bgrx.len());
+            }
+        }
+        self.anim_cache[index] = Some((bitmap, delay_ms));
+        self.anim_cache_order.push_back(index);
+        self.anim_cache_bytes = self.anim_cache_bytes.saturating_add(bytes);
+    }
+
+    fn toggle_anim_play(&mut self) {
+        self.anim_playing = !self.anim_playing;
+        self.anim_last = if self.anim_playing { Some(Instant::now()) } else { None };
+    }
+
+    fn anim_pill_text(&self) -> String {
+        if self.anim_playing {
+            format!("{} {}/{} · 暂停", self.src.anim_label(), self.anim_index + 1, self.anim_frames)
+        } else {
+            format!("已暂停 · {}/{}", self.anim_index + 1, self.anim_frames)
+        }
+    }
+
+    fn anim_pill_rect(&self, vp: &Viewport, m: &dyn Measure) -> Rect {
+        if self.anim_frames <= 1 || self.error.is_some() || self.card.is_some() {
+            return Rect::default();
+        }
+        if vp.width < vp.px(120) || vp.height < vp.px(60) {
+            return Rect::default();
+        }
+        let style = TextStyle::sized(vp.px(11));
+        let text = self.anim_pill_text();
+        let text_w = m.text_width(&text, &style);
+        let pad_x = vp.px(10);
+        let icon_w = vp.px(10);
+        let gap = vp.px(6);
+        let pill_h = vp.px(26).max(m.line_height(&style) + vp.px(6));
+        let pill_w = (pad_x + icon_w + gap + text_w + pad_x).min((vp.width - vp.px(24)).max(0));
+        let margin = vp.px(12);
+        Rect::new(margin, vp.height - margin - pill_h, pill_w, pill_h)
+    }
+
+    fn draw_anim_pill(&self, f: &mut Frame, vp: &Viewport, m: &dyn Measure) {
+        let rect = self.anim_pill_rect(vp, m);
+        if rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
+        let ui = theme::ui_colors();
+        let fill = if self.anim_pill_hover { ui.surface_hover } else { ui.bar_bg };
+        let border = if !self.anim_playing { ui.accent } else { ui.border_strong };
+        let fg = if !self.anim_playing { ui.accent } else { ui.text };
+        let stroke = vp.px(1).max(1) as f32;
+        ui_icons::rounded_box(f, rect, rect.h as f32 * 0.5, Some(fill), Some((border, stroke, Dash::Solid)));
+
+        let pad_x = vp.px(10);
+        let icon_w = vp.px(10);
+        let gap = vp.px(6);
+        let icon_h = vp.px(10).max(6);
+        let ix = rect.x + pad_x;
+        let iy = rect.y + (rect.h - icon_h) / 2;
+        if self.anim_playing {
+            let bar_w = (icon_w / 3).max(2);
+            let r = (bar_w as f32 * 0.4).max(1.0);
+            ui_icons::rounded_box(f, Rect::new(ix + 1, iy, bar_w, icon_h), r, Some(fg), None);
+            ui_icons::rounded_box(f, Rect::new(ix + icon_w - bar_w - 1, iy, bar_w, icon_h), r, Some(fg), None);
+        } else {
+            let g = icon_h as f32;
+            let tri = Vector {
+                segs: vec![Seg::Move(1.0, 0.0), Seg::Line(g * 0.9, g * 0.5), Seg::Line(1.0, g), Seg::Close],
+                fill: Some(Brush::Solid(fg)),
+                pen: None,
+            };
+            f.items.push(Item::Shape { rect: Rect::new(ix, iy, icon_w, icon_h), shape: Arc::new(tri) });
+        }
+
+        let style = TextStyle { align: Align::Left, ..TextStyle::sized(vp.px(11)) }.colored(fg);
+        let lh = m.line_height(&style);
+        let tx = ix + icon_w + gap;
+        let tw = (rect.right() - pad_x - tx).max(0);
+        f.text(Rect::new(tx, rect.y + (rect.h - lh) / 2, tw, lh), self.anim_pill_text(), style);
     }
 
     fn effective_native_size(&self) -> Size {
@@ -197,6 +363,10 @@ impl ImageDoc {
             s
         }
     }
+}
+
+fn hit_rect(r: Rect, x: i32, y: i32) -> bool {
+    r.w > 0 && r.h > 0 && x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
 }
 
 fn rotate_bitmap_cw(b: &Bitmap, steps: u8) -> Bitmap {
@@ -292,12 +462,13 @@ impl Document for ImageDoc {
             self.bg = bg;
             self.cache = None;
             self.tiles.clear();
+            self.clear_anim_cache();
         }
         let mut f = Frame::new(self.bg, window, Steps::for_viewport(vp));
         if vp.width <= 0 || vp.height <= 0 {
             return f;
         }
-        if self.error.is_none() && !self.no_tiles && self.rotate_steps == 0 {
+        if self.error.is_none() && !self.no_tiles && self.rotate_steps == 0 && self.anim_frames <= 1 {
             let shown = shown_size(self.src.size(), vp, true);
             if shown.width > vp.width || shown.height > vp.height {
                 if self.view_tiled(&mut f, vp, shown) {
@@ -310,40 +481,89 @@ impl Document for ImageDoc {
         self.tiles.clear();
         let eff_native = self.effective_native_size();
         let shown = shown_size(eff_native, vp, false);
-        // When rotated and zoomed in, allow decoding up to `shown` (capped at 4096px/edge) so
-        // rotated zoomed images remain sharp instead of stretching the unzoomed fit bitmap.
-        let desired_box = if self.rotate_steps != 0 && (shown.width > vp.width || shown.height > vp.height) {
-            Size {
-                width: shown.width.max(window.width).min(ROTATED_MAX_EDGE),
-                height: shown.height.max(window.height).min(ROTATED_MAX_EDGE),
+
+        if self.anim_frames > 1 {
+            let desired_box = window;
+            let target = fit_within(eff_native, desired_box);
+            let cache_key = (target, self.bg, self.checker, self.rotate_steps);
+            if self.anim_cache_key != Some(cache_key) {
+                self.clear_anim_cache();
+                self.anim_cache_key = Some(cache_key);
+                self.cache = None;
+            }
+            if self.error.is_none() {
+                let now = Instant::now();
+                if self.anim_playing {
+                    if let Some(last) = self.anim_last {
+                        let elapsed = now.duration_since(last).as_millis() as u64;
+                        let delay = self.anim_delay_ms.max(16) as u64;
+                        let tol = if delay >= 20 { 2 } else { 0 };
+                        if elapsed + tol >= delay {
+                            self.anim_index = (self.anim_index + 1) % self.anim_frames;
+                            self.anim_last = Some(now);
+                        }
+                    } else {
+                        self.anim_last = Some(now);
+                    }
+                }
+                if let Some((cached_bmp, delay)) = self.anim_cache.get(self.anim_index).and_then(|s| s.clone()) {
+                    self.anim_delay_ms = delay;
+                    self.cache = Some(cached_bmp);
+                } else {
+                    let decode_max = if self.rotate_steps % 2 == 1 {
+                        Size { width: desired_box.height, height: desired_box.width }
+                    } else {
+                        desired_box
+                    };
+                    match self.src.anim_frame(self.anim_index, decode_max, self.bg, self.checker) {
+                        Ok((b, delay_ms)) => {
+                            let b = if self.rotate_steps != 0 { rotate_bitmap_cw(&b, self.rotate_steps) } else { b };
+                            let arc_b = Arc::new(b);
+                            let delay = delay_ms.max(16);
+                            self.anim_delay_ms = delay;
+                            self.store_anim_cache(self.anim_index, arc_b.clone(), delay);
+                            self.cache = Some(arc_b);
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
             }
         } else {
-            window
-        };
-        let target = fit_within(eff_native, desired_box);
-        // Same size or smaller: paint scales the cached pixels. Bigger: decode again, sharp.
-        let stale = match &self.cache {
-            Some(b) => target.width > b.width || target.height > b.height,
-            None => true,
-        };
-        if stale && self.error.is_none() {
-            self.cache = None; // free the old pixels before decoding the new ones
-            let decode_max = if self.rotate_steps % 2 == 1 {
-                Size { width: desired_box.height, height: desired_box.width }
-            } else {
-                desired_box
-            };
-            let decoded = if self.checker {
-                self.src.decode_alpha(decode_max, self.bg)
-            } else {
-                self.src.decode(decode_max, self.bg)
-            };
-            match decoded {
-                Ok(b) => {
-                    let b = if self.rotate_steps != 0 { rotate_bitmap_cw(&b, self.rotate_steps) } else { b };
-                    self.cache = Some(Arc::new(b));
+            // When rotated and zoomed in, allow decoding up to `shown` (capped at 4096px/edge) so
+            // rotated zoomed images remain sharp instead of stretching the unzoomed fit bitmap.
+            let desired_box = if self.rotate_steps != 0 && (shown.width > vp.width || shown.height > vp.height) {
+                Size {
+                    width: shown.width.max(window.width).min(ROTATED_MAX_EDGE),
+                    height: shown.height.max(window.height).min(ROTATED_MAX_EDGE),
                 }
-                Err(e) => self.error = Some(e),
+            } else {
+                window
+            };
+            let target = fit_within(eff_native, desired_box);
+            // Same size or smaller: paint scales the cached pixels. Bigger: decode again, sharp.
+            let stale = match &self.cache {
+                Some(b) => target.width > b.width || target.height > b.height,
+                None => true,
+            };
+            if stale && self.error.is_none() {
+                self.cache = None; // free the old pixels before decoding the new ones
+                let decode_max = if self.rotate_steps % 2 == 1 {
+                    Size { width: desired_box.height, height: desired_box.width }
+                } else {
+                    desired_box
+                };
+                let decoded = if self.checker {
+                    self.src.decode_alpha(decode_max, self.bg)
+                } else {
+                    self.src.decode(decode_max, self.bg)
+                };
+                match decoded {
+                    Ok(b) => {
+                        let b = if self.rotate_steps != 0 { rotate_bitmap_cw(&b, self.rotate_steps) } else { b };
+                        self.cache = Some(Arc::new(b));
+                    }
+                    Err(e) => self.error = Some(e),
+                }
             }
         }
         if let (Some(e), Some(path), None) = (&self.error, &self.path, &self.card) {
@@ -369,6 +589,9 @@ impl Document for ImageDoc {
                 // process, or a rotated image): the cached pixels enlarged, only the part in the window.
                 f.items.push(Item::Bitmap { rect: on_screen, bitmap: Arc::new(part) });
             }
+            if self.anim_frames > 1 {
+                self.draw_anim_pill(&mut f, vp, m);
+            }
         } else if let Some(e) = &self.error {
             let style = TextStyle::sized(vp.px(12)).colored(colors.soft);
             let pad = vp.px(16);
@@ -377,10 +600,64 @@ impl Document for ImageDoc {
         f
     }
 
+    fn repaint_after(&self) -> Option<u32> {
+        if self.anim_frames <= 1 || !self.anim_playing || self.error.is_some() || self.card.is_some() {
+            return None;
+        }
+        let delay = self.anim_delay_ms.max(16);
+        let remaining = match self.anim_last {
+            Some(last) => delay.saturating_sub(last.elapsed().as_millis().min(u32::MAX as u128) as u32),
+            None => delay,
+        };
+        Some(remaining.clamp(16, 1000))
+    }
+
+    fn media_key(&mut self, key: super::media::PlayKey) -> bool {
+        if self.anim_frames <= 1 || self.error.is_some() || self.card.is_some() {
+            return false;
+        }
+        match key {
+            super::media::PlayKey::Toggle => {
+                self.toggle_anim_play();
+                true
+            }
+            super::media::PlayKey::Back if !self.anim_playing => {
+                self.anim_index = (self.anim_index + self.anim_frames - 1) % self.anim_frames;
+                self.anim_last = None;
+                true
+            }
+            super::media::PlayKey::Forward if !self.anim_playing => {
+                self.anim_index = (self.anim_index + 1) % self.anim_frames;
+                self.anim_last = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn clickable_at(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        hit_rect(self.anim_pill_rect(vp, m), x, y)
+    }
+
+    fn hover(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        let next = x >= 0 && y >= 0 && hit_rect(self.anim_pill_rect(vp, m), x, y);
+        std::mem::replace(&mut self.anim_pill_hover, next) != next
+    }
+
+    fn click(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
+        if hit_rect(self.anim_pill_rect(vp, m), x, y) {
+            self.toggle_anim_play();
+            Some(vp.clone())
+        } else {
+            None
+        }
+    }
+
     fn rotate_image_cw(&mut self) -> bool {
         self.rotate_steps = (self.rotate_steps + 1) % 4;
         self.cache = None;
         self.tiles.clear();
+        self.clear_anim_cache();
         true
     }
 
@@ -388,6 +665,7 @@ impl Document for ImageDoc {
         self.checker = !self.checker;
         self.cache = None;
         self.tiles.clear();
+        self.clear_anim_cache();
         true
     }
 
@@ -400,6 +678,26 @@ impl Document for ImageDoc {
             return None;
         }
         let max = Size { width: COPY_MAX_EDGE, height: COPY_MAX_EDGE };
+        if self.anim_frames > 1 {
+            let decode_max = if self.rotate_steps % 2 == 1 {
+                Size { width: max.height, height: max.width }
+            } else {
+                max
+            };
+            return match self.src.anim_frame(self.anim_index, decode_max, Color::WHITE, false) {
+                Ok((b, _)) => {
+                    let b = if b.alpha { composite(b.width, b.height, b.bgrx, Color::WHITE) } else { b };
+                    Some(if self.rotate_steps != 0 { rotate_bitmap_cw(&b, self.rotate_steps) } else { b })
+                }
+                Err(_) => self.cache.as_ref().map(|b| {
+                    if b.alpha {
+                        composite(b.width, b.height, b.bgrx.clone(), Color::WHITE)
+                    } else {
+                        Bitmap { alpha: false, width: b.width, height: b.height, bgrx: b.bgrx.clone() }
+                    }
+                }),
+            };
+        }
         let want = fit_within(self.effective_native_size(), max);
         if let Some(b) = &self.cache {
             if b.width >= want.width && b.height >= want.height && !self.checker && !b.alpha && self.bg == Color::WHITE {
@@ -939,5 +1237,70 @@ mod tests {
         let _ = doc.view(&vp, &FixedMeasure);
         let cached = doc.cache.as_ref().expect("cached");
         assert!(cached.height > 600, "rotated zoomed image must decode above window height: {}x{}", cached.width, cached.height);
+    }
+
+    struct AnimStub {
+        size: Size,
+        frames: Vec<(u8, u32)>,
+    }
+
+    impl Source for AnimStub {
+        fn size(&self) -> Size {
+            self.size
+        }
+        fn decode(&mut self, max: Size, bg: Color) -> Result<Bitmap, String> {
+            self.anim_frame(0, max, bg, false).map(|(b, _)| b)
+        }
+        fn anim_frames(&self) -> usize {
+            self.frames.len()
+        }
+        fn anim_frame(&mut self, index: usize, max: Size, _bg: Color, alpha: bool) -> Result<(Bitmap, u32), String> {
+            let (tag, delay) = self.frames[index % self.frames.len()];
+            let s = fit_within(self.size, max);
+            let mut bgrx = Vec::with_capacity((s.width * s.height * 4) as usize);
+            for _ in 0..(s.width * s.height) {
+                bgrx.extend_from_slice(&[tag, 0, 0, if alpha { 255 } else { 0 }]);
+            }
+            Ok((Bitmap { alpha, width: s.width, height: s.height, bgrx }, delay))
+        }
+    }
+
+    #[test]
+    fn animated_image_plays_pauses_steps_and_pill_toggles() {
+        use super::super::{media::PlayKey, FixedMeasure};
+        let src = AnimStub { size: Size { width: 80, height: 60 }, frames: vec![(10, 80), (20, 120), (30, 100)] };
+        let mut doc = ImageDoc::new(Box::new(src), surround_bg);
+        let vp = Viewport::new(600, 400);
+
+        let f0 = doc.view(&vp, &FixedMeasure);
+        assert!(f0.texts().contains(&"GIF 1/3 · 暂停"), "{:?}", f0.texts());
+        assert!(doc.repaint_after().is_some());
+
+        // Pill is clickable and hoverable; clicking it pauses playback.
+        let pill = doc.anim_pill_rect(&vp, &FixedMeasure);
+        let (cx, cy) = (pill.x + pill.w / 2, pill.y + pill.h / 2);
+        assert!(doc.clickable_at(&vp, &FixedMeasure, cx, cy));
+        assert!(doc.hover(&vp, &FixedMeasure, cx, cy));
+        assert!(!doc.hover(&vp, &FixedMeasure, cx, cy));
+        assert!(doc.click(&vp, &FixedMeasure, cx, cy).is_some());
+        assert_eq!(doc.repaint_after(), None);
+
+        let f1 = doc.view(&vp, &FixedMeasure);
+        assert!(f1.texts().contains(&"已暂停 · 1/3"), "{:?}", f1.texts());
+
+        // While paused, Forward/Back step frames and copy_image captures the active frame.
+        assert!(doc.media_key(PlayKey::Forward));
+        let f2 = doc.view(&vp, &FixedMeasure);
+        assert!(f2.texts().contains(&"已暂停 · 2/3"), "{:?}", f2.texts());
+        let bmp = doc.copy_image().expect("active frame copy");
+        assert_eq!(bmp.bgrx[0], 20);
+
+        assert!(doc.media_key(PlayKey::Back));
+        let f3 = doc.view(&vp, &FixedMeasure);
+        assert!(f3.texts().contains(&"已暂停 · 1/3"), "{:?}", f3.texts());
+
+        // Toggle resumes playback and repaint timer.
+        assert!(doc.media_key(PlayKey::Toggle));
+        assert!(doc.repaint_after().is_some());
     }
 }

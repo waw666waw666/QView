@@ -25,6 +25,9 @@ use super::{
 /// memory cap. WebP allows 16383 x 16383 (1 GB), which would end the Viewer instead.
 const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 
+/// Maximum animated WebP frames exposed for playback, matching GIF's cap.
+const MAX_ANIM_FRAMES: usize = 600;
+
 /// Whether a picture starting with `header` (12 bytes are enough) is a WebP.
 pub fn is_webp(header: &[u8]) -> bool {
     header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP"
@@ -37,12 +40,22 @@ pub fn decode_bytes(bytes: &[u8], max: Size, bg: Color) -> Result<Bitmap, String
     Ok(full.shrunk(fit_within(full.size(), max), bg))
 }
 
+struct WebpAnim {
+    decoder: WebPDecoder<BufReader<crate::documents::file_access::Opened>>,
+    frames: usize,
+    current_frame: Option<usize>,
+    current_pixels: Option<Pixels>,
+    current_delay: u32,
+}
+
 /// A WebP file, opened for decoding at any size.
 pub struct Webp {
     path: PathBuf,
     size: Size,
     /// The full-size picture, kept once it is shown larger than the window.
     full: Option<Pixels>,
+    /// Present for animated WebP files (`is_animated() && num_frames() > 1`).
+    anim: Option<WebpAnim>,
 }
 
 impl Webp {
@@ -50,7 +63,20 @@ impl Webp {
     pub fn open(path: &Path) -> Result<Self, String> {
         let decoder = WebPDecoder::new(BufReader::new(crate::documents::file_access::open(path).map_err(|e| e.to_string())?)).map_err(unreadable)?;
         let (w, h) = decoder.dimensions();
-        Ok(Webp { path: path.to_path_buf(), size: Size { width: w as i32, height: h as i32 }, full: None })
+        let size = Size { width: w as i32, height: h as i32 };
+        let anim = if decoder.is_animated() && decoder.num_frames() > 1 && (w as u64).saturating_mul(h as u64) <= MAX_PIXELS {
+            let frames = (decoder.num_frames() as usize).min(MAX_ANIM_FRAMES);
+            Some(WebpAnim {
+                decoder,
+                frames,
+                current_frame: None,
+                current_pixels: None,
+                current_delay: 100,
+            })
+        } else {
+            None
+        };
+        Ok(Webp { path: path.to_path_buf(), size, full: None, anim })
     }
 
     fn decode_full(&self) -> Result<Pixels, String> {
@@ -61,6 +87,66 @@ impl Webp {
 impl Source for Webp {
     fn size(&self) -> Size {
         self.size
+    }
+
+    fn anim_frames(&self) -> usize {
+        self.anim.as_ref().map_or(1, |a| a.frames)
+    }
+
+    fn anim_label(&self) -> &'static str {
+        "WebP"
+    }
+
+    fn anim_frame(&mut self, index: usize, max: Size, bg: Color, alpha: bool) -> Result<(Bitmap, u32), String> {
+        let Some(anim) = self.anim.as_mut() else {
+            let b = if alpha { self.decode_alpha(max, bg)? } else { self.decode(max, bg)? };
+            return Ok((b, 100));
+        };
+        let target_idx = index % anim.frames;
+        if anim.current_frame != Some(target_idx) || anim.current_pixels.is_none() {
+            if anim.current_frame.is_none() || anim.current_frame.is_some_and(|c| c > target_idx) {
+                anim.decoder.reset_animation();
+                anim.current_frame = None;
+            }
+            let start = anim.current_frame.map_or(0, |c| c + 1);
+            let (w, h) = anim.decoder.dimensions();
+            if (w as u64).saturating_mul(h as u64) > MAX_PIXELS {
+                return Err(format!("This WebP picture is too large to preview ({w} x {h})"));
+            }
+            let has_alpha = anim.decoder.has_alpha();
+            let used = anim.decoder.output_buffer_size().ok_or("This WebP picture is too large to preview")?;
+            let mut raw = vec![0u8; used];
+            for f in start..=target_idx {
+                let delay_ms = match anim.decoder.read_frame(&mut raw) {
+                    Ok(d) => d,
+                    Err(image_webp::DecodingError::NoMoreFrames) => {
+                        anim.decoder.reset_animation();
+                        anim.decoder.read_frame(&mut raw).map_err(unreadable)?
+                    }
+                    Err(e) => return Err(unreadable(e)),
+                };
+                if f == target_idx {
+                    let delay = if delay_ms < 11 { 100 } else { delay_ms };
+                    anim.current_pixels = Some(Pixels::from_raw(w as usize, h as usize, has_alpha, &raw));
+                    anim.current_delay = delay;
+                    anim.current_frame = Some(target_idx);
+                }
+            }
+        }
+        let pixels = anim.current_pixels.as_ref().expect("decoded above");
+        let target = fit_within(self.size, max);
+        let pbgra = if target == self.size {
+            pixels.pbgra.clone()
+        } else {
+            let all = Rect::new(0, 0, target.width, target.height);
+            pixels.resample(target, all)
+        };
+        let bmp = if alpha {
+            Bitmap { alpha: true, width: target.width, height: target.height, bgrx: pbgra }
+        } else {
+            composite(target.width, target.height, pbgra, bg)
+        };
+        Ok((bmp, anim.current_delay))
     }
 
     fn decode(&mut self, max: Size, bg: Color) -> Result<Bitmap, String> {
@@ -144,6 +230,28 @@ impl Pixels {
             }
         }
         Ok(Pixels { width, height, pbgra })
+    }
+
+    fn from_raw(width: usize, height: usize, alpha: bool, raw: &[u8]) -> Self {
+        let mut pbgra = vec![0u8; width * height * 4];
+        if alpha {
+            for (dst, src) in pbgra.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+                let a = src[3] as u32;
+                let (r, g, b) = (src[0] as u32, src[1] as u32, src[2] as u32);
+                dst[0] = ((b * a + 127) / 255) as u8;
+                dst[1] = ((g * a + 127) / 255) as u8;
+                dst[2] = ((r * a + 127) / 255) as u8;
+                dst[3] = src[3];
+            }
+        } else {
+            for (dst, src) in pbgra.chunks_exact_mut(4).zip(raw.chunks_exact(3)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+        }
+        Pixels { width, height, pbgra }
     }
 
     fn size(&self) -> Size {
@@ -343,5 +451,92 @@ mod tests {
         assert_eq!((b.width, b.height), (2, 1));
         assert_eq!(&b.bgrx[0..4], &[0, 0, 128, 128]);
         assert_eq!(&b.bgrx[4..8], &[0, 0, 0, 0]);
+    }
+
+    /// Wraps two encoded lossless WebP frames into an animated WebP container.
+    fn encoded_animated(width: u32, height: u32, frames: &[(&[u8], u32)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        // VP8X chunk: flags = alpha (0x10) | animation (0x02).
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.push(0x12);
+        body.extend_from_slice(&[0, 0, 0]);
+        let w1 = width - 1;
+        let h1 = height - 1;
+        body.extend_from_slice(&[w1 as u8, (w1 >> 8) as u8, (w1 >> 16) as u8]);
+        body.extend_from_slice(&[h1 as u8, (h1 >> 8) as u8, (h1 >> 16) as u8]);
+        // ANIM chunk: bgra=[0,0,0,0], loop_count=0 (forever).
+        body.extend_from_slice(b"ANIM");
+        body.extend_from_slice(&6u32.to_le_bytes());
+        body.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        for &(rgba, delay_ms) in frames {
+            let single = encoded(width, height, rgba, true);
+            // Single-frame lossless WebP starts with 12-byte RIFF/WEBP header followed by VP8L chunk.
+            let vp8l_chunk = &single[12..];
+            let mut anmf = Vec::with_capacity(16 + vp8l_chunk.len());
+            anmf.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // x=0, y=0
+            anmf.extend_from_slice(&[w1 as u8, (w1 >> 8) as u8, (w1 >> 16) as u8]);
+            anmf.extend_from_slice(&[h1 as u8, (h1 >> 8) as u8, (h1 >> 16) as u8]);
+            anmf.extend_from_slice(&[delay_ms as u8, (delay_ms >> 8) as u8, (delay_ms >> 16) as u8]);
+            anmf.push(0x03); // no alpha blend + dispose to background
+            anmf.extend_from_slice(vp8l_chunk);
+            if anmf.len() % 2 == 1 {
+                anmf.push(0);
+            }
+            body.extend_from_slice(b"ANMF");
+            body.extend_from_slice(&(anmf.len() as u32).to_le_bytes());
+            body.extend_from_slice(&anmf);
+        }
+        let mut out = Vec::with_capacity(12 + body.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn decodes_animated_webp_frames_and_delays() {
+        // 8x8 with varied pixels so VP8L payload > 16 bytes -> ANMF chunk size >= 32 bytes.
+        let mut frame0 = Vec::with_capacity(64 * 4);
+        let mut frame1 = Vec::with_capacity(64 * 4);
+        for i in 0..64u8 {
+            if i == 0 {
+                frame0.extend_from_slice(&[255, 0, 0, 255]);
+                frame1.extend_from_slice(&[0, 255, 0, 128]);
+            } else {
+                frame0.extend_from_slice(&[255 - i, i.wrapping_mul(3), i.wrapping_mul(7), 255]);
+                frame1.extend_from_slice(&[i.wrapping_mul(5), 255 - i, i.wrapping_mul(11), 128]);
+            }
+        }
+        let file = encoded_animated(8, 8, &[(&frame0, 80), (&frame1, 120)]);
+        let dir = std::env::temp_dir().join(format!("qlite-webp-anim-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("anim.webp");
+        std::fs::write(&path, &file).unwrap();
+
+        {
+            let mut w = Webp::open(&path).unwrap();
+            assert_eq!(w.anim_frames(), 2);
+            assert_eq!(w.anim_label(), "WebP");
+
+            let (f0, d0) = w.anim_frame(0, Size { width: 100, height: 100 }, Color::WHITE, false).unwrap();
+            assert_eq!(d0, 80);
+            assert_eq!((f0.width, f0.height), (8, 8));
+            assert_eq!(&f0.bgrx[0..3], &[0, 0, 255]);
+
+            let (f1, d1) = w.anim_frame(1, Size { width: 100, height: 100 }, Color::WHITE, true).unwrap();
+            assert_eq!(d1, 120);
+            assert!(f1.alpha);
+            assert_eq!(&f1.bgrx[0..4], &[0, 128, 0, 128]);
+
+            // Rewind to frame 0 and downscale cleanly.
+            let (f0_again, d0_again) = w.anim_frame(0, Size { width: 4, height: 4 }, Color::WHITE, false).unwrap();
+            assert_eq!(d0_again, 80);
+            assert_eq!((f0_again.width, f0_again.height), (4, 4));
+        }
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

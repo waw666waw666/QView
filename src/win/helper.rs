@@ -32,8 +32,8 @@ use qlite::handover::{How, SHOW_PATH};
 use super::container::Delivered;
 use qlite::launch::{self, Kind, Launch, Plan, Reason, Security};
 use qlite::handover::{
-    default_app_reply, ViewerExit, ViewerPathRequest, DEFAULT_APP_REPLY, HELPER_WINDOW_CLASS, PREVIEW_KEY_CHANGED,
-    RAISE_IF_SHOWING, THEME, UI_SETTINGS_CHANGED, VIEW, VIEWER_MUTEX,
+    default_app_reply, SiblingRequest, ViewerExit, ViewerPathRequest, DEFAULT_APP_REPLY, HELPER_WINDOW_CLASS,
+    PREVIEW_KEY_CHANGED, RAISE_IF_SHOWING, THEME, UI_SETTINGS_CHANGED, VIEW, VIEWER_MUTEX,
 };
 use qlite::helper::intake::{self, Request};
 use qlite::helper::runtime::{Apply, Clock, Delivery, Inbox, Log, Logged, Runtime, Shell, Tray, ViewerProcess, Wake};
@@ -155,7 +155,9 @@ fn look_up(url: String) -> bool {
 /// Rate-limit cooldowns for shell actions initiated by Viewers.
 static LAST_OPEN_EXTERNAL: AtomicU64 = AtomicU64::new(0);
 static LAST_REVEAL_EXPLORER: AtomicU64 = AtomicU64::new(0);
+static LAST_NAVIGATE_SIBLING: AtomicU64 = AtomicU64::new(0);
 const SHELL_ACTION_GAP_MS: u64 = 500;
+const SIBLING_ACTION_GAP_MS: u64 = 120;
 
 /// Returns `true` if the action may proceed now, or `false` if still within cooldown.
 fn take_cooldown(slot: &AtomicU64, gap_ms: u64) -> bool {
@@ -496,6 +498,163 @@ fn reveal_explorer(req: ViewerPathRequest) -> bool {
             let mut cmd = Command::new(explorer);
             cmd.raw_arg(format!("/select,\"{text}\""));
             let _ = cmd.spawn();
+        })
+        .is_ok()
+}
+
+/// Windows Explorer-compatible natural case-insensitive filename comparison
+/// (`01_` < `2_` < `10_`, arbitrary-length digit runs without integer overflow,
+/// mathematically guaranteed strict total order).
+pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    fn next_token(s: &str) -> Option<(u8, &str, &str)> {
+        let first = s.chars().next()?;
+        if first.is_ascii_digit() {
+            let end = s
+                .bytes()
+                .position(|b| !b.is_ascii_digit())
+                .unwrap_or(s.len());
+            Some((1, &s[..end], &s[end..]))
+        } else {
+            let len = first.len_utf8();
+            let cat = if first < '0' { 0 } else { 2 };
+            Some((cat, &s[..len], &s[len..]))
+        }
+    }
+
+    let (mut ra, mut rb) = (a, b);
+    loop {
+        match (next_token(ra), next_token(rb)) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some((ca, ta, na)), Some((cb, tb, nb))) => {
+                if ca != cb {
+                    return ca.cmp(&cb);
+                }
+                let ord = if ca == 1 {
+                    let sa = ta.trim_start_matches('0');
+                    let sb = tb.trim_start_matches('0');
+                    sa.len()
+                        .cmp(&sb.len())
+                        .then_with(|| sa.cmp(sb))
+                        .then_with(|| tb.len().cmp(&ta.len()))
+                } else {
+                    let cha = ta.chars().next().unwrap();
+                    let chb = tb.chars().next().unwrap();
+                    cha.to_lowercase().cmp(chb.to_lowercase())
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                ra = na;
+                rb = nb;
+            }
+        }
+    }
+}
+
+fn is_clutter_name(name_lower: &str) -> bool {
+    matches!(name_lower, "desktop.ini" | "thumbs.db" | "$recycle.bin")
+}
+
+/// Finds the previous (`dir < 0`) or next (`dir >= 0`) visible sibling in `canonical`'s parent
+/// directory using Windows Explorer natural order, skipping hidden/system clutter and symlinks.
+pub(super) fn find_sibling(canonical: &Path, dir: i8) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
+
+    let parent = canonical.parent()?;
+    let cur_name_lower = canonical.file_name()?.to_string_lossy().to_lowercase();
+    let target_is_dir = std::fs::symlink_metadata(canonical).ok()?.is_dir();
+
+    let read_dir = std::fs::read_dir(parent).ok()?;
+    let mut entries: Vec<(String, String, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy().into_owned();
+        let name_lower = name.to_lowercase();
+        let is_current = name_lower == cur_name_lower;
+        if !is_current && is_clutter_name(&name_lower) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if !is_current && (ft.is_symlink() || ft.is_dir() != target_is_dir) {
+            continue;
+        }
+        if !is_current {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
+                continue;
+            }
+        }
+        entries.push((name, name_lower, entry.path()));
+    }
+    if entries.len() <= 1 {
+        return None;
+    }
+    entries.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+    let idx = entries.iter().position(|e| e.1 == cur_name_lower)?;
+    let len = entries.len();
+    for step in 1..len {
+        let cand_idx = if dir < 0 {
+            (idx + len - step) % len
+        } else {
+            (idx + step) % len
+        };
+        let cand = &entries[cand_idx].2;
+        if let Some(verified) = super::container::verify_plain_under(parent, cand, target_is_dir) {
+            return Some(verified);
+        }
+    }
+    None
+}
+
+/// Switches a verified Viewer window to the previous or next sibling file in its current
+/// folder on a background thread (preserving strict AppContainer anchor verification and
+/// updating `note_viewer_shown` + `GIVEN_BY_US` so repeated Prev/Next steps chain seamlessly).
+fn navigate_sibling(req: SiblingRequest) -> bool {
+    let path_req = ViewerPathRequest {
+        pid: req.pid,
+        hwnd: req.hwnd,
+        anchor: req.anchor,
+        path: req.path,
+    };
+    let Some(prepared) = prepare_shell_action(&path_req, false) else {
+        return false;
+    };
+    if !take_cooldown(&LAST_NAVIGATE_SIBLING, SIBLING_ACTION_GAP_MS) {
+        return true;
+    }
+    let hwnd_raw = req.hwnd;
+    let dir = req.dir;
+    std::thread::Builder::new()
+        .name("navigate-sibling".into())
+        .spawn(move || {
+            let pid = prepared.pid;
+            let is_contained = prepared.is_contained;
+            let Some(canonical) = verify_shell_action(prepared, false) else {
+                return;
+            };
+            let Some(next_path) = find_sibling(&canonical, dir) else {
+                return;
+            };
+            let target_hwnd = HWND(hwnd_raw as *mut _);
+            if win_instance::our_preview_pid(target_hwnd, Some(pid)).is_none() {
+                return;
+            }
+            let delivered = if is_contained {
+                super::container::deliver_to(pid, target_hwnd, How::Show, &next_path)
+            } else {
+                Delivered::Answered(win_instance::send_answer(target_hwnd, SHOW_PATH, Some(&next_path)))
+            };
+            if delivered == Delivered::Answered(win_instance::Answer::Yes) {
+                super::container::dismiss_asks(pid);
+                super::copy_out::note_shown(pid, &next_path);
+                note_viewer_shown(pid, &next_path);
+            }
         })
         .is_ok()
 }
@@ -869,9 +1028,10 @@ extern "system" fn pin_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             // Copy text from a Viewer in an AppContainer.
             Some(Request::CopyText(text)) => super::viewer::clipboard(hwnd, &text),
-            // Open file in default application or reveal in Explorer (verified caller/anchor, off the hook thread).
+            // Open file in default application, reveal in Explorer, or switch sibling file (verified caller/anchor, off the hook thread).
             Some(Request::OpenExternal(req)) => open_external(req),
             Some(Request::RevealExplorer(req)) => reveal_explorer(req),
+            Some(Request::NavigateSibling(req)) => navigate_sibling(req),
             // Open QView Settings & Layout Customizer window via worker's open_settings().
             Some(Request::OpenSettings) => {
                 post(Event::Tray(TrayCommand::OpenSettings));
@@ -1878,4 +2038,43 @@ unsafe fn known_path(id: &GUID) -> Option<PathBuf> {
     let path = p.to_string().ok();
     CoTaskMemFree(Some(p.0 as *const _));
     path.map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod sibling_tests {
+    use super::*;
+
+    #[test]
+    fn natural_sort_matches_explorer_numeric_order() {
+        let mut names = vec![
+            "10_ten.png",
+            "2_two.png",
+            "01_one.png",
+            "IMG_20.jpg",
+            "img_3.jpg",
+            "IMG_02.jpg",
+            "a.txt",
+            "B.txt",
+            "file-1.md",
+            "file1.md",
+            "file_a.md",
+        ];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            vec![
+                "01_one.png",
+                "2_two.png",
+                "10_ten.png",
+                "a.txt",
+                "B.txt",
+                "file-1.md",
+                "file1.md",
+                "file_a.md",
+                "IMG_02.jpg",
+                "img_3.jpg",
+                "IMG_20.jpg",
+            ]
+        );
+    }
 }

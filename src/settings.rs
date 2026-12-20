@@ -338,8 +338,10 @@ toc_visible = true
 toc_width = 208
 # Markdown: fold AI <think> / <UpdateVariable> blocks by default.
 md_filter_ai = true
-# DOCX: automatically request background clean Word exact print-page conversion.
+# DOCX/PPTX: automatically request background clean Office exact print-page conversion.
 docx_exact_mode = true
+# Media: pressing Space while viewing audio/video toggles play/pause instead of closing the Preview.
+media_space_pause = false
 # Toolbar buttons shown directly on the main bar (valid: toc, pin, open, context, clean, folder, copy, reload, theme).
 toolbar_outer = ["toc", "pin", "open", "context"]
 # Toolbar buttons placed inside the overflow menu.
@@ -557,6 +559,7 @@ pub struct UiSettings {
     pub toc_width: i32,
     pub md_filter_ai: bool,
     pub docx_exact_mode: bool,
+    pub media_space_pause: bool,
     pub toolbar_outer: Vec<String>,
     pub toolbar_overflow: Vec<String>,
 }
@@ -592,6 +595,7 @@ impl Default for UiSettings {
             toc_width: TOC_WIDTH_DEFAULT,
             md_filter_ai: true,
             docx_exact_mode: true,
+            media_space_pause: false,
             toolbar_outer: DEFAULT_TOOLBAR_OUTER.iter().map(|s| (*s).to_string()).collect(),
             toolbar_overflow: DEFAULT_TOOLBAR_OVERFLOW.iter().map(|s| (*s).to_string()).collect(),
         }
@@ -1202,6 +1206,15 @@ const FIELDS: &[Field] = &[
         write: |s, _| s.ui.docx_exact_mode.to_string(),
         read: |s, _, v| {
             s.ui.docx_exact_mode = want_bool(v)?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("media_space_pause"),
+        write: |s, _| s.ui.media_space_pause.to_string(),
+        read: |s, _, v| {
+            s.ui.media_space_pause = want_bool(v)?;
             Ok(())
         },
     },
@@ -1831,6 +1844,7 @@ pub fn ui_edits(ui: &UiSettings) -> Vec<Edit> {
         Edit::Set { section: "ui", key: "toc_width", value: clamped_width.to_string() },
         Edit::Set { section: "ui", key: "md_filter_ai", value: ui.md_filter_ai.to_string() },
         Edit::Set { section: "ui", key: "docx_exact_mode", value: ui.docx_exact_mode.to_string() },
+        Edit::Set { section: "ui", key: "media_space_pause", value: ui.media_space_pause.to_string() },
         Edit::Set { section: "ui", key: "toolbar_outer", value: write_list(&ui.toolbar_outer) },
         Edit::Set { section: "ui", key: "toolbar_overflow", value: write_list(&ui.toolbar_overflow) },
     ]
@@ -2167,6 +2181,7 @@ mod ui_tests {
             toc_width: 420,
             md_filter_ai: false,
             docx_exact_mode: false,
+            media_space_pause: true,
             toolbar_outer: vec!["toc".into(), "open".into()],
             toolbar_overflow: vec!["pin".into(), "theme".into()],
         };

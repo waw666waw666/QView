@@ -14,10 +14,11 @@ use std::path::{Path, PathBuf};
 use super::Event;
 use crate::handover::{
     parse_copy_out, parse_decoder_request, parse_file_request, parse_query_default_app, parse_save,
-    parse_viewer_path_request, parse_word_pdf_request, virustotal_url, CopyOutRequest, DecoderRequest, FileRequest,
-    ViewerPathRequest, WordPdfRequest, COPY_OUT, COPY_TEXT, FILE_REQUEST, LOOK_UP_HASH, OPEN_EXTERNAL, OPEN_SETTINGS,
-    PINNED, PIN_REFUSED, QUERY_DEFAULT_APP, RELOAD_SETTINGS, RETIRED, REVEAL_EXPLORER, SAVE_SETTING, SPAWN_DECODER,
-    UNPINNED, WORD_PDF_REQUEST,
+    parse_sibling_request, parse_viewer_path_request, parse_word_pdf_request, virustotal_url, CopyOutRequest,
+    DecoderRequest, FileRequest, SiblingRequest, ViewerPathRequest, WordPdfRequest, COPY_OUT, COPY_TEXT,
+    FILE_REQUEST, LOOK_UP_HASH, NAVIGATE_SIBLING, OPEN_EXTERNAL, OPEN_SETTINGS, PINNED, PIN_REFUSED,
+    QUERY_DEFAULT_APP, RELOAD_SETTINGS, RETIRED, REVEAL_EXPLORER, SAVE_SETTING, SPAWN_DECODER, UNPINNED,
+    WORD_PDF_REQUEST,
 };
 
 /// Which of the Helper's windows the message reached.
@@ -47,6 +48,8 @@ pub enum Request {
     OpenExternal(ViewerPathRequest),
     /// Open Windows Explorer and select a previewed file (verified caller + anchor).
     RevealExplorer(ViewerPathRequest),
+    /// Navigate to previous or next sibling file in the same folder (verified caller + anchor).
+    NavigateSibling(SiblingRequest),
     /// Open the QView settings and layout customizer window.
     OpenSettings,
     /// Query the friendly default application name for an extension and reply to `hwnd`.
@@ -80,6 +83,7 @@ pub fn read(window: Window, tag: usize, data: Option<&str>) -> Option<Request> {
             COPY_TEXT => data.filter(|t| !t.is_empty() && t.len() <= crate::documents::select::COPY_CAP).map(|t| Request::CopyText(t.to_string())),
             OPEN_EXTERNAL => parse_viewer_path_request(data?).map(Request::OpenExternal),
             REVEAL_EXPLORER => parse_viewer_path_request(data?).map(Request::RevealExplorer),
+            NAVIGATE_SIBLING => parse_sibling_request(data?).map(Request::NavigateSibling),
             OPEN_SETTINGS => Some(Request::OpenSettings),
             QUERY_DEFAULT_APP => parse_query_default_app(data?).map(|(hwnd, ext)| Request::QueryDefaultApp { hwnd, ext }),
             _ => None,
@@ -136,7 +140,7 @@ pub fn is_blocked_external_ext(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handover::{query_default_app, viewer_path_request, word_pdf_request};
+    use crate::handover::{query_default_app, sibling_request, viewer_path_request, word_pdf_request};
 
     #[test]
     fn open_external_and_reveal_explorer_require_structured_payload_and_window() {
@@ -249,6 +253,55 @@ mod tests {
             Some("abc|100|4|C:\\a.docx"),
         ] {
             assert!(read(Window::DecoderBroker, WORD_PDF_REQUEST, bad).is_none(), "WORD_PDF_REQUEST accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn navigate_sibling_only_on_helper_and_validates_payload() {
+        let local = Path::new(r"D:\Photos\01_cover.png");
+        let unc = Path::new(r"\\fileserver\share\slides\10_end.pptx");
+        let prev_msg = sibling_request(2468, 0x0010_0800, 0x1a4, -1, local);
+        let next_msg = sibling_request(2468, 0x0010_0800, 0, 1, unc);
+
+        assert!(matches!(
+            read(Window::Helper, NAVIGATE_SIBLING, Some(&prev_msg)),
+            Some(Request::NavigateSibling(req))
+                if req.pid == 2468 && req.hwnd == 0x0010_0800 && req.anchor == 0x1a4 && req.dir == -1 && req.path == local
+        ));
+        assert!(matches!(
+            read(Window::Helper, NAVIGATE_SIBLING, Some(&next_msg)),
+            Some(Request::NavigateSibling(req))
+                if req.pid == 2468 && req.hwnd == 0x0010_0800 && req.anchor == 0 && req.dir == 1 && req.path == unc
+        ));
+
+        // Must never be accepted on the decoder broker window.
+        assert!(read(Window::DecoderBroker, NAVIGATE_SIBLING, Some(&prev_msg)).is_none());
+        assert!(read(Window::DecoderBroker, NAVIGATE_SIBLING, Some(&next_msg)).is_none());
+
+        for bad in [
+            None,
+            Some(""),
+            Some(r"D:\Photos\01_cover.png"),
+            Some(r"0|100|4|1|C:\a.txt"),
+            Some(r"12|0|4|1|C:\a.txt"),
+            Some(r"12|100|-4|1|C:\a.txt"),
+            Some(r"12|100|6|1|C:\a.txt"),
+            Some(r"12|100|zz|1|C:\a.txt"),
+            Some(r"12|100|4|0|C:\a.txt"),
+            Some(r"12|100|4|2|C:\a.txt"),
+            Some(r"12|100|4|-2|C:\a.txt"),
+            Some(r"12|100|4|next|C:\a.txt"),
+            Some(r"12|100|4|1|relative\a.txt"),
+            Some(r"12|100|4|1|C:\"),
+            Some(r"12|100|4|1|\\.\pipe\qview"),
+            Some(r"12|100|4|1|\\?\C:\a.txt"),
+            Some("12|100|4|1|C:\\a\0b.txt"),
+            Some("12|100|4|1|--flag"),
+        ] {
+            assert!(
+                read(Window::Helper, NAVIGATE_SIBLING, bad).is_none(),
+                "NAVIGATE_SIBLING accepted {bad:?}"
+            );
         }
     }
 }

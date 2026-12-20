@@ -18,10 +18,16 @@ use std::{
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-use super::flow::{self, budget, labels, Block, Budget, Cell, FlowDocument, Flowed, Inline, Para, PictureSource, RunStyle, Table};
+use crate::host_frame::mix;
+
+use super::flow::{
+    self, budget, labels, Block, Budget, Cell, DiagramBlock, DiagramKind, FlowDocument, Flowed, Inline, Para,
+    PictureSource, RunStyle, Table,
+};
 use super::syntax::{self, Syntax};
 use super::{
     linked::{Check, Target},
+    math_render, mermaid_render,
     theme::{self, Palette},
     Align, Document, Family, Format, OpenContext,
 };
@@ -133,6 +139,7 @@ enum AiBlockKind {
 enum Segment<'a> {
     Markdown(&'a str),
     AiBlock { kind: AiBlockKind, content: &'a str },
+    DisplayMath(&'a str),
 }
 
 /// Parses a CommonMark fenced code opening (` ``` ` or `~~~` with 0..=3 leading spaces).
@@ -288,6 +295,31 @@ fn split_ai_segments(src: &str) -> Vec<Segment<'_>> {
             continue;
         }
 
+        // Fence-like multi-line display math (`$$\n...\n$$`) outside code fences and AI tags.
+        if active_ai.is_none() && line.trim() == "$$" {
+            let mut scan = line_end;
+            let mut found_close = None;
+            while scan < src.len() {
+                let next_end = memchr::memchr(b'\n', &src.as_bytes()[scan..]).map_or(src.len(), |i| scan + i + 1);
+                let next_line = src[scan..next_end].trim_end_matches(['\r', '\n']);
+                if next_line.trim() == "$$" {
+                    found_close = Some((scan, next_end));
+                    break;
+                }
+                scan = next_end;
+            }
+            if let Some((close_start, close_end)) = found_close {
+                let before = &src[md_start..pos];
+                if !before.trim().is_empty() {
+                    out.push(Segment::Markdown(before));
+                }
+                out.push(Segment::DisplayMath(&src[line_end..close_start]));
+                pos = close_end;
+                md_start = close_end;
+                continue;
+            }
+        }
+
         let b = line.as_bytes();
         let mut c = 0usize;
         while c < b.len() {
@@ -409,7 +441,7 @@ pub fn parse_with_budget(
     budget: Budget,
     show_all: bool,
 ) -> Flowed {
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
     let mut b = Builder {
         checks: Some(links.clone()),
         pal: *pal,
@@ -430,6 +462,18 @@ pub fn parse_with_budget(
                     b.event(ev);
                 }
                 b.flush();
+            }
+            Segment::DisplayMath(math) => {
+                b.flush();
+                let raw = b.budget.text(math.trim()).to_string();
+                if !raw.is_empty() {
+                    b.blocks().push(Block::Diagram(DiagramBlock {
+                        kind: DiagramKind::Math,
+                        title: "LaTeX 公式".to_string(),
+                        raw,
+                        show_source: false,
+                    }));
+                }
             }
             Segment::AiBlock { kind, content } => {
                 b.flush();
@@ -695,7 +739,7 @@ impl Builder {
         if let Some((_, alt)) = self.image.as_mut() {
             match ev {
                 Event::End(TagEnd::Image) => self.end_image(),
-                Event::Text(t) | Event::Code(t) => alt.push_str(&t),
+                Event::Text(t) | Event::Code(t) | Event::InlineMath(t) | Event::DisplayMath(t) => alt.push_str(&t),
                 _ => {}
             }
             return;
@@ -722,7 +766,40 @@ impl Builder {
                 };
                 self.text(&t, style);
             }
-            Event::InlineMath(t) | Event::DisplayMath(t) => self.text(&t, self.run()),
+            Event::InlineMath(t) => {
+                let formatted = math_render::format_inline_latex(&t);
+                if !formatted.is_empty() {
+                    let ui = flow::ui_for(&self.pal);
+                    let tint = mix(self.pal.paper, ui.accent, if self.pal.dark { 0.14 } else { 0.06 });
+                    let style = RunStyle {
+                        family: Some(Family::Serif),
+                        italic: Some(true),
+                        bg: Some(tint),
+                        ..self.run()
+                    };
+                    self.text(&formatted, style);
+                }
+            }
+            Event::DisplayMath(t) => {
+                if self.heading.is_some() {
+                    let formatted = math_render::format_inline_latex(&t);
+                    if !formatted.is_empty() {
+                        let style = RunStyle { family: Some(Family::Serif), italic: Some(true), ..self.run() };
+                        self.text(&formatted, style);
+                    }
+                } else {
+                    let raw = self.budget.text(t.trim()).to_string();
+                    if !raw.is_empty() {
+                        self.flush();
+                        self.blocks().push(Block::Diagram(DiagramBlock {
+                            kind: DiagramKind::Math,
+                            title: "LaTeX 公式".to_string(),
+                            raw,
+                            show_source: false,
+                        }));
+                    }
+                }
+            }
             Event::Html(h) | Event::InlineHtml(h) => self.html(&h),
             Event::FootnoteReference(r) => self.text(&format!("[{r}]"), self.run()),
             Event::SoftBreak => self.text(" ", self.run()),
@@ -910,8 +987,19 @@ impl Builder {
     /// A code block: syntax-coloured card with header language tag and copy button.
     fn end_code(&mut self) {
         let (lang, code) = self.code.take().unwrap_or_default();
-        let syntax = syntax_for_lang(&lang);
         let raw = code.trim_end_matches('\n').to_string();
+        if lang.eq_ignore_ascii_case("mermaid") && !raw.trim().is_empty() {
+            let raw = self.budget.text(&raw).to_string();
+            let title = mermaid_render::detect_title(&raw).to_string();
+            self.blocks().push(Block::Diagram(DiagramBlock {
+                kind: DiagramKind::Mermaid,
+                title,
+                raw,
+                show_source: false,
+            }));
+            return;
+        }
+        let syntax = syntax_for_lang(&lang);
         let mut lines = Vec::new();
         let mut state = syntax::State::Text;
         for raw_line in raw.split('\n') {
@@ -1367,6 +1455,78 @@ mod tests {
         doc.set_search_highlight("已完成", Some(0));
         let hf = doc.view(&vp, &FixedMeasure);
         assert!(hf.items.iter().any(|i| matches!(i, Item::Fill { color, .. } if *color == crate::documents::Color::hex(0xFFBF47))));
+    }
+
+    #[test]
+    fn mermaid_fences_and_latex_math_emit_diagram_blocks_and_formatted_inline_spans() {
+        let md = "\
+# 数学与图表
+
+行内公式 $\\alpha + \\beta \\le \\gamma$，普通价格 $50 与 $100 保持原样。
+
+$$E = mc^2$$
+
+$$
+x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}
+$$
+
+```Mermaid
+flowchart TD
+    A[输入] --> B{校验}
+    B -->|通过| C[输出]
+```
+
+```text
+$$not_math$$
+```
+";
+        let pal = Palette::LIGHT;
+        let flowed = parse_with(md, &dummy_check(), &pal, true);
+
+        // Verify Diagram blocks (2 Math + 1 Mermaid) and 1 literal CodeBox.
+        let diagrams: Vec<_> = flowed
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Diagram(d) => Some((d.kind, d.title.as_str(), d.raw.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(diagrams.len(), 3, "expected 2 math + 1 mermaid diagrams: {diagrams:?}");
+        assert_eq!(diagrams[0].0, DiagramKind::Math);
+        assert_eq!(diagrams[0].2, "E = mc^2");
+        assert_eq!(diagrams[1].0, DiagramKind::Math);
+        assert!(diagrams[1].2.contains(r"\frac{-b"));
+        assert_eq!(diagrams[2].0, DiagramKind::Mermaid);
+        assert_eq!(diagrams[2].1, "Mermaid 流程图");
+
+        // Code block containing `$$not_math$$` stays a literal CodeBox.
+        let code_raws: Vec<_> = flowed
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::CodeBox { raw, .. } => Some(raw.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(code_raws, vec!["$$not_math$$"]);
+
+        // Rendered frame contains formatted inline math in italic Serif, currency untouched,
+        // display formula fraction bar, and Mermaid node labels + controls.
+        let mut doc = doc_from(md, true);
+        let vp = Viewport::new(900, 2000);
+        let f = doc.view(&vp, &FixedMeasure);
+        let all = f.texts().join(" ");
+        assert!(all.contains("α + β ≤ γ"), "inline math formatted: {all}");
+        assert!(all.contains("$50") && all.contains("$100"), "currency untouched: {all}");
+        assert!(all.contains("Mermaid 流程图") && all.contains("源码") && all.contains("校验"), "{all}");
+        assert!(
+            f.items.iter().any(|i| matches!(
+                i,
+                Item::Text { text, style, .. } if text.contains("α + β ≤ γ") && style.italic && style.family == Family::Serif
+            )),
+            "inline math must render in italic serif"
+        );
     }
 }
 

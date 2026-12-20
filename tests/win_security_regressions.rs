@@ -598,4 +598,115 @@ fn file_card_force_text_eligibility_and_size_unit_formatting() {
     let crash_doc = file_card::couldnt_preview(&small);
     assert_eq!(crash_doc.kind(), "file-card");
     assert!(!crash_doc.force_text_available());
+    assert!(small_doc.force_hex_available());
+    assert!(!empty_doc.force_hex_available());
+}
+
+#[test]
+fn markdown_latex_math_and_mermaid_diagrams_render_cleanly() {
+    let dir = TempDir::new("reg-md-math-mermaid");
+    let md = "# 技术文档实测\n\n行内公式 $\\alpha + \\beta = \\gamma$ 以及价格 $50 到 $100。\n\n$$\n\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n$$\n\n```mermaid\nflowchart TD\n  A[开始] -->|验证| B{通过?}\n  B -->|是| C((完成))\n  B -->|否| A\n```\n";
+    let p = dir.join("math_mermaid.md");
+    std::fs::write(&p, md.as_bytes()).unwrap();
+
+    let mut doc = documents::open(&p, &OpenContext::default());
+    assert_eq!(doc.kind(), "markdown");
+    let vp = Viewport::new(900, 1200);
+    let f = doc.view(&vp, &FixedMeasure);
+    let texts = f.texts().join(" ");
+    assert!(texts.contains("α + β = γ"), "inline LaTeX should format cleanly: {texts}");
+    assert!(texts.contains("$50"), "currency must not be parsed as math: {texts}");
+    assert!(texts.contains("Mermaid 流程图"), "Mermaid header should render: {texts}");
+    assert!(texts.contains("开始") && texts.contains("完成"), "Mermaid node labels should render: {texts}");
+    assert!(f.items.iter().any(|i| matches!(i, Item::Shape { .. })), "LaTeX/Mermaid must emit native vector shapes");
+
+    let hits = doc.search("验证", &vp, &FixedMeasure);
+    assert!(!hits.is_empty(), "Ctrl+F search should match Mermaid edge labels");
+}
+
+#[test]
+fn html_dual_mode_renders_outline_links_and_toggles_to_source() {
+    let dir = TempDir::new("reg-html-dual");
+    let html = "<!doctype html><html><head><title>Hidden Title</title><style>body{color:#111}</style></head><body><h1>网页大纲标题</h1><p>访问 <a href=\"https://example.com\">示例链接</a> 并测试中文检索。</p></body></html>";
+    let p = dir.join("sample.html");
+    std::fs::write(&p, html.as_bytes()).unwrap();
+
+    let mut doc = documents::open(&p, &OpenContext::default());
+    assert_eq!(doc.kind(), "html");
+    assert_eq!(doc.html_rendered_mode(), Some(true));
+    let vp = Viewport::new(800, 600);
+    let rf = doc.view(&vp, &FixedMeasure);
+    let rtxt = rf.texts().join(" ");
+    assert!(rtxt.contains("网页大纲标题") && rtxt.contains("示例链接"), "{rtxt}");
+    assert!(!rtxt.contains("Hidden Title") && !rtxt.contains("body{color"), "title/style must stay hidden: {rtxt}");
+    assert_eq!(doc.outline().len(), 1);
+    assert_eq!(doc.outline()[0].title, "网页大纲标题");
+    assert!(!doc.search("中文检索", &vp, &FixedMeasure).is_empty());
+
+    assert!(doc.toggle_html_mode());
+    assert_eq!(doc.html_rendered_mode(), Some(false));
+    let sf = doc.view(&vp, &FixedMeasure);
+    let stxt = sf.texts().join(" ");
+    assert!(stxt.contains("<title>Hidden Title</title>") || stxt.contains("<!doctype html>"), "source mode should show raw HTML: {stxt}");
+}
+
+#[test]
+fn hex_viewer_virtualizes_large_binary_and_supports_dual_search() {
+    let dir = TempDir::new("reg-hex");
+    let p = dir.join("sample.bin");
+    let mut blob = vec![0u8; 4096];
+    blob[0..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    blob[256..264].copy_from_slice(b"QViewHex");
+    std::fs::write(&p, &blob).unwrap();
+
+    let mut doc = documents::open_as_hex(&p, &OpenContext::default());
+    assert_eq!(doc.kind(), "hex");
+    assert_eq!(doc.encoding_label(), Some("HEX"));
+    let vp = Viewport::new(900, 400);
+    let f = doc.view(&vp, &FixedMeasure);
+    let joined = f.texts().join(" ");
+    assert!(
+        joined.contains("00000000")
+            && joined.contains("89 50 4E 47")
+            && joined.contains("PNG")
+            && joined.contains("QViewHex")
+            && joined.contains("偏移地址"),
+        "{joined}"
+    );
+
+    let hex_hits = doc.search("89 50 4E 47", &vp, &FixedMeasure);
+    assert_eq!(hex_hits.len(), 1);
+    assert_eq!(hex_hits[0].label.as_deref(), Some("偏移 0x00000000"));
+
+    let ascii_hits = doc.search("qviewhex", &vp, &FixedMeasure);
+    assert_eq!(ascii_hits.len(), 1);
+    assert_eq!(ascii_hits[0].label.as_deref(), Some("偏移 0x00000100"));
+}
+
+#[test]
+fn sibling_navigation_ipc_and_settings_media_space_pause_round_trip() {
+    use qlite::{handover, helper::intake};
+    let encoded = handover::sibling_request(1234, 0x2000, 0x40, 1, Path::new(r"D:\Docs\a.md"));
+    let parsed = handover::parse_sibling_request(&encoded).expect("valid sibling request");
+    assert_eq!(parsed.pid, 1234);
+    assert_eq!(parsed.hwnd, 0x2000);
+    assert_eq!(parsed.anchor, 0x40);
+    assert_eq!(parsed.dir, 1);
+    assert_eq!(parsed.path, Path::new(r"D:\Docs\a.md"));
+
+    assert!(matches!(
+        intake::read(intake::Window::Helper, handover::NAVIGATE_SIBLING, Some(&encoded)),
+        Some(Request::NavigateSibling(_))
+    ));
+    assert!(intake::read(intake::Window::DecoderBroker, handover::NAVIGATE_SIBLING, Some(&encoded)).is_none());
+    assert!(handover::parse_sibling_request(r"1234|8192|40|2|D:\Docs\a.md").is_none());
+
+    let loaded = qlite::settings::Settings::parse(qlite::settings::DEFAULT_FILE);
+    assert!(!loaded.settings.ui.media_space_pause);
+    let mut ui = loaded.settings.ui.clone();
+    ui.media_space_pause = true;
+    let updated = qlite::settings::apply_edits(qlite::settings::DEFAULT_FILE, &qlite::settings::ui_edits(&ui));
+    let reparsed = qlite::settings::Settings::parse(&updated);
+    assert!(reparsed.problems.is_empty(), "{:?}", reparsed.problems);
+    assert!(reparsed.settings.ui.media_space_pause);
 }

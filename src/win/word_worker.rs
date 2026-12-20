@@ -1,8 +1,10 @@
-//! Background clean Word-to-PDF conversion worker (`--word-worker`).
+//! Background clean Office-to-PDF conversion worker (`--word-worker`).
 //!
 //! Runs outside the Viewer's AppContainer sandbox as a short-lived child of the Helper.
+//! Handles both Word (`docx`/`docm`/`dotx`/`dotm`) and PowerPoint
+//! (`pptx`/`pptm`/`ppsx`/`ppsm`/`potx`/`potm`) exact print-page exports.
 //! Communicates over UTF-8 stdin/stdout lines:
-//! - Request: `<docx_path>\n`
+//! - Request: `<office_path>\n`
 //! - Reply:   `OK|<pdf_path>\n` or `ERR|<reason>\n`
 //!
 //! Design goals:
@@ -10,22 +12,29 @@
 //!   even spawning this worker.
 //! - Cache lives in `%LOCALAPPDATA%\QView\word-pdf-cache`, keyed by a 128-bit FNV-1a hash of
 //!   `(lowercased_canonical_path, file_size, modified_unix_nanos)`, bounded to 200 MB via LRU.
-//! - Anti-bloat launch: locates `WINWORD.EXE` and spawns a single isolated hidden instance with
-//!   `/Automation /Embedding /q /n /a` inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Win32 Job
-//!   Object, then binds deterministically to that exact child PID via `WaitForInputIdle` +
-//!   `AccessibleObjectFromWindow(OBJID_NATIVEOM)` so add-ins and `Normal.dotm` never load and no
+//! - Anti-bloat launch for Word: locates `WINWORD.EXE` and spawns a single isolated hidden
+//!   instance with `/Automation /Embedding /q /n /a` inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+//!   Win32 Job Object, then binds deterministically to that exact child PID via `WaitForInputIdle`
+//!   + `AccessibleObjectFromWindow(OBJID_NATIVEOM)` so add-ins and `Normal.dotm` never load and no
 //!   duplicate or zombie `WINWORD.EXE` can spawn or survive.
+//! - Clean windowless automation for PowerPoint: checks whether a user `POWERPNT.EXE` is already
+//!   running before connecting to `PowerPoint.Application`, opens copied decks with
+//!   `ReadOnly = msoTrue, Untitled = msoFalse, WithWindow = msoFalse` (zero visible window, zero
+//!   focus steal), exports via `Presentation.SaveAs(out_pdf, ppSaveAsPDF)`, always closes the
+//!   presentation via RAII guard, and calls `Application.Quit()` on idle/drop only when we started
+//!   the instance and no user presentation is open.
 //! - Registers a COM `IMessageFilter` on the STA thread and pumps Win32/COM messages via
 //!   `MsgWaitForMultipleObjects` so transient `RPC_E_CALL_REJECTED` calls retry automatically.
-//! - Validates an explicit Word OpenXML allowlist (`docx`/`docm`/`dotx`/`dotm`) and rejects
-//!   reparse points/symlinks before copying each source file to `_tmp`.
-//! - Auto-exits cleanly after 5 minutes of idle (calling `Word.Quit(0)` and dropping the job).
+//! - Validates an explicit Office OpenXML allowlist (`docx`/`docm`/`dotx`/`dotm` and
+//!   `pptx`/`pptm`/`ppsx`/`ppsm`/`potx`/`potm`) and rejects reparse points/symlinks before
+//!   copying each source file to `_tmp`.
+//! - Auto-exits cleanly after 5 minutes of idle (shutting down owned Office sessions).
 
 use std::{
     collections::VecDeque,
     ffi::{c_void, OsStr},
     fs,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     mem::ManuallyDrop,
     os::windows::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
@@ -53,6 +62,10 @@ use windows::{
                 DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO, INTERFACEINFO,
                 PENDINGMSG_WAITDEFPROCESS, SERVERCALL_ISHANDLED, SERVERCALL_RETRYLATER,
             },
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+                TH32CS_SNAPPROCESS,
+            },
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
                 SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -67,10 +80,11 @@ use windows::{
                 HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_EXPAND_SZ,
                 REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
             },
+            RemoteDesktop::ProcessIdToSessionId,
             Threading::{
-                CreateEventW, CreateProcessW, ResumeThread, SetEvent, TerminateProcess,
-                WaitForInputIdle, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-                PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
+                CreateEventW, CreateProcessW, GetCurrentProcessId, ResumeThread, SetEvent,
+                TerminateProcess, WaitForInputIdle, WaitForSingleObject, CREATE_NO_WINDOW,
+                CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
             },
             Variant::{VT_DISPATCH, VT_ERROR, VT_UNKNOWN},
         },
@@ -123,6 +137,16 @@ const WD_DO_NOT_SAVE_CHANGES: i32 = 0;
 const WD_ALERTS_NONE: i32 = 0;
 /// Office `MsoAutomationSecurity::msoAutomationSecurityForceDisable`.
 const MSO_AUTOMATION_SECURITY_FORCE_DISABLE: i32 = 3;
+/// Office `MsoTriState::msoTrue`.
+const MSO_TRUE: i32 = -1;
+/// Office `MsoTriState::msoFalse`.
+const MSO_FALSE: i32 = 0;
+/// PowerPoint `PpAlertLevel::ppAlertsNone`.
+const PP_ALERTS_NONE: i32 = 1;
+/// PowerPoint `PpSaveAsFileType::ppSaveAsPDF`.
+const PP_SAVE_AS_PDF: i32 = 32;
+/// OLE2 compound document header (encrypted OOXML files are wrapped in OLE2).
+const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
 /// Sequence number for unique temp file names within this process.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -362,8 +386,9 @@ fn wait_and_pump_until(handles: &[HANDLE], deadline: Instant) {
     }
 }
 
-/// Entry point for `Role::WordWorker`. Reads UTF-8 `.docx` paths from stdin (one per line),
-/// replies `OK|<pdf_path>` or `ERR|<reason>` on stdout, and exits cleanly after 5 minutes idle.
+/// Entry point for `Role::WordWorker`. Reads UTF-8 Office (`.docx`/`.pptx`...) paths from
+/// stdin (one per line), replies `OK|<pdf_path>` or `ERR|<reason>` on stdout, and exits cleanly
+/// after 5 minutes idle.
 pub fn run() {
     let _com = ComApartment::init();
     if let Some(dir) = cache_dir() {
@@ -419,7 +444,7 @@ pub fn run() {
         return;
     }
 
-    let mut engine: Option<WordEngine> = None;
+    let mut engines = OfficeEngines::default();
     let mut idle_deadline = Instant::now() + IDLE_TIMEOUT;
     let wake_handles = [shared.1.raw()];
 
@@ -437,7 +462,7 @@ pub fn run() {
 
         match next {
             Some(Some(req)) => {
-                let reply = match handle_request(Path::new(&req), &mut engine) {
+                let reply = match handle_request(Path::new(&req), &mut engines) {
                     Ok(pdf) => format!("OK|{}", pdf.display()),
                     Err(reason) => format!("ERR|{}", sanitize_line(&reason)),
                 };
@@ -474,32 +499,67 @@ pub fn run() {
         }
     }
 
-    if let Some(mut eng) = engine.take() {
-        eng.shutdown();
-    }
+    engines.shutdown();
 }
 
 fn sanitize_line(s: &str) -> String {
     s.replace(['\r', '\n'], " ").trim().to_string()
 }
 
-/// Returns the normalized lowercase extension if `path` matches the explicit Word OpenXML
-/// allowlist (`docx`, `docm`, `dotx`, `dotm`, case-insensitive) without NTFS ADS suffixes.
-fn validated_word_extension(path: &Path) -> Option<&'static str> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OfficeApp {
+    Word,
+    PowerPoint,
+}
+
+#[derive(Default)]
+struct OfficeEngines {
+    word: Option<WordEngine>,
+    powerpoint: Option<PowerPointSession>,
+}
+
+impl OfficeEngines {
+    fn shutdown(&mut self) {
+        if let Some(mut word) = self.word.take() {
+            word.shutdown();
+        }
+        if let Some(mut ppt) = self.powerpoint.take() {
+            ppt.shutdown();
+        }
+    }
+}
+
+/// Returns the Office host and normalized lowercase extension if `path` matches the explicit
+/// Office OpenXML allowlist (`docx`/`docm`/`dotx`/`dotm` for Word,
+/// `pptx`/`pptm`/`ppsx`/`ppsm`/`potx`/`potm` for PowerPoint, case-insensitive) without NTFS
+/// ADS suffixes.
+fn validated_office_extension(path: &Path) -> Option<(OfficeApp, &'static str)> {
     let file_name = path.file_name()?;
-    // Reject NTFS Alternate Data Streams (e.g. `evil.txt:fake.docx`).
+    // Reject NTFS Alternate Data Streams (e.g. `evil.txt:fake.docx` or `evil.txt:fake.pptx`).
     if file_name.encode_wide().any(|u| u == b':' as u16) {
         return None;
     }
     let ext = path.extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("docx") {
-        Some("docx")
+        Some((OfficeApp::Word, "docx"))
     } else if ext.eq_ignore_ascii_case("docm") {
-        Some("docm")
+        Some((OfficeApp::Word, "docm"))
     } else if ext.eq_ignore_ascii_case("dotx") {
-        Some("dotx")
+        Some((OfficeApp::Word, "dotx"))
     } else if ext.eq_ignore_ascii_case("dotm") {
-        Some("dotm")
+        Some((OfficeApp::Word, "dotm"))
+    } else if ext.eq_ignore_ascii_case("pptx") {
+        Some((OfficeApp::PowerPoint, "pptx"))
+    } else if ext.eq_ignore_ascii_case("pptm") {
+        Some((OfficeApp::PowerPoint, "pptm"))
+    } else if ext.eq_ignore_ascii_case("ppsx") {
+        Some((OfficeApp::PowerPoint, "ppsx"))
+    } else if ext.eq_ignore_ascii_case("ppsm") {
+        Some((OfficeApp::PowerPoint, "ppsm"))
+    } else if ext.eq_ignore_ascii_case("potx") {
+        Some((OfficeApp::PowerPoint, "potx"))
+    } else if ext.eq_ignore_ascii_case("potm") {
+        Some((OfficeApp::PowerPoint, "potm"))
     } else {
         None
     }
@@ -509,15 +569,18 @@ fn has_reparse_point_attr(attrs: u32) -> bool {
     (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
 }
 
-/// Defense-in-depth input validation before copying to `_tmp` or invoking Word COM:
-/// enforces the extension allowlist (`docx`/`docm`/`dotx`/`dotm`) and rejects reparse points /
-/// symlinks and non-regular files.
-fn validate_input_file(path: &Path) -> Result<&'static str, String> {
+/// Defense-in-depth input validation before copying to `_tmp` or invoking Office COM:
+/// enforces the extension allowlist (`docx`/`docm`/`dotx`/`dotm` and
+/// `pptx`/`pptm`/`ppsx`/`ppsm`/`potx`/`potm`) and rejects reparse points / symlinks and
+/// non-regular files.
+fn validate_input_file(path: &Path) -> Result<(OfficeApp, &'static str), String> {
     if path.as_os_str().encode_wide().any(|u| u == 0) {
         return Err("无效的文件路径".to_string());
     }
-    let ext = validated_word_extension(path)
-        .ok_or_else(|| "不支持的 Word 文件类型（仅允许 docx/docm/dotx/dotm）".to_string())?;
+    let validated = validated_office_extension(path).ok_or_else(|| {
+        "不支持的 Office 文件类型（仅允许 docx/docm/dotx/dotm/pptx/pptm/ppsx/ppsm/potx/potm）"
+            .to_string()
+    })?;
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
@@ -535,16 +598,16 @@ fn validate_input_file(path: &Path) -> Result<&'static str, String> {
     if !meta.is_file() {
         return Err("源文件不存在或不可读取".to_string());
     }
-    Ok(ext)
+    Ok(validated)
 }
 
-fn handle_request(docx_path: &Path, engine: &mut Option<WordEngine>) -> Result<PathBuf, String> {
-    let ext = validate_input_file(docx_path)?;
+fn handle_request(src_path: &Path, engines: &mut OfficeEngines) -> Result<PathBuf, String> {
+    let (app, ext) = validate_input_file(src_path)?;
 
     let dir = cache_dir().ok_or_else(|| "无法定位本地缓存目录".to_string())?;
     fs::create_dir_all(&dir).map_err(|e| format!("无法创建缓存目录: {e}"))?;
 
-    let key = cache_key(docx_path).ok_or_else(|| "无法读取源文件元数据".to_string())?;
+    let key = cache_key(src_path).ok_or_else(|| "无法读取源文件元数据".to_string())?;
     let final_pdf = dir.join(format!("{key}.pdf"));
     if let Ok(meta) = fs::metadata(&final_pdf) {
         if meta.is_file() && meta.len() >= MIN_PDF_BYTES {
@@ -560,13 +623,18 @@ fn handle_request(docx_path: &Path, engine: &mut Option<WordEngine>) -> Result<P
     let pid = std::process::id();
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp_in = tmp_dir.join(format!("in_{pid}_{seq}.{ext}"));
-    fs::copy(docx_path, &temp_in).map_err(|e| format!("复制文档副本失败: {e}"))?;
+    fs::copy(src_path, &temp_in).map_err(|e| format!("复制文档副本失败: {e}"))?;
     let _in_guard = TempFileGuard::new(temp_in.clone());
 
     let tmp_pdf = dir.join(format!("{key}.{pid}.{seq}.tmp.pdf"));
     let mut pdf_guard = TempFileGuard::new(tmp_pdf.clone());
 
-    convert_with_retry(engine, &temp_in, &tmp_pdf)?;
+    match app {
+        OfficeApp::Word => convert_with_retry(&mut engines.word, &temp_in, &tmp_pdf)?,
+        OfficeApp::PowerPoint => {
+            convert_ppt_with_retry(&mut engines.powerpoint, &temp_in, &tmp_pdf)?;
+        }
+    }
 
     // Atomic rename into final cache slot so partial files never poison the cache.
     if let Err(err) = fs::rename(&tmp_pdf, &final_pdf) {
@@ -582,6 +650,51 @@ fn handle_request(docx_path: &Path, engine: &mut Option<WordEngine>) -> Result<P
 
     evict_cache_lru(&dir, &final_pdf, MAX_CACHE_BYTES);
     Ok(final_pdf)
+}
+
+fn starts_with_ole2_magic(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).is_ok() && head == OLE2_MAGIC
+}
+
+fn convert_ppt_with_retry(
+    session: &mut Option<PowerPointSession>,
+    temp_in: &Path,
+    tmp_pdf: &Path,
+) -> Result<(), String> {
+    if starts_with_ole2_magic(temp_in) {
+        return Err("暂不支持转换受密码保护的 PowerPoint 文档".to_string());
+    }
+    for attempt in 0..2 {
+        if let Some(sess) = session.as_ref() {
+            if !sess.is_alive() {
+                if let Some(mut dead) = session.take() {
+                    dead.shutdown();
+                }
+            }
+        }
+        if session.is_none() {
+            *session = Some(PowerPointSession::start()?);
+        }
+        let res = session.as_ref().expect("initialized above").convert(temp_in, tmp_pdf);
+        match res {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                // On first failure, recycle the session in case PowerPoint disconnected.
+                let _ = fs::remove_file(tmp_pdf);
+                if let Some(mut dead) = session.take() {
+                    dead.shutdown();
+                }
+                if attempt == 1 {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Err("PowerPoint 转换失败".to_string())
 }
 
 fn convert_with_retry(
@@ -1025,6 +1138,227 @@ impl Drop for WordEngine {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Clean windowless PowerPoint COM automation session (zero visible window, zero focus steal).
+
+struct PowerPointSession {
+    app: Option<IDispatch>,
+    /// True only when no user `POWERPNT.EXE` was running in this session before we connected,
+    /// so idle/drop may call `Quit()` without ever touching a user's open PowerPoint.
+    owned_by_us: bool,
+}
+
+impl PowerPointSession {
+    fn start() -> Result<Self, String> {
+        let clsid = unsafe { CLSIDFromProgID(w!("PowerPoint.Application")) }
+            .map_err(|_| "未检测到 Microsoft PowerPoint 组件".to_string())?;
+
+        // Check whether a user POWERPNT.EXE is ALREADY running before connecting so we never
+        // quit or disrupt an interactive PowerPoint session on idle or worker shutdown.
+        let already_running = is_process_running("POWERPNT.EXE")
+            || unsafe {
+                let mut existing: Option<IUnknown> = None;
+                GetActiveObject(&clsid, None, &mut existing).is_ok()
+            };
+
+        let app = if already_running {
+            match try_get_active_object(&clsid) {
+                Some(disp) => disp,
+                None => unsafe {
+                    CoCreateInstance::<_, IDispatch>(&clsid, None, CLSCTX_LOCAL_SERVER)
+                }
+                .map_err(|e| format!("连接 PowerPoint 自动化服务失败: {e}"))?,
+            }
+        } else {
+            unsafe { CoCreateInstance::<_, IDispatch>(&clsid, None, CLSCTX_LOCAL_SERVER) }
+                .map_err(|e| format!("启动 PowerPoint 自动化服务失败: {e}"))?
+        };
+
+        let owned_by_us = !already_running;
+        if owned_by_us {
+            // PowerPoint starts hidden under COM automation and rejects `Visible = msoFalse`
+            // with an error; opening with `WithWindow = msoFalse` keeps it completely invisible.
+            let _ = disp_put(&app, "DisplayAlerts", VARIANT::from(PP_ALERTS_NONE));
+            let _ = disp_put(
+                &app,
+                "AutomationSecurity",
+                VARIANT::from(MSO_AUTOMATION_SECURITY_FORCE_DISABLE),
+            );
+        }
+
+        Ok(PowerPointSession { app: Some(app), owned_by_us })
+    }
+
+    fn is_alive(&self) -> bool {
+        self.app.is_some() && is_process_running("POWERPNT.EXE")
+    }
+
+    fn convert(&self, temp_in: &Path, out_tmp_pdf: &Path) -> Result<(), String> {
+        let app = self.app.as_ref().ok_or_else(|| "PowerPoint 会话未就绪".to_string())?;
+
+        struct PptAppStateGuard<'a> {
+            app: &'a IDispatch,
+            restore_security: Option<VARIANT>,
+            restore_alerts: Option<VARIANT>,
+        }
+        impl Drop for PptAppStateGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(prev) = self.restore_security.take() {
+                    let _ = disp_put(self.app, "AutomationSecurity", prev);
+                }
+                if let Some(prev) = self.restore_alerts.take() {
+                    let _ = disp_put(self.app, "DisplayAlerts", prev);
+                }
+            }
+        }
+
+        // Disable macros and alert popups during conversion; if sharing a user's PowerPoint,
+        // restore their prior settings unconditionally on scope exit.
+        let _state_guard = if self.owned_by_us {
+            PptAppStateGuard { app, restore_security: None, restore_alerts: None }
+        } else {
+            let restore_security = disp_get(app, "AutomationSecurity").ok();
+            let restore_alerts = disp_get(app, "DisplayAlerts").ok();
+            let _ = disp_put(
+                app,
+                "AutomationSecurity",
+                VARIANT::from(MSO_AUTOMATION_SECURITY_FORCE_DISABLE),
+            );
+            let _ = disp_put(app, "DisplayAlerts", VARIANT::from(PP_ALERTS_NONE));
+            PptAppStateGuard { app, restore_security, restore_alerts }
+        };
+
+        let pres_coll_var = disp_get(app, "Presentations")?;
+        let pres_coll = unsafe { variant_to_dispatch(&pres_coll_var)? };
+
+        let in_str = temp_in.to_string_lossy();
+        let out_str = out_tmp_pdf.to_string_lossy();
+
+        // Presentations.Open(FileName, ReadOnly = msoTrue (-1), Untitled = msoFalse (0),
+        //   WithWindow = msoFalse (0)) — opens completely invisibly with zero focus steal.
+        let open_args = [
+            VARIANT::from(in_str.as_ref()),
+            VARIANT::from(MSO_TRUE),
+            VARIANT::from(MSO_FALSE),
+            VARIANT::from(MSO_FALSE),
+        ];
+        let pres_var = disp_call(pres_coll, "Open", &open_args)?;
+        let pres = unsafe { variant_to_dispatch(&pres_var)? };
+
+        struct PresCloseGuard(IDispatch);
+        impl Drop for PresCloseGuard {
+            fn drop(&mut self) {
+                let _ = disp_put(&self.0, "Saved", VARIANT::from(MSO_TRUE));
+                let _ = disp_call(self.0.clone(), "Close", &[]);
+            }
+        }
+        let guard = PresCloseGuard(pres);
+
+        // Presentation.SaveAs(FileName, FileFormat = ppSaveAsPDF (32))
+        let save_args = [VARIANT::from(out_str.as_ref()), VARIANT::from(PP_SAVE_AS_PDF)];
+        let save_res = disp_call(guard.0.clone(), "SaveAs", &save_args);
+        drop(guard);
+        save_res?;
+
+        let meta = fs::metadata(out_tmp_pdf)
+            .map_err(|e| format!("PowerPoint 未生成输出 PDF: {e}"))?;
+        if !meta.is_file() || meta.len() < MIN_PDF_BYTES {
+            return Err("PowerPoint 输出的 PDF 文件无效".to_string());
+        }
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(app) = self.app.take() {
+            if self.owned_by_us && can_safely_quit_powerpoint(&app) {
+                let _ = disp_call(app, "Quit", &[]);
+            }
+        }
+        self.owned_by_us = false;
+    }
+}
+
+impl Drop for PowerPointSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Returns true only when our COM-owned PowerPoint instance is still hidden and has zero open
+/// presentations (so we never quit an instance the user later started interacting with).
+fn can_safely_quit_powerpoint(app: &IDispatch) -> bool {
+    if let Ok(vis_var) = disp_get(app, "Visible") {
+        if i32::try_from(&vis_var).is_ok_and(|v| v != MSO_FALSE) {
+            return false;
+        }
+    }
+    if let Ok(coll_var) = disp_get(app, "Presentations") {
+        if let Ok(coll) = unsafe { variant_to_dispatch(&coll_var) } {
+            if let Ok(cnt_var) = disp_get(&coll, "Count") {
+                if i32::try_from(&cnt_var).is_ok_and(|n| n > 0) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Returns true if a process named `exe_name` (ASCII, case-insensitive) is currently running
+/// in the current user session.
+fn is_process_running(exe_name: &str) -> bool {
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return false;
+        };
+        struct SnapshotGuard(HANDLE);
+        impl Drop for SnapshotGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+        let _guard = SnapshotGuard(snapshot);
+
+        let mut our_session = 0u32;
+        let has_our_session =
+            ProcessIdToSessionId(GetCurrentProcessId(), &mut our_session).is_ok();
+
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry).is_err() {
+            return false;
+        }
+        loop {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&u| u == 0)
+                .unwrap_or(entry.szExeFile.len());
+            if wide_eq_ascii_ignore_case(&entry.szExeFile[..len], exe_name) {
+                if !has_our_session {
+                    return true;
+                }
+                let mut proc_session = 0u32;
+                if ProcessIdToSessionId(entry.th32ProcessID, &mut proc_session).is_err()
+                    || proc_session == our_session
+                {
+                    return true;
+                }
+            }
+            if Process32NextW(snapshot, &mut entry).is_err() {
+                break;
+            }
+        }
+        false
+    }
+}
+
 /// Deterministically binds to our pre-spawned `JobGuard`-owned `WINWORD.EXE` child process
 /// without ever calling `CoCreateInstance` (which would launch a second plugin-heavy Word
 /// outside `JobGuard`).
@@ -1061,7 +1395,7 @@ fn connect_child_word(
         // 2. When no pre-existing user Word was in the ROT and `/n` launched our child
         //    without a `_WwG` document pane, bind to our child's ROT entry if published.
         if !user_word_running {
-            if let Some(app) = try_get_active_word(clsid) {
+            if let Some(app) = try_get_active_object(clsid) {
                 return Ok(app);
             }
         }
@@ -1075,7 +1409,7 @@ fn connect_child_word(
     }
 }
 
-fn try_get_active_word(clsid: &GUID) -> Option<IDispatch> {
+fn try_get_active_object(clsid: &GUID) -> Option<IDispatch> {
     let mut unk: Option<IUnknown> = None;
     if unsafe { GetActiveObject(clsid, None, &mut unk) }.is_ok() {
         if let Some(u) = unk {
@@ -1114,6 +1448,14 @@ unsafe extern "system" fn enum_wwg_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     TRUE
 }
 
+fn wide_eq_ascii_ignore_case(slice: &[u16], expected: &str) -> bool {
+    slice.len() == expected.len()
+        && slice
+            .iter()
+            .zip(expected.bytes())
+            .all(|(&w, b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b))
+}
+
 fn window_class_eq_ascii(hwnd: HWND, expected: &str) -> bool {
     let mut buf = [0u16; 64];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
@@ -1121,11 +1463,7 @@ fn window_class_eq_ascii(hwnd: HWND, expected: &str) -> bool {
         return false;
     }
     let slice = &buf[..(len as usize).min(buf.len())];
-    slice.len() == expected.len()
-        && slice
-            .iter()
-            .zip(expected.bytes())
-            .all(|(&w, b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b))
+    wide_eq_ascii_ignore_case(slice, expected)
 }
 
 fn find_child_opus_windows(pid: u32) -> Vec<HWND> {
@@ -1488,9 +1826,9 @@ fn invoke_raw(
         Ok(()) => Ok(result),
         Err(e) => {
             if let Some(desc) = excep_desc {
-                Err(format!("调用 Word.{name} 失败: {desc} ({e})"))
+                Err(format!("调用 Office.{name} 失败: {desc} ({e})"))
             } else {
-                Err(format!("调用 Word.{name} 失败: {e} (arg={arg_err})"))
+                Err(format!("调用 Office.{name} 失败: {e} (arg={arg_err})"))
             }
         }
     }
@@ -1589,15 +1927,62 @@ mod tests {
         use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 
         // Allowed Word OpenXML extensions (case-insensitive).
-        assert_eq!(validated_word_extension(Path::new(r"C:\docs\a.docx")), Some("docx"));
-        assert_eq!(validated_word_extension(Path::new(r"C:\docs\a.DOCX")), Some("docx"));
-        assert_eq!(validated_word_extension(Path::new(r"C:\docs\a.DocM")), Some("docm"));
-        assert_eq!(validated_word_extension(Path::new(r"C:\docs\a.dotx")), Some("dotx"));
-        assert_eq!(validated_word_extension(Path::new(r"C:\docs\a.DOTM")), Some("dotm"));
+        assert_eq!(
+            validated_office_extension(Path::new(r"C:\docs\a.docx")),
+            Some((OfficeApp::Word, "docx"))
+        );
+        assert_eq!(
+            validated_office_extension(Path::new(r"C:\docs\a.DOCX")),
+            Some((OfficeApp::Word, "docx"))
+        );
+        assert_eq!(
+            validated_office_extension(Path::new(r"C:\docs\a.DocM")),
+            Some((OfficeApp::Word, "docm"))
+        );
+        assert_eq!(
+            validated_office_extension(Path::new(r"C:\docs\a.dotx")),
+            Some((OfficeApp::Word, "dotx"))
+        );
+        assert_eq!(
+            validated_office_extension(Path::new(r"C:\docs\a.DOTM")),
+            Some((OfficeApp::Word, "dotm"))
+        );
+
+        // Allowed PowerPoint OpenXML extensions (case-insensitive).
+        assert_eq!(
+            validated_office_extension(Path::new(r"C:\decks\slides.pptx")),
+            Some((OfficeApp::PowerPoint, "pptx"))
+        );
+        assert_eq!(
+            validated_office_extension(Path::new(r"C:\decks\slides.PPTX")),
+            Some((OfficeApp::PowerPoint, "pptx"))
+        );
+        assert_eq!(
+            validated_office_extension(Path::new(r"C:\decks\macro.pptm")),
+            Some((OfficeApp::PowerPoint, "pptm"))
+        );
+        assert_eq!(
+            validated_office_extension(Path::new(r"C:\decks\show.ppsx")),
+            Some((OfficeApp::PowerPoint, "ppsx"))
+        );
+        assert_eq!(
+            validated_office_extension(Path::new(r"C:\decks\show.PPSM")),
+            Some((OfficeApp::PowerPoint, "ppsm"))
+        );
+        assert_eq!(
+            validated_office_extension(Path::new(r"C:\decks\tpl.potx")),
+            Some((OfficeApp::PowerPoint, "potx"))
+        );
+        assert_eq!(
+            validated_office_extension(Path::new(r"C:\decks\tpl.POTM")),
+            Some((OfficeApp::PowerPoint, "potm"))
+        );
 
         // Disallowed extensions, missing extensions, trailing punctuation, and NTFS ADS.
         for bad in [
             r"C:\docs\legacy.doc",
+            r"C:\decks\legacy.ppt",
+            r"C:\docs\notes.txt",
             r"C:\docs\rich.rtf",
             r"C:\docs\page.html",
             r"C:\docs\page.htm",
@@ -1607,9 +1992,11 @@ mod tests {
             r"C:\docs\noext",
             r"C:\docs\trail.docx.",
             r"C:\docs\space.docx ",
+            r"C:\decks\trail.pptx.",
             r"C:\docs\evil.txt:fake.docx",
+            r"C:\decks\evil.txt:fake.pptx",
         ] {
-            assert_eq!(validated_word_extension(Path::new(bad)), None, "must reject {bad}");
+            assert_eq!(validated_office_extension(Path::new(bad)), None, "must reject {bad}");
         }
 
         // Reparse point attribute predicate.
@@ -1619,31 +2006,55 @@ mod tests {
         ));
         assert!(!has_reparse_point_attr(FILE_ATTRIBUTE_NORMAL.0));
 
-        // End-to-end file validation and handle_request fail-fast before Word starts.
+        // End-to-end file validation and handle_request fail-fast before Office starts.
         let dir = temp_test_dir("validate");
-        let good = dir.join("valid.DOCX");
+        let good_word = dir.join("valid.DOCX");
+        let good_ppt = dir.join("deck.PPTX");
         let disallowed = dir.join("disallowed.rtf");
         let sub_dir = dir.join("folder.docx");
-        fs::write(&good, b"docx bytes").unwrap();
+        fs::write(&good_word, b"docx bytes").unwrap();
+        fs::write(&good_ppt, b"pptx bytes").unwrap();
         fs::write(&disallowed, b"rtf bytes").unwrap();
         fs::create_dir_all(&sub_dir).unwrap();
 
-        assert_eq!(validate_input_file(&good), Ok("docx"));
+        assert_eq!(validate_input_file(&good_word), Ok((OfficeApp::Word, "docx")));
+        assert_eq!(validate_input_file(&good_ppt), Ok((OfficeApp::PowerPoint, "pptx")));
         assert!(validate_input_file(&disallowed).is_err());
         assert!(validate_input_file(&sub_dir).is_err());
         assert!(validate_input_file(&dir.join("missing.docx")).is_err());
+        assert!(validate_input_file(&dir.join("missing.pptx")).is_err());
 
-        let mut engine: Option<WordEngine> = None;
-        assert!(handle_request(&disallowed, &mut engine).is_err());
-        assert!(engine.is_none(), "disallowed extension must fail before starting Word");
+        let mut engines = OfficeEngines::default();
+        assert!(handle_request(&disallowed, &mut engines).is_err());
+        assert!(
+            engines.word.is_none() && engines.powerpoint.is_none(),
+            "disallowed extension must fail before starting Office"
+        );
 
         // Test real symlink rejection when OS allows creating file symlinks.
         let link = dir.join("symlink.docx");
-        if std::os::windows::fs::symlink_file(&good, &link).is_ok() {
+        if std::os::windows::fs::symlink_file(&good_word, &link).is_ok() {
             assert!(validate_input_file(&link).is_err());
-            assert!(handle_request(&link, &mut engine).is_err());
-            assert!(engine.is_none(), "symlink must fail before starting Word");
+            assert!(handle_request(&link, &mut engines).is_err());
+            assert!(
+                engines.word.is_none() && engines.powerpoint.is_none(),
+                "symlink must fail before starting Office"
+            );
         }
+
+        // Encrypted OLE2-wrapped PPTX fails fast before starting PowerPoint COM.
+        let encrypted_ppt = dir.join("encrypted.pptx");
+        fs::write(&encrypted_ppt, OLE2_MAGIC).unwrap();
+        assert!(starts_with_ole2_magic(&encrypted_ppt));
+        assert!(!starts_with_ole2_magic(&good_ppt));
+        assert!(convert_ppt_with_retry(&mut engines.powerpoint, &encrypted_ppt, &dir.join("out.pdf")).is_err());
+        assert!(
+            engines.powerpoint.is_none(),
+            "encrypted pptx must fail before starting PowerPoint"
+        );
+
+        // Process helper sanity check (non-existent image must return false).
+        assert!(!is_process_running("qview_nonexistent_process_999999.exe"));
 
         let _ = fs::remove_dir_all(&dir);
     }

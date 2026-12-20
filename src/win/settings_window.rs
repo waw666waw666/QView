@@ -22,10 +22,12 @@ use qlite::{
     },
     file_managers::FileManager,
     handover::RELOAD_SETTINGS,
+    helper::Modifiers,
     host_frame::mix,
+    hotkey::{self, Hotkey},
     settings::{
-        self, AdminFile, Edit, Settings, SettingsPos, TocSide, ToolbarPos, UiSettings, WinSize, SWITCHES, TOOLBAR_IDS,
-        WIN_H_MAX, WIN_H_MIN, WIN_W_MAX, WIN_W_MIN,
+        self, AdminFile, Edit, Settings, SettingsPos, TocSide, ToolbarPos, TypeSet, UiSettings, WinSize, SWITCHES,
+        TOOLBAR_IDS, WIN_H_MAX, WIN_H_MIN, WIN_W_MAX, WIN_W_MIN,
     },
 };
 use windows::{
@@ -49,8 +51,9 @@ use windows::{
             Controls::{INITCOMMONCONTROLSEX, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES},
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SystemParametersInfoForDpi},
             Input::KeyboardAndMouse::{
-                ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE, VK_RETURN,
-                VK_TAB,
+                GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY,
+                VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
+                VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB,
             },
             WindowsAndMessaging::*,
         },
@@ -272,6 +275,110 @@ enum Tab {
     Layout,
     Appearance,
     Preview,
+    HotkeysAndFormats,
+}
+
+const MOD_NONE: Modifiers = Modifiers {
+    ctrl: false,
+    shift: false,
+    alt: false,
+    win: false,
+};
+
+const HOTKEY_PRESETS: [(&str, Hotkey); 5] = [
+    ("空格 Space", Hotkey { vk: hotkey::vk::SPACE, mods: MOD_NONE }),
+    ("Shift+Space", Hotkey { vk: hotkey::vk::SPACE, mods: Modifiers { shift: true, ..MOD_NONE } }),
+    ("Ctrl+Space", Hotkey { vk: hotkey::vk::SPACE, mods: Modifiers { ctrl: true, ..MOD_NONE } }),
+    ("Alt+Space", Hotkey { vk: hotkey::vk::SPACE, mods: Modifiers { alt: true, ..MOD_NONE } }),
+    ("F3", Hotkey { vk: hotkey::vk::F1 + 2, mods: MOD_NONE }),
+];
+
+struct TypeGroup {
+    title: &'static str,
+    hint: &'static str,
+    keys: &'static [&'static str],
+}
+
+const TYPE_GROUPS: &[TypeGroup] = &[
+    TypeGroup { title: "PDF 文档", hint: ".pdf", keys: &["pdf"] },
+    TypeGroup { title: "Word 文档", hint: ".docx .doc .rtf", keys: &["docx", "doc", "rtf", "odt"] },
+    TypeGroup { title: "表格与 CSV", hint: ".xlsx .xls .csv", keys: &["sheet", "csv"] },
+    TypeGroup { title: "PPT 演示文稿", hint: ".pptx .odp", keys: &["pptx", "odp", "ppt"] },
+    TypeGroup { title: "Markdown 笔记", hint: ".md（关闭看源码）", keys: &["markdown"] },
+    TypeGroup { title: "纯文本 / 代码 / HTML", hint: ".txt .json .html .rs", keys: &["text"] },
+    TypeGroup { title: "图片与设计稿", hint: ".png .gif .svg .psd", keys: &["image", "svg", "eps", "raw", "psd"] },
+    TypeGroup { title: "压缩包与镜像", hint: ".zip .7z .rar .iso", keys: &["zip"] },
+    TypeGroup { title: "文件夹列表", hint: "目录树与钻入浏览", keys: &["folder"] },
+    TypeGroup { title: "音频与视频", hint: ".mp4 .mp3 .mkv", keys: &["audio", "video"] },
+    TypeGroup { title: "电子书与笔记", hint: ".epub .ipynb", keys: &["epub", "ipynb"] },
+    TypeGroup {
+        title: "开发与系统卡片",
+        hint: ".db .eml .exe .ttf",
+        keys: &["sqlite", "mail", "font", "program", "certificate", "ics", "vcf", "torrent"],
+    },
+];
+
+fn type_group_on(types: TypeSet, idx: usize) -> bool {
+    TYPE_GROUPS
+        .get(idx)
+        .is_some_and(|g| g.keys.iter().any(|&k| types.is_on(k)))
+}
+
+fn compact_hotkey_label(hk: Hotkey) -> String {
+    hk.name()
+        .split('+')
+        .map(|p| match p {
+            "ctrl" => "Ctrl".to_string(),
+            "shift" => "Shift".to_string(),
+            "alt" => "Alt".to_string(),
+            "win" => "Win".to_string(),
+            "space" => "Space".to_string(),
+            other => {
+                let mut c = other.chars();
+                c.next()
+                    .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                    .unwrap_or_default()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn format_hotkey_error(err: &str) -> String {
+    if err.contains("can't use that key") {
+        "不支持该按键，请使用空格、字母、数字或 F1–F24".to_string()
+    } else if err.contains("already") {
+        "该按键已被预览窗占用，请换一个组合键".to_string()
+    } else {
+        format!("无法使用该热键：{err}")
+    }
+}
+
+fn is_modifier_vk(vk: u16) -> bool {
+    matches!(
+        VIRTUAL_KEY(vk),
+        VK_CONTROL
+            | VK_SHIFT
+            | VK_MENU
+            | VK_LWIN
+            | VK_RWIN
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_LMENU
+            | VK_RMENU
+    )
+}
+
+unsafe fn current_modifiers(sys_alt: bool) -> Modifiers {
+    let down = |k: VIRTUAL_KEY| (GetKeyState(k.0 as i32) as u16 & 0x8000) != 0;
+    Modifiers {
+        ctrl: down(VK_CONTROL),
+        shift: down(VK_SHIFT),
+        alt: sys_alt || down(VK_MENU),
+        win: down(VK_LWIN) || down(VK_RWIN),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,6 +422,11 @@ enum HoverTarget {
     PreviewRow(usize),
     OpenConfigFile,
     ClearWordCache,
+    HotkeyPreset(usize),
+    HotkeyCapture,
+    MediaSpacePause,
+    EnableAllTypes,
+    TypeGroup(usize),
     ModalCancel,
     ModalDiscard,
     ModalSaveClose,
@@ -488,6 +600,9 @@ struct Customizer {
     editing_select_all: bool,
     caret_visible: bool,
     caret_timer_on: bool,
+    capturing_hotkey: bool,
+    hotkey_error: Option<String>,
+    suppress_next_syschar: bool,
     timer_on: bool,
     tracking_mouse: bool,
 }
@@ -515,9 +630,19 @@ impl Customizer {
         self.draft.ui != self.committed.ui
             || self.draft.theme != self.committed.theme
             || self.draft.autoplay != self.committed.autoplay
+            || self.draft.preview_key != self.committed.preview_key
+            || self.draft.types != self.committed.types
             || self.draft.apps.on(FileManager::Everything) != self.committed.apps.on(FileManager::Everything)
             || self.autostart_draft != self.autostart_committed
             || self.editing_has_change()
+    }
+
+    fn all_type_groups_on(&self) -> bool {
+        (0..TYPE_GROUPS.len()).all(|i| type_group_on(self.draft.types, i))
+    }
+
+    fn cancel_hotkey_capture(&mut self) {
+        self.capturing_hotkey = false;
     }
 
     fn start_caret_timer(&mut self) {
@@ -615,7 +740,33 @@ impl Customizer {
         }
     }
 
-    fn on_key_down(&mut self, vk: u16) -> (bool, WinAction) {
+    fn on_key_down(&mut self, vk: u16, mods: Modifiers) -> (bool, WinAction) {
+        if self.capturing_hotkey {
+            if vk == VK_ESCAPE.0 {
+                self.capturing_hotkey = false;
+                self.hotkey_error = None;
+                self.invalidate();
+                return (false, WinAction::None);
+            }
+            if is_modifier_vk(vk) {
+                return (false, WinAction::None);
+            }
+            if mods.alt {
+                self.suppress_next_syschar = true;
+            }
+            match Hotkey::from_press(vk, mods) {
+                Ok(hk) => {
+                    self.draft.preview_key = hk;
+                    self.hotkey_error = None;
+                    self.capturing_hotkey = false;
+                }
+                Err(err) => {
+                    self.hotkey_error = Some(format_hotkey_error(&err));
+                }
+            }
+            self.invalidate();
+            return (false, WinAction::None);
+        }
         if vk == VK_ESCAPE.0 {
             if self.drag.take().is_some() {
                 self.invalidate();
@@ -678,6 +829,7 @@ impl Customizer {
 
     fn request_close(&mut self) -> WinAction {
         self.commit_editing();
+        self.cancel_hotkey_capture();
         if self.is_dirty() {
             self.confirm_close = true;
             self.hover = None;
@@ -828,10 +980,14 @@ impl Customizer {
 
     fn reset_defaults(&mut self) {
         self.cancel_editing();
+        self.cancel_hotkey_capture();
+        self.hotkey_error = None;
         self.draft.ui = UiSettings::default();
         normalize_toolbar(&mut self.draft.ui);
         self.draft.theme = Choice::Light;
         self.draft.autoplay = true;
+        self.draft.preview_key = Hotkey::default();
+        self.draft.types = TypeSet::default();
         self.draft.apps.set(FileManager::Everything, false);
         theme::title_bar(self.hwnd, false);
         self.relayout(true);
@@ -843,6 +999,7 @@ impl Customizer {
     /// `APP.borrow_mut()` is active (prevents RefCell reentrancy during `RELOAD_SETTINGS`).
     fn prepare_save(&mut self, close_after: bool) -> WinAction {
         self.commit_editing();
+        self.cancel_hotkey_capture();
         normalize_toolbar(&mut self.draft.ui);
         self.draft.ui.custom_width = self.draft.ui.custom_width.clamp(WIN_W_MIN, WIN_W_MAX);
         self.draft.ui.custom_height = self.draft.ui.custom_height.clamp(WIN_H_MIN, WIN_H_MAX);
@@ -864,6 +1021,17 @@ impl Customizer {
         if self.draft.ui != self.committed.ui {
             edits.extend(settings::ui_edits(&self.draft.ui));
         }
+        if self.draft.ui.media_space_pause != self.committed.ui.media_space_pause
+            && !edits
+                .iter()
+                .any(|e| matches!(e, Edit::Set { section: "ui", key: "media_space_pause", .. }))
+        {
+            edits.push(Edit::Set {
+                section: "ui",
+                key: "media_space_pause",
+                value: self.draft.ui.media_space_pause.to_string(),
+            });
+        }
         if scheme_changed || self.draft.theme != self.committed.theme {
             edits.push(Edit::Set {
                 section: "view",
@@ -875,6 +1043,23 @@ impl Customizer {
         // remember_window_size = true.
         if size_changed {
             edits.push(Edit::ForgetWindow);
+        }
+        if self.draft.preview_key != self.committed.preview_key {
+            edits.push(Edit::Set {
+                section: "keys",
+                key: "preview",
+                value: format!("\"{}\"", self.draft.preview_key.name()),
+            });
+        }
+        for sw in SWITCHES {
+            let now = self.draft.types.is_on(sw.name);
+            if now != self.committed.types.is_on(sw.name) {
+                edits.push(Edit::Set {
+                    section: "types",
+                    key: sw.name,
+                    value: now.to_string(),
+                });
+            }
         }
         if self.draft.apps.on(FileManager::Everything) != self.committed.apps.on(FileManager::Everything) {
             edits.push(Edit::Set {
@@ -904,6 +1089,7 @@ impl Customizer {
 
     fn discard_and_close(&mut self) -> WinAction {
         self.cancel_editing();
+        self.cancel_hotkey_capture();
         self.confirm_close = false;
         WinAction::Close
     }
@@ -1059,6 +1245,55 @@ fn tab3_open_file_btn_rect() -> RectF {
 
 fn tab3_clear_cache_btn_rect() -> RectF {
     RectF::new(958.0 - 122.0, 571.5, 106.0, 30.0)
+}
+
+fn tab4_card1_rect() -> RectF {
+    RectF::new(190.0, 92.0, 768.0, 152.0)
+}
+
+const HOTKEY_PRESET_WIDTHS: [f32; 5] = [102.0, 108.0, 102.0, 98.0, 60.0];
+
+fn tab4_hotkey_preset_rect(idx: usize) -> RectF {
+    let mut x = 210.0;
+    for &w in HOTKEY_PRESET_WIDTHS.iter().take(idx) {
+        x += w + 8.0;
+    }
+    RectF::new(x, 134.0, HOTKEY_PRESET_WIDTHS[idx], 34.0)
+}
+
+fn tab4_hotkey_capture_rect() -> RectF {
+    let mut x = 210.0;
+    for &w in &HOTKEY_PRESET_WIDTHS {
+        x += w + 8.0;
+    }
+    RectF::new(x, 134.0, 938.0 - x, 34.0)
+}
+
+fn tab4_media_space_row_rect() -> RectF {
+    RectF::new(192.0, 185.0, 764.0, 57.0)
+}
+
+fn tab4_card2_rect() -> RectF {
+    RectF::new(190.0, 256.0, 768.0, 356.0)
+}
+
+fn tab4_enable_all_rect() -> RectF {
+    RectF::new(866.0, 267.0, 74.0, 24.0)
+}
+
+fn tab4_type_group_rect(idx: usize) -> RectF {
+    let col = (idx % 3) as f32;
+    let row = (idx / 3) as f32;
+    let cell_w = 236.0;
+    let cell_h = 64.0;
+    let col_gap = 12.0;
+    let row_gap = 10.0;
+    RectF::new(
+        208.0 + col * (cell_w + col_gap),
+        311.0 + row * (cell_h + row_gap),
+        cell_w,
+        cell_h,
+    )
 }
 
 fn compute_layout_geom(ui: &UiSettings) -> LayoutGeom {
@@ -1491,6 +1726,37 @@ fn draw_checkmark(frame: &mut Frame, r: RectF, scale: f32, color: Color) {
     frame.shape(pr, Arc::new(vec));
 }
 
+fn draw_keyboard_icon(frame: &mut Frame, r: RectF, scale: f32, color: Color) {
+    let body = RectF::new(r.x + 1.0, r.y + 3.2, r.w - 2.0, r.h - 6.4);
+    draw_rbox(frame, body, scale, 2.2, None, Some((color, 1.35, Dash::Solid)));
+
+    let pr = r.to_px(scale);
+    let side = pr.w.min(pr.h).max(8) as f32;
+    let s = side / 18.0;
+    let ox = (pr.w as f32 - side) * 0.5;
+    let oy = (pr.h as f32 - side) * 0.5;
+    let px = |x: f32| ox + x * s;
+    let py = |y: f32| oy + y * s;
+    let segs = vec![
+        Seg::Move(px(4.5), py(7.2)),
+        Seg::Line(px(6.1), py(7.2)),
+        Seg::Move(px(8.2), py(7.2)),
+        Seg::Line(px(9.8), py(7.2)),
+        Seg::Move(px(11.9), py(7.2)),
+        Seg::Line(px(13.5), py(7.2)),
+        Seg::Move(px(5.4), py(10.8)),
+        Seg::Line(px(12.6), py(10.8)),
+    ];
+    frame.shape(
+        pr,
+        Arc::new(Vector {
+            segs,
+            fill: None,
+            pen: Some(Pen { color, width: (1.35 * scale).max(1.1), dash: Dash::Solid }),
+        }),
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Frame Builder
 
@@ -1513,6 +1779,7 @@ impl Customizer {
             Tab::Layout => self.paint_tab_layout(&mut frame, &ui, sc, now),
             Tab::Appearance => self.paint_tab_appearance(&mut frame, &ui, sc),
             Tab::Preview => self.paint_tab_preview(&mut frame, &ui, sc),
+            Tab::HotkeysAndFormats => self.paint_tab_hotkeys_formats(&mut frame, &ui, sc),
         }
 
         // Crisp 1px outer border around entire borderless window.
@@ -1717,9 +1984,10 @@ impl Customizer {
         frame.fill(RectF::new(NAV_W - 1.0, TOPBAR_H, 1.0, nav.h).to_px(sc), ui.border);
 
         let tabs = [
-            (Tab::Layout, UiIcon::Layout, "自定义布局"),
-            (Tab::Appearance, UiIcon::Theme, "外观与尺寸"),
-            (Tab::Preview, UiIcon::DocMode, "预览与格式"),
+            (Tab::Layout, Some(UiIcon::Layout), "自定义布局"),
+            (Tab::Appearance, Some(UiIcon::Theme), "外观与尺寸"),
+            (Tab::Preview, Some(UiIcon::DocMode), "预览与格式"),
+            (Tab::HotkeysAndFormats, None, "热键与格式"),
         ];
         for (i, (tab, icon, label)) in tabs.into_iter().enumerate() {
             let r = nav_tab_rect(i);
@@ -1740,7 +2008,11 @@ impl Customizer {
             }
             let fg = if active { ui.text } else { ui.text_2 };
             let ic = if active { ui.accent } else { ui.text_muted };
-            ui_icons::draw(frame, RectF::new(r.x + 12.0, r.cy() - 8.5, 17.0, 17.0).to_px(sc), icon, ic, 1.35 * sc);
+            let icon_r = RectF::new(r.x + 12.0, r.cy() - 8.5, 17.0, 17.0);
+            match icon {
+                Some(kind) => ui_icons::draw(frame, icon_r.to_px(sc), kind, ic, 1.35 * sc),
+                None => draw_keyboard_icon(frame, icon_r, sc, ic),
+            }
             draw_text(
                 frame,
                 RectF::new(r.x + 36.0, r.y, r.w - 42.0, r.h),
@@ -3044,6 +3316,281 @@ impl Customizer {
             Align::Center,
         );
     }
+
+    fn paint_tab_hotkeys_formats(&self, frame: &mut Frame, ui: &UiColors, sc: f32) {
+        // Header (y: 54..84).
+        draw_text(frame, RectF::new(190.0, 54.0, 120.0, 30.0), sc, "热键与格式", 15.0, ui.text, true, Align::Left);
+        draw_text(
+            frame,
+            RectF::new(280.0, 56.0, 678.0, 28.0),
+            sc,
+            "自定义空格唤醒热键、视频播放按键行为，以及按类别开启或关闭文件预览",
+            11.5,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+
+        // Card 1: Preview hotkey presets + interactive capture + video Space pause toggle (y: 92..244).
+        let card1 = tab4_card1_rect();
+        draw_rbox(frame, card1, sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
+
+        // Row 1 header + live status / capture guidance / validation hint.
+        draw_text(
+            frame,
+            RectF::new(210.0, 104.0, 160.0, 20.0),
+            sc,
+            "唤醒与关闭预览热键",
+            12.8,
+            ui.text,
+            true,
+            Align::Left,
+        );
+        let hint_r = RectF::new(360.0, 104.0, 578.0, 20.0);
+        if let Some(err) = &self.hotkey_error {
+            let err_col = if ui.dark { Color::hex(0xF87171) } else { Color::hex(0xC62828) };
+            draw_text(frame, hint_r, sc, err, 11.2, err_col, false, Align::Right);
+        } else if self.capturing_hotkey {
+            draw_text(
+                frame,
+                hint_r,
+                sc,
+                "请按下新组合键（支持 Ctrl / Shift / Alt + 按键，按 Esc 取消）",
+                11.2,
+                ui.accent,
+                false,
+                Align::Right,
+            );
+        } else {
+            let cur_lbl = format!("当前设定：{}", compact_hotkey_label(self.draft.preview_key));
+            draw_text(frame, hint_r, sc, &cur_lbl, 11.2, ui.text_muted, false, Align::Right);
+        }
+
+        // Row 1 pills: 5 presets + 1 interactive capture pill (y: 134..168).
+        let mut matched_preset = false;
+        for (i, (label, hk)) in HOTKEY_PRESETS.into_iter().enumerate() {
+            let r = tab4_hotkey_preset_rect(i);
+            let is_current = self.draft.preview_key == hk;
+            if is_current {
+                matched_preset = true;
+            }
+            let active = !self.capturing_hotkey && is_current;
+            let hovered = self.hover == Some(HoverTarget::HotkeyPreset(i));
+            let fill = if active {
+                ui.accent_soft
+            } else if hovered {
+                ui.surface_hover
+            } else {
+                ui.win_bg
+            };
+            let border = if active {
+                (ui.accent, 1.6, Dash::Solid)
+            } else if hovered {
+                (ui.text_muted, 1.0, Dash::Solid)
+            } else {
+                (ui.border_strong, 1.0, Dash::Solid)
+            };
+            let fg = if active {
+                ui.accent
+            } else if hovered {
+                ui.text
+            } else {
+                ui.text_2
+            };
+            draw_rbox(frame, r, sc, 8.0, Some(fill), Some(border));
+            draw_text(frame, r, sc, label, 12.0, fg, active, Align::Center);
+        }
+
+        let cap_r = tab4_hotkey_capture_rect();
+        let cap_hot = self.hover == Some(HoverTarget::HotkeyCapture);
+        if self.capturing_hotkey {
+            let fill = mix(ui.win_bg, ui.accent, if ui.dark { 0.18 } else { 0.09 });
+            draw_rbox(frame, cap_r, sc, 8.0, Some(fill), Some((ui.accent, 1.8, Dash::Solid)));
+            draw_text(
+                frame,
+                cap_r,
+                sc,
+                "请按下新组合键... (Esc 取消)",
+                11.4,
+                ui.accent,
+                true,
+                Align::Center,
+            );
+        } else if !matched_preset {
+            let custom_lbl = format!("自定义: {}", compact_hotkey_label(self.draft.preview_key));
+            let fill = if cap_hot {
+                mix(ui.accent_soft, ui.accent, 0.08)
+            } else {
+                ui.accent_soft
+            };
+            draw_rbox(frame, cap_r, sc, 8.0, Some(fill), Some((ui.accent, 1.6, Dash::Solid)));
+            draw_text(frame, cap_r, sc, &custom_lbl, 11.8, ui.accent, true, Align::Center);
+        } else {
+            let fill = if cap_hot { ui.surface_hover } else { ui.win_bg };
+            let border = (if cap_hot { ui.accent } else { ui.border_strong }, 1.1, Dash::Dash);
+            draw_rbox(frame, cap_r, sc, 8.0, Some(fill), Some(border));
+            draw_text(
+                frame,
+                cap_r,
+                sc,
+                "自定义按键",
+                12.0,
+                if cap_hot { ui.text } else { ui.text_2 },
+                false,
+                Align::Center,
+            );
+        }
+
+        // Divider + Row 2: Video Space-to-pause toggle (y: 182..244).
+        frame.fill(RectF::new(206.0, 182.0, 736.0, 1.0).to_px(sc), ui.border);
+        let row2 = tab4_media_space_row_rect();
+        if self.hover == Some(HoverTarget::MediaSpacePause) {
+            draw_rbox(frame, row2, sc, 7.0, Some(ui.surface_hover), None);
+        }
+        draw_text(
+            frame,
+            RectF::new(210.0, 193.0, 650.0, 20.0),
+            sc,
+            "视频播放时按空格暂停/继续",
+            12.8,
+            ui.text,
+            true,
+            Align::Left,
+        );
+        draw_text(
+            frame,
+            RectF::new(210.0, 215.0, 668.0, 19.0),
+            sc,
+            "开启后看视频按空格切换暂停，按 Esc 关闭窗口；关闭则保持全格式空格关窗",
+            11.2,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+        draw_toggle(
+            frame,
+            RectF::new(896.0, 202.5, 42.0, 22.0),
+            sc,
+            self.draft.ui.media_space_pause,
+            ui,
+        );
+
+        // Card 2: File-type preview switches (3 cols × 4 rows = 12 compact capsule cards, y: 256..612).
+        let card2 = tab4_card2_rect();
+        draw_rbox(frame, card2, sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
+
+        draw_text(
+            frame,
+            RectF::new(208.0, 266.0, 90.0, 26.0),
+            sc,
+            "文件格式开关",
+            12.8,
+            ui.text,
+            true,
+            Align::Left,
+        );
+        draw_text(
+            frame,
+            RectF::new(298.0, 267.0, 514.0, 24.0),
+            sc,
+            "关闭后按空格不再拦截该类文件，Markdown / SVG 关闭后按纯文本查看",
+            11.0,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+
+        let enabled_count = (0..TYPE_GROUPS.len())
+            .filter(|&i| type_group_on(self.draft.types, i))
+            .count();
+        let all_on = enabled_count == TYPE_GROUPS.len();
+        draw_text(
+            frame,
+            RectF::new(812.0, 267.0, 48.0, 24.0),
+            sc,
+            &format!("{enabled_count}/{}", TYPE_GROUPS.len()),
+            11.0,
+            ui.text_muted,
+            false,
+            Align::Right,
+        );
+
+        let all_r = tab4_enable_all_rect();
+        let all_hot = !all_on && self.hover == Some(HoverTarget::EnableAllTypes);
+        let all_fill = if all_on {
+            ui.surface
+        } else if all_hot {
+            ui.accent_soft
+        } else {
+            ui.win_bg
+        };
+        let all_border = if all_on {
+            (ui.border, 1.0, Dash::Solid)
+        } else if all_hot {
+            (ui.accent, 1.1, Dash::Solid)
+        } else {
+            (ui.border_strong, 1.0, Dash::Solid)
+        };
+        let all_fg = if all_on {
+            ui.text_muted
+        } else if all_hot {
+            ui.accent
+        } else {
+            ui.text
+        };
+        draw_rbox(frame, all_r, sc, 6.0, Some(all_fill), Some(all_border));
+        draw_text(frame, all_r, sc, "全部开启", 11.2, all_fg, all_hot, Align::Center);
+
+        frame.fill(RectF::new(206.0, 299.0, 736.0, 1.0).to_px(sc), ui.border);
+
+        for (i, group) in TYPE_GROUPS.iter().enumerate() {
+            let cell = tab4_type_group_rect(i);
+            let on = type_group_on(self.draft.types, i);
+            let hovered = self.hover == Some(HoverTarget::TypeGroup(i));
+            let fill = if hovered {
+                ui.surface_hover
+            } else if on {
+                ui.win_bg
+            } else {
+                ui.surface
+            };
+            let border = if hovered {
+                (if on { ui.accent } else { ui.text_muted }, 1.1, Dash::Solid)
+            } else if on {
+                (ui.border_strong, 1.0, Dash::Solid)
+            } else {
+                (ui.border, 1.0, Dash::Solid)
+            };
+            draw_rbox(frame, cell, sc, 8.0, Some(fill), Some(border));
+            draw_text(
+                frame,
+                RectF::new(cell.x + 12.0, cell.y + 11.0, cell.w - 66.0, 20.0),
+                sc,
+                group.title,
+                12.4,
+                if on { ui.text } else { ui.text_muted },
+                on,
+                Align::Left,
+            );
+            draw_text(
+                frame,
+                RectF::new(cell.x + 12.0, cell.y + 34.0, cell.w - 66.0, 18.0),
+                sc,
+                group.hint,
+                10.8,
+                ui.text_muted,
+                false,
+                Align::Left,
+            );
+            draw_toggle(
+                frame,
+                RectF::new(cell.right() - 48.0, cell.cy() - 10.0, 36.0, 20.0),
+                sc,
+                on,
+                ui,
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3078,7 +3625,7 @@ impl Customizer {
         if nav_reset_rect().contains(x, y) {
             return Some(HoverTarget::ResetDefaults);
         }
-        for (i, tab) in [Tab::Layout, Tab::Appearance, Tab::Preview].into_iter().enumerate() {
+        for (i, tab) in [Tab::Layout, Tab::Appearance, Tab::Preview, Tab::HotkeysAndFormats].into_iter().enumerate() {
             if nav_tab_rect(i).contains(x, y) {
                 return Some(HoverTarget::NavTab(tab));
             }
@@ -3178,6 +3725,28 @@ impl Customizer {
                 }
                 None
             }
+            Tab::HotkeysAndFormats => {
+                for i in 0..HOTKEY_PRESETS.len() {
+                    if tab4_hotkey_preset_rect(i).contains(x, y) {
+                        return Some(HoverTarget::HotkeyPreset(i));
+                    }
+                }
+                if tab4_hotkey_capture_rect().contains(x, y) {
+                    return Some(HoverTarget::HotkeyCapture);
+                }
+                if tab4_media_space_row_rect().contains(x, y) {
+                    return Some(HoverTarget::MediaSpacePause);
+                }
+                if tab4_enable_all_rect().contains(x, y) {
+                    return Some(HoverTarget::EnableAllTypes);
+                }
+                for i in 0..TYPE_GROUPS.len() {
+                    if tab4_type_group_rect(i).contains(x, y) {
+                        return Some(HoverTarget::TypeGroup(i));
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -3202,6 +3771,12 @@ impl Customizer {
             self.commit_editing();
             self.invalidate();
         }
+        // Click anywhere outside the capture pill cancels hotkey capture cleanly.
+        if self.capturing_hotkey && !matches!(hit, Some(HoverTarget::HotkeyCapture)) {
+            self.capturing_hotkey = false;
+            self.hotkey_error = None;
+            self.invalidate();
+        }
 
         match hit {
             Some(HoverTarget::Minimize) => WinAction::Minimize,
@@ -3217,6 +3792,7 @@ impl Customizer {
             Some(HoverTarget::NavTab(t)) => {
                 if self.tab != t {
                     self.tab = t;
+                    self.hotkey_error = None;
                     if t == Tab::Preview {
                         self.word_cache = scan_word_cache();
                     }
@@ -3397,6 +3973,47 @@ impl Customizer {
                     self.show_toast("已清理 Word 精确页缓存");
                 }
                 self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::HotkeyPreset(idx)) => {
+                if let Some(&(_, hk)) = HOTKEY_PRESETS.get(idx) {
+                    self.draft.preview_key = hk;
+                    self.hotkey_error = None;
+                    self.invalidate();
+                }
+                WinAction::None
+            }
+            Some(HoverTarget::HotkeyCapture) => {
+                self.cancel_editing();
+                self.capturing_hotkey = !self.capturing_hotkey;
+                self.hotkey_error = None;
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::MediaSpacePause) => {
+                self.draft.ui.media_space_pause = !self.draft.ui.media_space_pause;
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::EnableAllTypes) => {
+                if !self.all_type_groups_on() {
+                    for g in TYPE_GROUPS {
+                        for &k in g.keys {
+                            self.draft.types.set(k, true);
+                        }
+                    }
+                    self.invalidate();
+                }
+                WinAction::None
+            }
+            Some(HoverTarget::TypeGroup(idx)) => {
+                if let Some(group) = TYPE_GROUPS.get(idx) {
+                    let next = !type_group_on(self.draft.types, idx);
+                    for &k in group.keys {
+                        self.draft.types.set(k, next);
+                    }
+                    self.invalidate();
+                }
                 WinAction::None
             }
             Some(HoverTarget::ModalCancel | HoverTarget::ModalDiscard | HoverTarget::ModalSaveClose) | None => {
@@ -3648,6 +4265,9 @@ impl Customizer {
                     Some(HoverTarget::Save) if !self.is_dirty() => {
                         LoadCursorW(None, IDC_ARROW).unwrap_or_default()
                     }
+                    Some(HoverTarget::EnableAllTypes) if self.all_type_groups_on() => {
+                        LoadCursorW(None, IDC_ARROW).unwrap_or_default()
+                    }
                     Some(_) => LoadCursorW(None, IDC_HAND).unwrap_or_default(),
                     None => LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 },
@@ -3804,6 +4424,9 @@ pub fn run(_updated_from: Option<&str>) {
             editing_select_all: false,
             caret_visible: false,
             caret_timer_on: false,
+            capturing_hotkey: false,
+            hotkey_error: None,
+            suppress_next_syschar: false,
             timer_on: false,
             tracking_mouse: false,
         };
@@ -3977,14 +4600,61 @@ extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 });
                 LRESULT(0)
             }
-            WM_KEYDOWN => {
-                let (release_capture, action) = with_app(|a| a.on_key_down(wparam.0 as u16))
+            WM_NCLBUTTONDOWN => {
+                with_app(|a| {
+                    if a.capturing_hotkey {
+                        a.capturing_hotkey = false;
+                        a.hotkey_error = None;
+                        a.invalidate();
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_KILLFOCUS => {
+                with_app(|a| {
+                    if a.capturing_hotkey {
+                        a.capturing_hotkey = false;
+                        a.hotkey_error = None;
+                        a.invalidate();
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = wparam.0 as u16;
+                let sys_alt = msg == WM_SYSKEYDOWN && ((lparam.0 >> 29) & 1 != 0);
+                let is_capturing = with_app(|a| a.capturing_hotkey).unwrap_or(false);
+                if msg == WM_SYSKEYDOWN && !is_capturing {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let mods = current_modifiers(sys_alt);
+                let (release_capture, action) = with_app(|a| a.on_key_down(vk, mods))
                     .unwrap_or((false, WinAction::None));
                 if release_capture {
                     let _ = ReleaseCapture();
                 }
                 execute_win_action(hwnd, action);
                 LRESULT(0)
+            }
+            WM_SYSKEYUP => {
+                with_app(|a| a.suppress_next_syschar = false);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_SYSCHAR => {
+                let swallow = with_app(|a| {
+                    if a.capturing_hotkey || a.suppress_next_syschar {
+                        a.suppress_next_syschar = false;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if swallow {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
             }
             WM_CHAR => {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {

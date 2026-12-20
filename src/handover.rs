@@ -532,6 +532,54 @@ pub fn parse_viewer_path_request(data: &str) -> Option<ViewerPathRequest> {
 /// Viewer -> Helper: launch the QView settings window (no payload).
 pub const OPEN_SETTINGS: usize = 0x7176_6f73; // "qvos"
 
+/// Viewer -> Helper: navigate to previous (`dir = -1`) or next (`dir = 1`) sibling file in the
+/// same folder as the Viewer's currently shown file. Payload is [`sibling_request`]:
+/// `pid|hwnd|anchor_hex|dir|path`.
+pub const NAVIGATE_SIBLING: usize = 0x7176_6e73; // "qvns"
+
+/// What a [`NAVIGATE_SIBLING`] message asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiblingRequest {
+    pub pid: u32,
+    pub hwnd: isize,
+    pub anchor: isize,
+    /// `-1` for previous sibling, `+1` for next sibling.
+    pub dir: i8,
+    pub path: PathBuf,
+}
+
+/// Encodes a [`NAVIGATE_SIBLING`] payload: `pid|hwnd|anchor_hex|dir|path`.
+pub fn sibling_request(pid: u32, hwnd: isize, anchor: isize, dir: i8, path: &Path) -> String {
+    let d = if dir < 0 { -1 } else { 1 };
+    format!("{pid}|{hwnd}|{anchor:x}|{d}|{}", path.to_string_lossy())
+}
+
+/// Parses a [`NAVIGATE_SIBLING`] payload, rejecting malformed values, bad handles, or non-preview paths.
+pub fn parse_sibling_request(data: &str) -> Option<SiblingRequest> {
+    let mut parts = data.splitn(5, '|');
+    let pid: u32 = parts.next()?.parse().ok().filter(|&p| p != 0)?;
+    let hwnd: isize = parts.next()?.parse().ok().filter(|&h| h != 0)?;
+    let anchor_str = parts.next()?;
+    let anchor_hex = anchor_str
+        .strip_prefix("0x")
+        .or_else(|| anchor_str.strip_prefix("0X"))
+        .unwrap_or(anchor_str);
+    if anchor_hex.is_empty() || !anchor_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let anchor = isize::from_str_radix(anchor_hex, 16).ok()?;
+    if anchor < 0 || anchor % 4 != 0 {
+        return None;
+    }
+    let dir: i8 = match parts.next()? {
+        "-1" => -1,
+        "1" | "+1" => 1,
+        _ => return None,
+    };
+    let path = crate::helper::intake::preview_path(parts.next()?)?;
+    Some(SiblingRequest { pid, hwnd, anchor, dir, path })
+}
+
 /// Helper -> every Preview: UI settings changed; payload is the UTF-16 text of `settings.toml`
 /// so AppContainer Viewers can re-parse and repaint live without disk access.
 pub const UI_SETTINGS_CHANGED: usize = 0x7176_7569; // "qvui"

@@ -22,7 +22,7 @@ const FORCE_TEXT_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 static ACTION_HOOK: OnceLock<fn(&str)> = OnceLock::new();
 
-/// Installs the Viewer action hook (`"open_external"`, `"reveal_explorer"`, `"open_as_text"`),
+/// Installs the Viewer action hook (`"open_external"`, `"reveal_explorer"`, `"open_as_text"`, `"open_as_hex"`),
 /// once at startup from `win::platform::install()`.
 pub fn install_action_hook(f: fn(&str)) -> bool {
     ACTION_HOOK.set(f).is_ok()
@@ -236,6 +236,10 @@ struct CardLayout {
 }
 
 impl FileCard {
+    fn can_force_hex(&self) -> bool {
+        self.on_disk && self.file_size.is_some_and(|n| n > 0)
+    }
+
     fn action_defs(&self) -> Vec<ActionBtn> {
         if !self.on_disk {
             return Vec::new();
@@ -246,6 +250,9 @@ impl FileCard {
         ];
         if self.can_force_text {
             out.push(ActionBtn { label: "按纯文本查看", action: "open_as_text", primary: false });
+        }
+        if self.can_force_hex() {
+            out.push(ActionBtn { label: "按 Hex 查看", action: "open_as_hex", primary: false });
         }
         out
     }
@@ -267,7 +274,7 @@ impl FileCard {
 
         let margin = u.px(24);
         let avail_w = (vp.width - 2 * margin).max(0);
-        let card_w = avail_w.clamp(u.px(240), u.px(480)).min(vp.width.max(u.px(120)));
+        let card_w = avail_w.clamp(u.px(240), u.px(520)).min(vp.width.max(u.px(120)));
         let pad_x = u.px(28).min(card_w / 6);
         let pad_top = u.px(32);
         let pad_bot = u.px(28);
@@ -439,6 +446,10 @@ impl Document for FileCard {
         self.can_force_text
     }
 
+    fn force_hex_available(&self) -> bool {
+        self.can_force_hex()
+    }
+
     fn clickable_at(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
         self.ensure_buttons(vp, m);
         self.buttons.iter().any(|&(r, _)| hit_rect(r, x, y))
@@ -607,6 +618,7 @@ mod tests {
             action_hook: Some(record_action),
         };
         assert!(fc.force_text_available());
+        assert!(fc.force_hex_available());
 
         // In modern chrome, size formats with "107 B".
         page_stack::set_show_label(false);
@@ -618,6 +630,7 @@ mod tests {
         assert!(texts.contains(&"用默认应用打开"));
         assert!(texts.contains(&"定位文件"));
         assert!(texts.contains(&"按纯文本查看"));
+        assert!(texts.contains(&"按 Hex 查看"));
 
         let btn_center = |label: &str| {
             f.items
@@ -634,6 +647,7 @@ mod tests {
             ("用默认应用打开", "open_external"),
             ("定位文件", "reveal_explorer"),
             ("按纯文本查看", "open_as_text"),
+            ("按 Hex 查看", "open_as_hex"),
         ] {
             let (x, y) = btn_center(label);
             assert!(fc.clickable_at(&vp, &FixedMeasure, x, y), "{label}");
@@ -644,6 +658,39 @@ mod tests {
         assert!(fc.hover(&vp, &FixedMeasure, -1, -1));
 
         let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn force_hex_available_only_for_non_empty_on_disk_files() {
+        let dir = std::env::temp_dir().join(format!("qlite-fc-hex-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let vp = Viewport::new(700, 500);
+
+        let bin = dir.join("payload.bin");
+        std::fs::write(&bin, [0x89u8, 0x50, 0x4E, 0x47]).unwrap();
+        let mut doc = open(&bin, Some("damaged file"));
+        assert!(doc.force_hex_available());
+        assert!(!doc.force_text_available());
+        assert!(doc.view(&vp, &FixedMeasure).texts().contains(&"按 Hex 查看"));
+
+        let empty = dir.join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        let mut empty_doc = open(&empty, None);
+        assert!(!empty_doc.force_hex_available());
+        assert!(!empty_doc.view(&vp, &FixedMeasure).texts().contains(&"按 Hex 查看"));
+
+        let missing = dir.join("missing.bin");
+        let mut missing_doc = open(&missing, None);
+        assert!(!missing_doc.force_hex_available());
+        assert!(!missing_doc.view(&vp, &FixedMeasure).texts().contains(&"按 Hex 查看"));
+
+        let mut dir_doc = open(&dir, None);
+        assert!(!dir_doc.force_hex_available());
+        assert!(!dir_doc.view(&vp, &FixedMeasure).texts().contains(&"按 Hex 查看"));
+
+        let _ = std::fs::remove_file(&bin);
+        let _ = std::fs::remove_file(&empty);
         let _ = std::fs::remove_dir(&dir);
     }
 }

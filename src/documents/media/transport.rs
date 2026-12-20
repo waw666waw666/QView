@@ -29,12 +29,37 @@ pub const FULL_VOLUME: u8 = 100;
 /// How long a step may wait for its event before the transport takes it as done.
 pub const STEP_LIMIT: Duration = Duration::from_secs(1);
 
+/// Playback speed presets in hundredths (`50` = 0.5x .. `200` = 2.0x).
+pub const RATE_PRESETS: [u16; 5] = [50, 100, 125, 150, 200];
+
 /// The engine's playback speed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Speed {
     Normal,
     /// Speed 0: one frame shown and held.
     Still,
+    /// Variable playback rate in hundredths (e.g. `50` = 0.5x, `125` = 1.25x, `200` = 2.0x).
+    Rate(u16),
+}
+
+impl Speed {
+    /// Playback speed as a Media Foundation rate multiplier (`0.0`, `1.0`, `0.5`..`2.0`).
+    pub fn factor(self) -> f32 {
+        match self {
+            Speed::Still => 0.0,
+            Speed::Normal => 1.0,
+            Speed::Rate(pct) => pct as f32 / 100.0,
+        }
+    }
+
+    /// Canonical [`Speed`] for a percentage rate (`100` -> [`Speed::Normal`]).
+    pub fn from_pct(pct: u16) -> Speed {
+        if pct == 100 {
+            Speed::Normal
+        } else {
+            Speed::Rate(pct)
+        }
+    }
 }
 
 /// One thing the engine is asked to do.
@@ -120,6 +145,8 @@ pub struct Transport {
     landing: Option<Duration>,
     session: Session,
     speed: Speed,
+    /// Desired playback rate in hundredths (`100` = 1.0x).
+    playback_rate: u16,
     ready: bool,
     muted: bool,
     /// The volume asked for.
@@ -142,6 +169,7 @@ impl Transport {
             landing: None,
             session: Session::Idle,
             speed: Speed::Normal,
+            playback_rate: 100,
             ready: false,
             muted: false,
             volume: FULL_VOLUME,
@@ -217,6 +245,16 @@ impl Transport {
         self.volume
     }
 
+    /// Sets the desired playback speed in hundredths (`50` = 0.5x .. `200` = 2.0x).
+    pub fn set_rate(&mut self, rate_pct: u16) {
+        self.playback_rate = rate_pct.clamp(50, 200);
+    }
+
+    /// Desired playback speed in hundredths (`100` = 1.0x).
+    pub fn rate_pct(&self) -> u16 {
+        self.playback_rate
+    }
+
     /// A volume the engine hasn't been given yet. Nothing to give a file with no sound.
     fn volume_pending(&self) -> bool {
         self.caps.sound && self.volume != self.volume_sent
@@ -255,6 +293,8 @@ impl Transport {
                 Ok(()) => self.sent(step, now),
                 // A paused video that can't be held at speed 0 is paused the ordinary way.
                 Err(_) if step == Step::Speed(Speed::Still) => self.caps.scrub = false,
+                // A stream that refuses variable playback rate keeps playing cleanly at 1.0x.
+                Err(_) if matches!(step, Step::Speed(Speed::Rate(_))) => self.playback_rate = 100,
                 Err(why) => self.failed = Some(why),
             }
         }
@@ -311,7 +351,15 @@ impl Transport {
             }
             Event::SpeedChanged(s) => {
                 self.speed = s;
-                self.done(Wait::Speed(s));
+                if let Some((Wait::Speed(asked), _)) = self.waiting {
+                    self.waiting = None;
+                    if asked != s && matches!(asked, Speed::Rate(_)) {
+                        self.playback_rate = match s {
+                            Speed::Rate(pct) => pct,
+                            Speed::Normal | Speed::Still => 100,
+                        };
+                    }
+                }
             }
             Event::Ended => {
                 self.session = Session::Ended;
@@ -346,10 +394,11 @@ impl Transport {
                 Some(Step::Start(at))
             }
         };
+        let want_speed = Speed::from_pct(self.playback_rate);
         match (self.play, self.target) {
             (true, target) => {
-                if self.speed == Speed::Still {
-                    to(Speed::Normal)
+                if self.speed != want_speed {
+                    to(want_speed)
                 } else if target.is_some() || !running {
                     start(target)
                 } else {
@@ -357,7 +406,7 @@ impl Transport {
                 }
             }
             (false, Some(at)) if self.caps.scrub => {
-                if self.speed == Speed::Normal {
+                if self.speed != Speed::Still {
                     to(Speed::Still)
                 } else {
                     start(Some(at))
@@ -365,7 +414,7 @@ impl Transport {
             }
             // Paused without a frame to show: the seek waits for play. Paused at speed 0
             // is already holding still.
-            (false, _) => (running && self.speed == Speed::Normal).then_some(Step::Pause),
+            (false, _) => (running && self.speed != Speed::Still).then_some(Step::Pause),
         }
     }
 }

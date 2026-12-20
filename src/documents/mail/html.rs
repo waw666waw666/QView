@@ -1,13 +1,15 @@
-//! HTML email bodies to [`flow`](crate::documents::flow) blocks. A deliberately small subset:
-//! paragraphs, headings, line breaks, bold/italic/underline, colours, sizes and font families
-//! (from tags and inline `style`), links (coloured, not clickable), lists, block quotes, rules,
-//! tables and pictures. Style sheets, CSS layout and scripts are ignored, and pictures are only
-//! ever taken from the email itself (`cid:` or `data:`): remote ones are never fetched.
+//! HTML bodies and standalone HTML pages to [`flow`](crate::documents::flow) blocks.
+//! Supports paragraphs, headings (wired into the document outline), line breaks,
+//! bold/italic/underline/strikethrough, colours, sizes and font families (from tags and
+//! inline `style`), clickable external HTTP(S) links, lists, block quotes, rules, tables
+//! and pictures. Style sheets, CSS layout and scripts are ignored, and remote pictures are
+//! never fetched.
 
 use std::collections::HashSet;
 
 use crate::documents::flow::{Block, Cell, Inline, Para, Table};
 use crate::documents::flow::{family_for, labels, Budget, Flowed, RunStyle};
+use crate::documents::theme::Palette;
 use crate::documents::{codec::picture, Align, Color};
 
 const LINK: Color = Color::hex(0x0563C1);
@@ -23,6 +25,13 @@ const UNKNOWN_PICTURE: (i32, i32) = (160, 100);
 pub struct Parsed {
     pub blocks: Vec<Block>,
     pub data_pictures: Vec<Vec<u8>>,
+}
+
+/// A parsed standalone HTML page: blocks, `data:` URI pictures, and remaining character budget.
+pub struct PageParsed {
+    pub blocks: Vec<Block>,
+    pub data_pictures: Vec<Vec<u8>>,
+    pub budget: Budget,
 }
 
 /// Every `cid:` the HTML refers to, lower case.
@@ -91,6 +100,24 @@ pub fn page_blocks(
     (b.blocks, b.budget)
 }
 
+/// Like [`page_blocks`], styled with `pal` for theme-responsive standalone HTML previews
+/// (themed link, code, blockquote and header-table styling, plus `data:` URI pictures).
+pub fn page_blocks_in(
+    html: &str,
+    budget: Budget,
+    pal: &Palette,
+    size_of: &mut dyn FnMut(&str) -> Option<(i32, i32)>,
+    local: &mut dyn FnMut(&str) -> Option<String>,
+) -> PageParsed {
+    let mut b = Builder::new(size_of);
+    b.budget = budget;
+    b.local = Some(local);
+    b.pal = Some(*pal);
+    b.feed(html);
+    b.end_all();
+    PageParsed { blocks: b.blocks, data_pictures: b.data_pictures, budget: b.budget }
+}
+
 impl Builder<'_> {
     fn feed(&mut self, html: &str) {
         for tok in Tokens::new(html) {
@@ -100,8 +127,11 @@ impl Builder<'_> {
             match tok {
                 Token::Text(t) => self.text(&t),
                 Token::Start { name, attrs, closed } => {
+                    let is_void = VOID.contains(&name.as_str());
                     self.start(&name, &attrs);
-                    if closed || VOID.contains(&name.as_str()) {
+                    if closed && !is_void {
+                        self.end(&name, false);
+                    } else if is_void {
                         self.end(&name, true);
                     }
                 }
@@ -184,7 +214,7 @@ impl Iterator for Tokens<'_> {
             if closing {
                 return Some(Token::End(name));
             }
-            if RAW.contains(&name.as_str()) {
+            if !closed && RAW.contains(&name.as_str()) {
                 self.raw = Some(name.clone());
             }
             return Some(Token::Start { name, attrs, closed });
@@ -374,6 +404,7 @@ struct BlockStyle {
     /// Extra left indent, twips.
     indent: i32,
     pre: bool,
+    quote: bool,
 }
 
 /// Most open elements kept track of. Every piece of text looks at each of them for its
@@ -389,6 +420,8 @@ struct Frame {
     run: RunStyle,
     block: BlockStyle,
     hidden: bool,
+    link: Option<String>,
+    anchor_id: Option<usize>,
 }
 
 /// A CSS length in twips.
@@ -482,6 +515,7 @@ struct TableBuild {
     /// Widths from the cells, per row: px (`Some(px)`), percent (`Some(-pct)`), or unknown.
     widths: Vec<Vec<(usize, Option<i32>)>>,
     borders: bool,
+    has_header: bool,
     /// The frame depth where the table started.
     depth: usize,
     cell: Option<CellBuild>,
@@ -516,6 +550,11 @@ struct Builder<'a> {
     data_pictures: Vec<Vec<u8>>,
     /// Names the picture a relative `src` points at (see [`page_blocks`]); email has none.
     local: Option<&'a mut dyn FnMut(&str) -> Option<String>>,
+    /// Optional theme palette for standalone HTML pages (`None` for emails and EPUBs).
+    pal: Option<Palette>,
+    /// Monotonic id for `<a href=...>` elements so leading whitespace before a link stays outside it.
+    anchor_seq: usize,
+    last_inline_anchor: Option<usize>,
 }
 
 impl<'a> Builder<'a> {
@@ -533,6 +572,9 @@ impl<'a> Builder<'a> {
             space: false,
             data_pictures: Vec::new(),
             local: None,
+            pal: None,
+            anchor_seq: 0,
+            last_inline_anchor: None,
         }
     }
 
@@ -546,6 +588,31 @@ impl<'a> Builder<'a> {
         self.frames.iter().rev().fold(RunStyle::default(), |acc, f| acc.over(f.run))
     }
 
+    fn run_without_anchor(&self) -> RunStyle {
+        self.frames
+            .iter()
+            .rev()
+            .filter(|f| f.tag != "a")
+            .fold(RunStyle::default(), |acc, f| acc.over(f.run))
+    }
+
+    fn active_link(&self) -> Option<&str> {
+        self.frames.iter().rev().find(|f| f.tag == "a").and_then(|f| f.link.as_deref())
+    }
+
+    fn active_anchor_id(&self) -> Option<usize> {
+        self.frames.iter().rev().find(|f| f.tag == "a").and_then(|f| f.anchor_id)
+    }
+
+    fn prev_link(&self) -> Option<&str> {
+        let last_idx = self.para.inlines.len().checked_sub(1)?;
+        self.para.links.last().filter(|(i, _)| *i == last_idx).map(|(_, u)| u.as_str())
+    }
+
+    fn heading_level(&self) -> Option<u8> {
+        self.frames.iter().rev().find_map(|f| heading_tag_level(&f.tag))
+    }
+
     fn block(&self) -> BlockStyle {
         let mut b = BlockStyle::default();
         for f in &self.frames {
@@ -554,8 +621,20 @@ impl<'a> Builder<'a> {
                 b.align = f.block.align;
             }
             b.pre |= f.block.pre;
+            b.quote |= f.block.quote;
         }
         b
+    }
+
+    fn apply_para_theme(&self, para: &mut Para, b: BlockStyle) {
+        if let Some(pal) = self.pal {
+            if b.pre {
+                para.bg = Some(pal.code_bg);
+            } else if b.quote {
+                para.quote_bar = Some(if pal.dark { pal.freeze } else { pal.accent });
+                para.bg = Some(pal.panel);
+            }
+        }
     }
 
     fn hidden(&self) -> bool {
@@ -571,6 +650,7 @@ impl<'a> Builder<'a> {
         let para = std::mem::take(&mut self.para);
         self.space = false;
         self.para_open = false;
+        self.last_inline_anchor = None;
         if para.inlines.is_empty() && para.label.is_none() {
             return;
         }
@@ -579,6 +659,19 @@ impl<'a> Builder<'a> {
         while matches!(para.inlines.last(), Some(Inline::Break)) && para.inlines.len() > 1 {
             para.inlines.pop();
         }
+        if para.heading.is_none() {
+            if let Some(level) = self.heading_level() {
+                let title = para_plain_text(&para);
+                if !title.is_empty() {
+                    para.heading = Some((level, title));
+                    if level == 1 {
+                        if let Some(pal) = self.pal {
+                            para.rule_below = Some(pal.rule);
+                        }
+                    }
+                }
+            }
+        }
         self.blocks.push(Block::Para(para));
     }
 
@@ -586,28 +679,46 @@ impl<'a> Builder<'a> {
     fn open_para(&mut self, before: i32, after: i32) {
         self.flush();
         let b = self.block();
-        self.para = Para { before, after, indent: b.indent, align: b.align.unwrap_or_default(), mark: self.run(), ..Para::default() };
+        let mut para = Para { before, after, indent: b.indent, align: b.align.unwrap_or_default(), mark: self.run(), ..Para::default() };
+        self.apply_para_theme(&mut para, b);
+        self.para = para;
         self.para_open = true;
     }
 
     fn ensure_para(&mut self) {
         if !self.para_open && self.para.inlines.is_empty() {
             let b = self.block();
-            self.para = Para { indent: b.indent, align: b.align.unwrap_or_default(), mark: self.run(), ..Para::default() };
+            let mut para = Para { indent: b.indent, align: b.align.unwrap_or_default(), mark: self.run(), ..Para::default() };
+            self.apply_para_theme(&mut para, b);
+            self.para = para;
             self.para_open = true;
         }
     }
 
-    fn push_text(&mut self, t: &str) {
+    fn push_text_styled(&mut self, t: &str, style: RunStyle, cur_url: Option<String>, anchor_id: Option<usize>) {
         let t = self.budget.text(t);
         if t.is_empty() {
             return;
         }
-        let style = self.run();
+        let same_url = self.prev_link() == cur_url.as_deref();
         match self.para.inlines.last_mut() {
-            Some(Inline::Text(s, st)) if *st == style => s.push_str(t),
-            _ => self.para.inlines.push(Inline::Text(t.to_string(), style)),
+            Some(Inline::Text(s, st)) if *st == style && same_url => s.push_str(t),
+            _ => {
+                let idx = self.para.inlines.len();
+                self.para.inlines.push(Inline::Text(t.to_string(), style));
+                if let Some(url) = cur_url {
+                    self.para.links.push((idx, url));
+                }
+            }
         }
+        self.last_inline_anchor = anchor_id;
+    }
+
+    fn push_text(&mut self, t: &str) {
+        let style = self.run();
+        let cur_url = self.active_link().map(str::to_string);
+        let anchor_id = self.active_anchor_id();
+        self.push_text_styled(t, style, cur_url, anchor_id);
     }
 
     fn text(&mut self, t: &str) {
@@ -640,7 +751,14 @@ impl<'a> Builder<'a> {
             if self.space {
                 let after_break = out.is_empty() && matches!(self.para.inlines.last(), Some(Inline::Break));
                 if (self.has_content() || !out.is_empty()) && !after_break {
-                    out.push(' ');
+                    let active_anchor = self.active_anchor_id();
+                    if out.is_empty() && active_anchor.is_some() && self.last_inline_anchor != active_anchor {
+                        self.ensure_para();
+                        let outer_style = self.run_without_anchor();
+                        self.push_text_styled(" ", outer_style, None, None);
+                    } else {
+                        out.push(' ');
+                    }
                 }
                 self.space = false;
             }
@@ -656,7 +774,9 @@ impl<'a> Builder<'a> {
         let style = attr(attrs, "style").unwrap_or("");
         let mut run = RunStyle::default();
         let mut block = BlockStyle::default();
-        let mut hidden = false;
+        let mut hidden = RAW.contains(&name);
+        let mut link: Option<String> = None;
+        let mut anchor_id: Option<usize> = None;
         let mut margins: (Option<i32>, Option<i32>, Option<i32>) = (None, None, None); // top, bottom, left
         let mut shade = None;
         let mut border = false;
@@ -667,7 +787,12 @@ impl<'a> Builder<'a> {
                 "color" => run.color = color(v),
                 "font-weight" => run.bold = Some(v == "bold" || v == "bolder" || v.parse::<u32>().is_ok_and(|n| n >= 600)),
                 "font-style" => run.italic = Some(v == "italic" || v == "oblique"),
-                "text-decoration" | "text-decoration-line" => run.underline = Some(v.contains("underline")),
+                "text-decoration" | "text-decoration-line" => {
+                    run.underline = Some(v.contains("underline"));
+                    if v.contains("line-through") {
+                        run.strike = Some(true);
+                    }
+                }
                 "font-size" => run.size_pt = font_size(v, self.run().size_pt),
                 "font-family" => run.family = Some(family_for(v.split(',').next().unwrap_or(v).trim_matches(['"', '\'', ' ']))),
                 "text-align" => block.align = align(v),
@@ -709,16 +834,33 @@ impl<'a> Builder<'a> {
             "b" | "strong" => run.bold = run.bold.or(Some(true)),
             "i" | "em" | "cite" | "dfn" | "var" => run.italic = run.italic.or(Some(true)),
             "u" | "ins" => run.underline = run.underline.or(Some(true)),
-            "code" | "tt" | "kbd" | "samp" => run.family = run.family.or(Some(crate::documents::Family::Mono)),
+            "s" | "del" | "strike" => run.strike = run.strike.or(Some(true)),
+            "code" | "tt" | "kbd" | "samp" => {
+                run.family = run.family.or(Some(crate::documents::Family::Mono));
+                if let Some(pal) = self.pal {
+                    if !self.block().pre {
+                        run.bg = run.bg.or(Some(pal.code_bg));
+                        run.color = run.color.or(Some(pal.code));
+                        run.size_pt = run.size_pt.or(Some(10.0));
+                    }
+                }
+            }
             "pre" => {
                 run.family = run.family.or(Some(crate::documents::Family::Mono));
                 block.pre = true;
+                if self.pal.is_some() {
+                    run.size_pt = run.size_pt.or(Some(10.0));
+                }
             }
             "small" | "sub" | "sup" => run.size_pt = run.size_pt.or(Some(self.run().size_pt.unwrap_or(11.0) * 0.83)),
             "big" => run.size_pt = run.size_pt.or(Some(self.run().size_pt.unwrap_or(11.0) * 1.2)),
             "a" if attr(attrs, "href").is_some() => {
-                run.color = run.color.or(Some(LINK));
+                let link_col = self.pal.map_or(LINK, |p| p.link);
+                run.color = run.color.or(Some(link_col));
                 run.underline = run.underline.or(Some(true));
+                link = attr(attrs, "href").and_then(external_http_url);
+                self.anchor_seq += 1;
+                anchor_id = Some(self.anchor_seq);
             }
             "font" => {
                 if let Some(c) = attr(attrs, "color").and_then(color) {
@@ -740,9 +882,25 @@ impl<'a> Builder<'a> {
                 run.size_pt = run.size_pt.or(Some(PT[level]));
             }
             "th" => run.bold = run.bold.or(Some(true)),
-            "blockquote" => block.indent += QUOTE_INDENT,
+            "blockquote" => {
+                block.quote = true;
+                if self.pal.is_none() {
+                    block.indent += QUOTE_INDENT;
+                } else if self.block().quote {
+                    block.indent += LIST_INDENT;
+                }
+            }
             "body" => {}
             _ => {}
+        }
+        // Keep dark-mode standalone HTML pages readable even when inline CSS sets dark text or white bg.
+        if self.pal.is_some_and(|p| p.dark) {
+            if shade.is_some_and(|c| color_luma(c) > 0.70) {
+                shade = None;
+            }
+            if run.color.is_some_and(|c| color_luma(c) < 0.30) && shade.is_none() {
+                run.color = None;
+            }
         }
         if let (Some(l), true) = (margins.2, matches!(name, "p" | "div" | "blockquote" | "ul" | "ol")) {
             if name != "blockquote" {
@@ -781,6 +939,7 @@ impl<'a> Builder<'a> {
                     rows: Vec::new(),
                     widths: Vec::new(),
                     borders: b || border,
+                    has_header: false,
                     depth: self.frames.len(),
                     cell: None,
                     in_row: false,
@@ -805,7 +964,15 @@ impl<'a> Builder<'a> {
                 } else {
                     self.flush();
                     let span = attr(attrs, "colspan").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 64);
-                    let shade = shade.or_else(|| attr(attrs, "bgcolor").and_then(color));
+                    let mut cell_shade = shade.or_else(|| attr(attrs, "bgcolor").and_then(color));
+                    if self.pal.is_some_and(|p| p.dark) && cell_shade.is_some_and(|c| color_luma(c) > 0.70) {
+                        cell_shade = None;
+                    }
+                    if name == "th" {
+                        if let Some(pal) = self.pal {
+                            cell_shade = cell_shade.or(Some(pal.code_bg));
+                        }
+                    }
                     let width = width_of(attr(attrs, "width")).or_else(|| width_css.as_deref().and_then(|w| width_of(Some(w))));
                     let outer = std::mem::take(&mut self.blocks);
                     let depth = self.frames.len();
@@ -816,7 +983,8 @@ impl<'a> Builder<'a> {
                             t.in_row = true;
                         }
                         t.borders |= border;
-                        t.cell = Some(CellBuild { span, shade, width, outer, depth, bold: name == "th" });
+                        t.has_header |= name == "th";
+                        t.cell = Some(CellBuild { span, shade: cell_shade, width, outer, depth, bold: name == "th" });
                     }
                 }
             }
@@ -835,13 +1003,13 @@ impl<'a> Builder<'a> {
                 let (t, b, _) = margins;
                 // Opened after the frame, below.
                 self.flush();
-                self.push_frame(Frame { tag: name.to_string(), run, block, hidden });
+                self.push_frame(Frame { tag: name.to_string(), run, block, hidden, link, anchor_id });
                 self.open_para(t.unwrap_or(0).max(0), b.unwrap_or(default_after).max(0));
                 return;
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.flush();
-                self.push_frame(Frame { tag: name.to_string(), run, block, hidden });
+                self.push_frame(Frame { tag: name.to_string(), run, block, hidden, link, anchor_id });
                 self.open_para(margins.0.unwrap_or(180), margins.1.unwrap_or(80));
                 return;
             }
@@ -852,7 +1020,7 @@ impl<'a> Builder<'a> {
                     block.indent += QUOTE_INDENT;
                 }
                 if name == "blockquote" || name == "pre" {
-                    self.push_frame(Frame { tag: name.to_string(), run, block, hidden });
+                    self.push_frame(Frame { tag: name.to_string(), run, block, hidden, link, anchor_id });
                     self.open_para(margins.0.unwrap_or(60), margins.1.unwrap_or(60));
                     if name == "blockquote" {
                         // Blockquote content starts its own paragraphs; this one only sets spacing.
@@ -866,11 +1034,11 @@ impl<'a> Builder<'a> {
         if VOID.contains(&name) {
             return;
         }
-        self.push_frame(Frame { tag: name.to_string(), run, block, hidden });
+        self.push_frame(Frame { tag: name.to_string(), run, block, hidden, link, anchor_id });
         if name == "li" {
             let label = self.list_label();
             let b = self.block();
-            self.para = Para {
+            let mut para = Para {
                 indent: b.indent,
                 hanging: LIST_INDENT,
                 align: b.align.unwrap_or_default(),
@@ -878,6 +1046,8 @@ impl<'a> Builder<'a> {
                 label: label.map(|l| (l, self.run())),
                 ..Para::default()
             };
+            self.apply_para_theme(&mut para, b);
+            self.para = para;
             self.para_open = true;
         }
         if let Some(c) = self.tables.last_mut().and_then(|t| t.cell.as_mut()) {
@@ -1013,7 +1183,8 @@ impl<'a> Builder<'a> {
             self.blocks.extend(cell.blocks);
             return;
         }
-        self.blocks.push(Block::Table(Table { grid, rows, borders: t.borders, ..Table::default() }));
+        let three_line = self.pal.is_some() && !t.borders && t.has_header;
+        self.blocks.push(Block::Table(Table { grid, rows, borders: t.borders, three_line }));
     }
 
     fn end(&mut self, name: &str, void: bool) {
@@ -1076,6 +1247,54 @@ impl<'a> Builder<'a> {
         let Flowed { blocks, .. } = self.budget.finish(self.blocks);
         Parsed { blocks, data_pictures: self.data_pictures }
     }
+}
+
+fn heading_tag_level(tag: &str) -> Option<u8> {
+    match tag {
+        "h1" => Some(1),
+        "h2" => Some(2),
+        "h3" => Some(3),
+        "h4" => Some(4),
+        "h5" => Some(5),
+        "h6" => Some(6),
+        _ => None,
+    }
+}
+
+fn para_plain_text(para: &Para) -> String {
+    let mut out = String::new();
+    for inl in &para.inlines {
+        match inl {
+            Inline::Text(t, _) => out.push_str(t),
+            Inline::Break => {
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+            }
+            Inline::Picture { .. } | Inline::Placeholder { .. } => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Keeps only `http://` and `https://` links for safe external browser opening, normalizing
+/// the scheme to lowercase.
+fn external_http_url(raw: &str) -> Option<String> {
+    let url = raw.trim();
+    if url.len() <= 8 {
+        return None;
+    }
+    if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        Some(format!("http://{}", &url[7..]))
+    } else if url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        Some(format!("https://{}", &url[8..]))
+    } else {
+        None
+    }
+}
+
+fn color_luma(c: Color) -> f32 {
+    (0.299 * c.r as f32 + 0.587 * c.g as f32 + 0.114 * c.b as f32) / 255.0
 }
 
 fn align(v: &str) -> Option<Align> {
@@ -1178,6 +1397,7 @@ mod tests {
                 Block::Rule => out.push("---".to_string()),
                 Block::CodeBox { raw, .. } => out.push(raw.clone()),
                 Block::ThinkBox { body, .. } => out.extend(texts(body)),
+                Block::Diagram(d) => out.push(d.raw.clone()),
             }
         }
         out
@@ -1283,4 +1503,62 @@ mod tests {
         assert_eq!(decode_entities("a &amp; b &lt;&gt; &#233;&#x20AC;&nbsp;&bogus; &#150;"), "a & b <> é€\u{a0}&bogus; –");
     }
 
+    #[test]
+    fn headings_populate_para_heading_levels() {
+        let p = blocks(
+            "<h1>Main <em>Title</em></h1><h2>Sub<br>Heading</h2><h3>Section 3</h3><h6>Tiny</h6><h2>   </h2>",
+            &mut |_| None,
+        );
+        let headings: Vec<(u8, String)> = p
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Para(para) => para.heading.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headings,
+            vec![
+                (1, "Main Title".to_string()),
+                (2, "Sub Heading".to_string()),
+                (3, "Section 3".to_string()),
+                (6, "Tiny".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn external_http_links_populate_para_links_and_non_http_do_not() {
+        let p = blocks(
+            "<p>Visit <a href=\"https://example.com/docs\">Docs <b>Home</b></a> and <a href=\"HTTP://EXAMPLE.ORG/a\">Org</a> or <a href=\"javascript:alert(1)\">JS</a></p>",
+            &mut |_| None,
+        );
+        let Block::Para(para) = &p.blocks[0] else { panic!("expected paragraph") };
+        let linked: Vec<(&str, &str)> = para
+            .links
+            .iter()
+            .filter_map(|(idx, url)| match para.inlines.get(*idx) {
+                Some(Inline::Text(t, _)) => Some((t.as_str(), url.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            linked,
+            vec![
+                ("Docs", "https://example.com/docs"),
+                (" Home", "https://example.com/docs"),
+                ("Org", "http://EXAMPLE.ORG/a"),
+            ]
+        );
+        assert!(para.links.windows(2).all(|w| w[0].0 < w[1].0), "links must be sorted ascending");
+    }
+
+    #[test]
+    fn title_style_script_and_self_closing_raw_tags_are_skipped() {
+        let html = "<html><head><title>Page Title</title><script src=\"a.js\"/><style>p{color:red}</style></head><body><p>Body Text</p></body></html>";
+        assert_eq!(parse(html), vec!["Body Text"]);
+        let html2 = "<title/><h1>Visible</h1><a href=\"https://example.com\"/>Plain";
+        assert_eq!(parse(html2), vec!["Visible", "Plain"]);
+    }
 }

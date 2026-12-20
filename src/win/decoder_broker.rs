@@ -271,16 +271,22 @@ impl Drop for HandleGuard {
     }
 }
 
-/// Strict extension allowlist for Word COM -> PDF conversion (rejects arbitrary file read
-/// oracles and alternate data streams).
-fn is_allowed_word_ext(path: &Path) -> bool {
+/// Strict extension allowlist for Office COM -> PDF conversion (Word + PowerPoint OpenXML;
+/// rejects arbitrary file read oracles and alternate data streams).
+fn is_allowed_office_ext(path: &Path) -> bool {
     let text = path.to_string_lossy();
     if text.get(2..).is_some_and(|rest| rest.contains(':')) {
         return false;
     }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "docx" | "docm" | "dotx" | "dotm"))
+    if path.file_name().is_some_and(|n| n.to_string_lossy().contains(':')) {
+        return false;
+    }
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "docx" | "docm" | "dotx" | "dotm" | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm"
+        )
+    })
 }
 
 fn spawn_word_worker() -> Result<WordWorkerProc, String> {
@@ -449,7 +455,7 @@ fn process_word_pdf(generation: u64, pending: PendingWordReq) {
         super::container::verify_plain_file(&req.path)
     };
 
-    let Some(source_path) = verified_path.filter(|p| is_allowed_word_ext(p)) else {
+    let Some(source_path) = verified_path.filter(|p| is_allowed_office_ext(p)) else {
         if !is_stale_generation(generation) && hwnd_belongs_to(target_hwnd, req.pid) {
             notify_word_pdf_error(target_hwnd, &req.path, "文件路径安全校验未通过");
         }
@@ -531,7 +537,7 @@ fn process_word_pdf(generation: u64, pending: PendingWordReq) {
 }
 
 fn dispatch_word_pdf(req: WordPdfRequest) -> bool {
-    if !is_allowed_word_ext(&req.path) {
+    if !is_allowed_office_ext(&req.path) {
         return false;
     }
     let target_hwnd = HWND(req.hwnd as *mut _);
@@ -674,5 +680,40 @@ pub fn spawn(broker: HWND, input: &PhotoInput) -> io::Result<Pipes> {
             stdout: Box::new(File::from_raw_handle(from_child.0)),
             process: Box::new(Brokered(HANDLE(result as *mut _))),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn office_extension_allowlist_covers_word_and_powerpoint_only() {
+        for good in [
+            r"C:\docs\a.docx",
+            r"C:\docs\a.DOCM",
+            r"C:\docs\a.dotx",
+            r"C:\docs\a.DOTM",
+            r"C:\decks\slides.pptx",
+            r"C:\decks\slides.PPTM",
+            r"C:\decks\show.ppsx",
+            r"C:\decks\show.PPSM",
+            r"C:\decks\tpl.potx",
+            r"C:\decks\tpl.POTM",
+        ] {
+            assert!(is_allowed_office_ext(Path::new(good)), "must allow {good}");
+        }
+        for bad in [
+            r"C:\docs\old.doc",
+            r"C:\decks\old.ppt",
+            r"C:\docs\note.txt",
+            r"C:\docs\doc.pdf",
+            r"C:\docs\run.exe",
+            r"C:\docs\evil.txt:fake.docx",
+            r"C:\decks\evil.txt:fake.pptx",
+            r"C:\decks\noext",
+        ] {
+            assert!(!is_allowed_office_ext(Path::new(bad)), "must reject {bad}");
+        }
     }
 }

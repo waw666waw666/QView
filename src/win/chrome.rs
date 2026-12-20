@@ -35,6 +35,8 @@ pub enum HitZone {
     SysBtn(usize),
     Brick(String),
     BackBtn,
+    PrevSibling,
+    NextSibling,
     Breadcrumb(usize),
     MoreBtn,
     SettingsBtn,
@@ -60,6 +62,8 @@ pub enum ChromeAction {
     Close,
     GoBack,
     GoBackTo(usize),
+    PrevSibling,
+    NextSibling,
     Brick(String),
     OpenSettings,
     JumpOutline(usize),
@@ -78,6 +82,8 @@ pub enum ChromeAction {
     CopyFilePath,
     OpenSearch,
     ToggleWrap,
+    ToggleHtmlMode,
+    ToggleHexMode,
     None,
 }
 
@@ -114,6 +120,9 @@ pub struct ChromeContext<'a> {
     pub search_match: Option<(usize, usize)>,
     pub docx_exact_mode: Option<bool>,
     pub docx_upgrading: bool,
+    pub html_rendered_mode: Option<bool>,
+    pub is_hex: bool,
+    pub can_toggle_hex: bool,
     pub md_filter_ai: Option<bool>,
     pub image_checker: bool,
     pub default_app: Option<&'a str>,
@@ -814,6 +823,7 @@ impl ChromeState {
             let btn_y = (topbar_h - btn_h) / 2;
             let gap = px(3);
             let in_subview = !ctx.subview_trail.is_empty();
+            let show_sibling_nav = !in_subview && ctx.client_w >= px(520);
 
             // Always anchor the subview "← 返回" pill at the far left of the 44px topbar (x = 8px)
             // so Back navigation stays in one predictable OS-native corner across all toolbar docks.
@@ -831,7 +841,13 @@ impl ChromeState {
             match ctx.ui_cfg.toolbar_pos {
                 ToolbarPos::TopLeft => {
                     let mut x = left_cursor;
-                    let title_reserve = if in_subview { px(190) } else { px(140) };
+                    let title_reserve = if in_subview {
+                        px(190)
+                    } else if show_sibling_nav {
+                        px(200)
+                    } else {
+                        px(140)
+                    };
                     let max_tb_x = (right_cursor - title_reserve).max(x + btn_h + px(16));
                     for b in &outer_bricks {
                         let bw = self.brick_width(b, show_labels, m);
@@ -843,23 +859,34 @@ impl ChromeState {
                         x += bw + gap;
                     }
                     // Unified tool cluster: `···` sits directly after the outer buttons, followed by
-                    // one crisp divider before the file icon + title/breadcrumb zone.
+                    // one crisp divider before the sibling nav + file icon/title zone.
                     let mr = Rect::new(x, btn_y, btn_h, btn_h);
                     more_anchor = mr;
                     self.draw_more_button(&mut frame, mr, &ui);
                     x = mr.right() + px(8);
                     frame.fill(Rect::new(x, (topbar_h - px(16)) / 2, 1, px(16)), ui.border_strong);
-                    x += px(10);
+                    if show_sibling_nav && right_cursor - (x + px(8)) >= px(156) {
+                        let nav_right = self.draw_topbar_sibling_nav(&mut frame, x + px(8), topbar_h, &ui);
+                        x = nav_right + px(8);
+                    } else {
+                        x += px(10);
+                    }
 
                     self.draw_topbar_title(&mut frame, x, right_cursor - px(4), topbar_h, ctx, &ui, m);
                 }
                 ToolbarPos::TopRight => {
+                    let mut title_left = if in_subview { left_cursor + px(2) } else { px(12) };
+                    if show_sibling_nav && right_cursor - px(10) >= px(220) {
+                        let nav_right = self.draw_topbar_sibling_nav(&mut frame, px(10), topbar_h, &ui);
+                        let sep_x = nav_right + px(7);
+                        frame.fill(Rect::new(sep_x, (topbar_h - px(16)) / 2, 1, px(16)), ui.border_strong);
+                        title_left = sep_x + px(9);
+                    }
                     // Unified right-aligned tool cluster before `right_cursor` (and clear of TopRight gear).
                     let mr = Rect::new(right_cursor - btn_h, btn_y, btn_h, btn_h);
                     more_anchor = mr;
                     self.draw_more_button(&mut frame, mr, &ui);
                     let mut rx = mr.x - gap;
-                    let title_left = if in_subview { left_cursor + px(2) } else { px(12) };
                     let min_title_room = title_left + if in_subview { px(180) } else { px(170) };
                     for b in outer_bricks.iter().rev() {
                         let bw = self.brick_width(b, show_labels, m);
@@ -874,7 +901,13 @@ impl ChromeState {
                     self.draw_topbar_title(&mut frame, title_left, title_right, topbar_h, ctx, &ui, m);
                 }
                 ToolbarPos::LeftRail | ToolbarPos::BottomCenter => {
-                    let title_left = if in_subview { left_cursor + px(2) } else { px(12) };
+                    let mut title_left = if in_subview { left_cursor + px(2) } else { px(12) };
+                    if show_sibling_nav && right_cursor - px(10) >= px(180) {
+                        let nav_right = self.draw_topbar_sibling_nav(&mut frame, px(10), topbar_h, &ui);
+                        let sep_x = nav_right + px(7);
+                        frame.fill(Rect::new(sep_x, (topbar_h - px(16)) / 2, 1, px(16)), ui.border_strong);
+                        title_left = sep_x + px(9);
+                    }
                     self.draw_topbar_title(&mut frame, title_left, right_cursor - px(4), topbar_h, ctx, &ui, m);
                 }
             }
@@ -1187,6 +1220,8 @@ impl ChromeState {
                 self.pressed_hit = Some(zone.clone());
                 return match zone {
                     HitZone::BackBtn => ChromeAction::GoBack,
+                    HitZone::PrevSibling => ChromeAction::PrevSibling,
+                    HitZone::NextSibling => ChromeAction::NextSibling,
                     HitZone::Brick(id) => ChromeAction::Brick(id.clone()),
                     HitZone::MoreBtn => {
                         self.more_open = !self.more_open;
@@ -1627,6 +1662,49 @@ impl ChromeState {
         Some(btn_r.right())
     }
 
+    /// Draws subtle compact `<` and `>` sibling-file switcher pills (24×24px) in the topbar,
+    /// returning the right edge of the `>` button.
+    fn draw_topbar_sibling_nav(
+        &mut self,
+        frame: &mut Frame,
+        left_x: i32,
+        topbar_h: i32,
+        ui: &UiColors,
+    ) -> i32 {
+        let px = |v: i32| scale_px(v, self.scale);
+        let btn_s = px(24);
+        let btn_y = (topbar_h - btn_s) / 2;
+        let gap = px(2);
+        let icon_s = px(12);
+        let stroke = (1.4 * self.scale).max(1.2);
+        let prev_r = Rect::new(left_x, btn_y, btn_s, btn_s);
+        let next_r = Rect::new(prev_r.right() + gap, btn_y, btn_s, btn_s);
+
+        for (rect, zone, is_left, tip_title, tip_key) in [
+            (prev_r, HitZone::PrevSibling, true, "上一个文件", "Alt+←"),
+            (next_r, HitZone::NextSibling, false, "下一个文件", "Alt+→"),
+        ] {
+            let pressed = self.pressed_hit.as_ref() == Some(&zone);
+            let hovered = self.hover_hit.as_ref() == Some(&zone);
+            if pressed {
+                ui_icons::rounded_box(frame, rect, px(6) as f32, Some(ui.surface_press), None);
+            } else if hovered {
+                ui_icons::rounded_box(frame, rect, px(6) as f32, Some(ui.surface_hover), None);
+            }
+            let fg = if pressed || hovered { ui.text } else { ui.text_muted };
+            let ir = Rect::new(
+                rect.x + (rect.w - icon_s) / 2,
+                rect.y + (rect.h - icon_s) / 2,
+                icon_s,
+                icon_s,
+            );
+            draw_chevron_h(frame, ir, is_left, fg, stroke);
+            self.buttons.push((rect, zone, tip_title.into(), tip_key.into()));
+        }
+
+        next_r.right()
+    }
+
     fn draw_topbar_title(
         &mut self,
         frame: &mut Frame,
@@ -1885,6 +1963,8 @@ impl ChromeState {
         let hdr_title = match ctx.doc_kind {
             "markdown" => "Markdown 大纲",
             "pdf" => "PDF 书签",
+            "pptx" => "幻灯片目录",
+            "html" => "网页大纲",
             _ => "文档目录",
         };
         let hdr_style = TextStyle { bold: true, ..TextStyle::sized(px(12)).colored(ui.text_2) };
@@ -2225,6 +2305,15 @@ impl ChromeState {
                 enabled: true,
                 action: ChromeAction::Brick("img_checker".into()),
             });
+        } else if ctx.doc_kind == "video" {
+            rows.push(CtxRow::Item {
+                icon: CtxIcon::Ui(UiIcon::Copy),
+                title: "复制当前视频帧",
+                key: "Ctrl+C",
+                active: false,
+                enabled: true,
+                action: ChromeAction::CopyImage,
+            });
         }
         rows.push(CtxRow::Item {
             icon: CtxIcon::Ui(UiIcon::Copy),
@@ -2259,7 +2348,17 @@ impl ChromeState {
             enabled: true,
             action: ChromeAction::OpenSearch,
         });
-        if ctx.doc_kind == "text" {
+        if ctx.html_rendered_mode.is_some() {
+            rows.push(CtxRow::Item {
+                icon: CtxIcon::Ui(UiIcon::DocMode),
+                title: "切换网页视图 / HTML 源码",
+                key: "M",
+                active: ctx.html_rendered_mode == Some(true),
+                enabled: true,
+                action: ChromeAction::ToggleHtmlMode,
+            });
+        }
+        if ctx.doc_kind == "text" || ctx.html_rendered_mode == Some(false) {
             rows.push(CtxRow::Item {
                 icon: CtxIcon::Ui(UiIcon::DocMode),
                 title: "切换自动换行",
@@ -2267,6 +2366,16 @@ impl ChromeState {
                 active: false,
                 enabled: true,
                 action: ChromeAction::ToggleWrap,
+            });
+        }
+        if ctx.can_toggle_hex {
+            rows.push(CtxRow::Item {
+                icon: CtxIcon::Ui(UiIcon::DocMode),
+                title: if ctx.is_hex { "返回常规预览" } else { "以十六进制 (Hex) 查看" },
+                key: "Ctrl+Shift+H",
+                active: ctx.is_hex,
+                enabled: true,
+                action: ChromeAction::ToggleHexMode,
             });
         }
         rows.push(CtxRow::Item {
@@ -2281,7 +2390,7 @@ impl ChromeState {
         let row_h = px(32);
         let sep_h = px(9);
         let pad_v = px(6);
-        let popup_w = px(236).min((ctx.client_w - px(16)).max(px(160)));
+        let popup_w = px(264).min((ctx.client_w - px(16)).max(px(160)));
         let popup_h: i32 = pad_v * 2
             + rows
                 .iter()
@@ -2662,15 +2771,17 @@ fn build_brick(id: &str, ctx: &ChromeContext<'_>, ui: &UiColors) -> Option<Brick
                     "转换中"
                 } else if exact {
                     "打印页"
+                } else if ctx.doc_kind == "pptx" {
+                    "原生"
                 } else {
                     "流式"
                 };
                 let tip = if ctx.docx_upgrading {
-                    "正在转换 Word 打印页"
+                    "正在转换 Office 精确打印页"
                 } else if exact {
-                    "切换为极速流式排版"
+                    "切换为极速原生视图"
                 } else {
-                    "切换为 Word 打印页"
+                    "切换为 Office 精确打印页"
                 };
                 return Some(BrickSpec {
                     id: "context".into(),
@@ -2679,6 +2790,16 @@ fn build_brick(id: &str, ctx: &ChromeContext<'_>, ui: &UiColors) -> Option<Brick
                     tip_title: tip.into(),
                     tip_key: "M".into(),
                     active: exact || ctx.docx_upgrading,
+                });
+            }
+            if let Some(rendered) = ctx.html_rendered_mode {
+                return Some(BrickSpec {
+                    id: "context".into(),
+                    icon: UiIcon::DocMode,
+                    label: if rendered { "网页" } else { "源码" }.into(),
+                    tip_title: if rendered { "切换为 HTML 源码" } else { "切换为网页渲染视图" }.into(),
+                    tip_key: "M".into(),
+                    active: rendered,
                 });
             }
             if ctx.view_key.is_some() {
@@ -2700,7 +2821,7 @@ fn build_brick(id: &str, ctx: &ChromeContext<'_>, ui: &UiColors) -> Option<Brick
                 id: "context".into(),
                 icon: UiIcon::DocMode,
                 label: "打印页".into(),
-                tip_title: if exact { "切换为极速流式排版" } else { "切换为 Word 打印页" }.into(),
+                tip_title: if exact { "切换为极速原生视图" } else { "切换为 Office 精确打印页" }.into(),
                 tip_key: "M".into(),
                 active: exact || ctx.docx_upgrading,
             })
@@ -2807,6 +2928,23 @@ fn draw_chevron_v(frame: &mut Frame, rect: Rect, up: bool, color: Color, stroke_
         vec![Seg::Move(px(4.5), py(11.2)), Seg::Line(px(9.0), py(6.6)), Seg::Line(px(13.5), py(11.2))]
     } else {
         vec![Seg::Move(px(4.5), py(6.8)), Seg::Line(px(9.0), py(11.4)), Seg::Line(px(13.5), py(6.8))]
+    };
+    frame.shape(rect, Arc::new(Vector { segs, fill: None, pen: Some(pen) }));
+}
+
+/// Crisp left/right chevron for topbar sibling file switching buttons.
+fn draw_chevron_h(frame: &mut Frame, rect: Rect, left: bool, color: Color, stroke_px: f32) {
+    let side = rect.w.min(rect.h).max(8) as f32;
+    let s = side / 18.0;
+    let ox = (rect.w as f32 - side) * 0.5;
+    let oy = (rect.h as f32 - side) * 0.5;
+    let px = |x: f32| ox + x * s;
+    let py = |y: f32| oy + y * s;
+    let pen = Pen { color, width: stroke_px.max(1.2), dash: Dash::Solid };
+    let segs = if left {
+        vec![Seg::Move(px(11.4), py(4.2)), Seg::Line(px(6.4), py(9.0)), Seg::Line(px(11.4), py(13.8))]
+    } else {
+        vec![Seg::Move(px(6.6), py(4.2)), Seg::Line(px(11.6), py(9.0)), Seg::Line(px(6.6), py(13.8))]
     };
     frame.shape(rect, Arc::new(Vector { segs, fill: None, pen: Some(pen) }));
 }

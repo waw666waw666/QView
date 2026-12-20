@@ -72,6 +72,19 @@ fn top_rounded_rect_segs(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<Seg> {
 // ---------------------------------------------------------------------------------------------
 // The parsed document.
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagramKind {
+    Math,
+    Mermaid,
+}
+
+pub struct DiagramBlock {
+    pub kind: DiagramKind,
+    pub title: String,
+    pub raw: String,
+    pub show_source: bool,
+}
+
 pub enum Block {
     Para(Para),
     Table(Table),
@@ -93,6 +106,8 @@ pub enum Block {
         body: Vec<Block>,
         expanded: bool,
     },
+    /// Native vector LaTeX display formula or Mermaid diagram card.
+    Diagram(DiagramBlock),
 }
 
 #[derive(Default)]
@@ -169,6 +184,7 @@ struct Layout {
     prev_after: i32,
     next_code_id: usize,
     next_think_id: usize,
+    next_diagram_id: usize,
 }
 
 /// How long a view spends laying out blocks it doesn't show, while the rest is still to do.
@@ -181,6 +197,8 @@ const SEARCH_MAX_HITS: usize = 500;
 enum HitTarget {
     CopyCode { rect: Rect, raw: String, id: usize },
     ToggleThink { rect: Rect, id: usize },
+    ToggleDiagram { rect: Rect, id: usize },
+    CopyDiagram { rect: Rect, raw: String, kind: DiagramKind, id: usize },
     OpenUrl { rect: Rect, url: String },
 }
 
@@ -189,6 +207,8 @@ impl HitTarget {
         match self {
             HitTarget::CopyCode { rect, .. }
             | HitTarget::ToggleThink { rect, .. }
+            | HitTarget::ToggleDiagram { rect, .. }
+            | HitTarget::CopyDiagram { rect, .. }
             | HitTarget::OpenUrl { rect, .. } => *rect,
         }
     }
@@ -201,6 +221,12 @@ enum Placed {
     UiText { rect: Rect, text: String, style: TextStyle },
     /// Clickable copy pill on a [`Block::CodeBox`] header.
     CopyButton { rect: Rect, id: usize, style: TextStyle },
+    /// Clickable source/chart toggle pill on a Mermaid [`Block::Diagram`] header.
+    DiagramToggleButton { rect: Rect, id: usize, show_source: bool, style: TextStyle },
+    /// Clickable copy pill on a [`Block::Diagram`] card (Mermaid or LaTeX).
+    DiagramCopyButton { rect: Rect, id: usize, kind: DiagramKind, style: TextStyle },
+    /// Invisible raw-source carrier for `Ctrl+F` search inside [`Block::Diagram`].
+    DiagramRaw { rect: Rect, raw: String, item_start: usize },
     /// Hoverable header strip of a [`Block::ThinkBox`] card.
     ThinkHeader { rect: Rect, id: usize, expanded: bool },
     Picture { rect: Rect, key: String },
@@ -215,6 +241,9 @@ impl Placed {
             ) => *rect,
             Placed::UiText { rect, .. }
             | Placed::CopyButton { rect, .. }
+            | Placed::DiagramToggleButton { rect, .. }
+            | Placed::DiagramCopyButton { rect, .. }
+            | Placed::DiagramRaw { rect, .. }
             | Placed::ThinkHeader { rect, .. }
             | Placed::Picture { rect, .. }
             | Placed::Placeholder { rect, .. } => *rect,
@@ -232,6 +261,7 @@ struct Flow<'a> {
     hits: Vec<HitTarget>,
     next_code_id: usize,
     next_think_id: usize,
+    next_diagram_id: usize,
 }
 
 impl Flow<'_> {
@@ -277,6 +307,7 @@ impl Flow<'_> {
             Block::ThinkBox { summary, body, expanded } => {
                 (self.think_box(summary, body, *expanded, x, y, width), 0)
             }
+            Block::Diagram(d) => (self.diagram_box(d, x, y, width), 0),
         }
     }
 
@@ -709,6 +740,303 @@ impl Flow<'_> {
         y + total_h + self.px(10)
     }
 
+    fn emit_wrapped_mono_raw(&self, raw: &str, x: i32, start_y: i32, max_w: i32, out: &mut Vec<Placed>) -> i32 {
+        let base_size = ((10.0 * 96.0 / 72.0 * self.factor).round() as i32).max(1);
+        let base_style = TextStyle { size: base_size, family: Family::Mono, color: self.pal.text, ..TextStyle::default() };
+        let raw_lh = self.m.line_height(&base_style).max(1);
+        let char_w = self.m.text_width("M", &base_style).max(1);
+        let line_step = ((raw_lh as f32 * 1.3).round() as i32).max(raw_lh);
+        let lead = (line_step - raw_lh) / 2;
+        let mut cy = start_y;
+        let mut any = false;
+        for raw_line in raw.split('\n') {
+            any = true;
+            let line_owned = raw_line.trim_end_matches('\r').replace('\t', "    ");
+            if line_owned.is_empty() {
+                cy += line_step;
+                continue;
+            }
+            let mut rest = line_owned.as_str();
+            let mut wrapped_line = false;
+            while !rest.is_empty() {
+                let style = TextStyle {
+                    wrapped: if wrapped_line { Wrapped::Join } else { Wrapped::No },
+                    ..base_style
+                };
+                let full_w = self.m.text_width(rest, &style);
+                if full_w <= max_w {
+                    out.push(Placed::Item(Item::Text {
+                        rect: Rect::new(x, cy + lead, full_w, raw_lh),
+                        text: rest.to_string(),
+                        style,
+                    }));
+                    break;
+                }
+                let mut cut = fit_prefix_bytes(rest, max_w, &style, char_w, self.m);
+                if cut == 0 {
+                    cut = rest.chars().next().map_or(rest.len(), char::len_utf8);
+                }
+                let chunk = &rest[..cut];
+                let w = self.m.text_width(chunk, &style);
+                out.push(Placed::Item(Item::Text {
+                    rect: Rect::new(x, cy + lead, w, raw_lh),
+                    text: chunk.to_string(),
+                    style,
+                }));
+                rest = &rest[cut..];
+                if !rest.is_empty() {
+                    cy += line_step;
+                    wrapped_line = true;
+                }
+            }
+            cy += line_step;
+        }
+        if !any {
+            cy += line_step;
+        }
+        cy
+    }
+
+    fn diagram_box(&mut self, block: &DiagramBlock, x: i32, y: i32, width: i32) -> i32 {
+        let id = self.next_diagram_id;
+        self.next_diagram_id += 1;
+        let diag_item_start = self.out.len();
+        let ui = ui_for(self.pal);
+        let bw = self.px(1).max(1);
+        let stroke = (1.0 * self.factor).max(1.0);
+        let inset = stroke * 0.5;
+        let radius = 8.0 * self.factor;
+
+        match block.kind {
+            DiagramKind::Mermaid => {
+                let header_h = self.px(32).max(20);
+                let pad_x = self.px(12).max(4);
+                let pad_y = self.px(12).max(4);
+                let btn_style = TextStyle {
+                    size: self.px(11).max(8),
+                    family: Family::Sans,
+                    color: ui.text_2,
+                    align: Align::Center,
+                    ..TextStyle::default()
+                };
+                let btn_h = self.px(22).max(self.m.line_height(&btn_style) + self.px(4)).min((header_h - 4).max(1));
+                let btn_y = y + bw + ((header_h - btn_h) / 2).max(0);
+
+                let copy_tw = self.m.text_width("已复制", &btn_style).max(self.m.text_width("复制", &btn_style));
+                let copy_w = copy_tw + self.px(16);
+                let copy_x = (x + width - pad_x - copy_w).max(x + bw + 2);
+                let copy_rect = Rect::new(copy_x, btn_y, copy_w, btn_h);
+
+                let tog_tw = self.m.text_width("源码", &btn_style).max(self.m.text_width("图表", &btn_style));
+                let tog_w = tog_tw + self.px(16);
+                let tog_x = (copy_x - self.px(6) - tog_w).max(x + bw + 2);
+                let tog_rect = Rect::new(tog_x, btn_y, tog_w, btn_h);
+
+                self.hits.push(HitTarget::ToggleDiagram { rect: tog_rect, id });
+                self.hits.push(HitTarget::CopyDiagram {
+                    rect: copy_rect,
+                    raw: block.raw.clone(),
+                    kind: DiagramKind::Mermaid,
+                    id,
+                });
+
+                let title_text = if block.title.is_empty() { "Mermaid 图表" } else { block.title.as_str() };
+                let title_style = TextStyle {
+                    size: self.px(11).max(8),
+                    family: Family::Sans,
+                    bold: true,
+                    color: ui.text_muted,
+                    ..TextStyle::default()
+                };
+                let title_lh = self.m.line_height(&title_style);
+                let title_max_w = (tog_x - (x + pad_x) - self.px(8)).max(1);
+                let title_w = self.m.text_width(title_text, &title_style).min(title_max_w);
+                let title_rect = Rect::new(x + pad_x, y + bw + ((header_h - title_lh) / 2).max(0), title_w, title_lh);
+
+                let body_top = y + bw + header_h + bw;
+                let inner_x = x + pad_x;
+                let inner_y = body_top + pad_y;
+                let inner_w = (width - 2 * pad_x).max(40);
+                let mut body_items = Vec::new();
+                let body_end_y = if block.show_source {
+                    self.emit_wrapped_mono_raw(&block.raw, inner_x, inner_y, inner_w, &mut body_items)
+                } else if let Some((dh, items)) = super::mermaid_render::render(
+                    &block.raw,
+                    inner_w,
+                    self.factor,
+                    &ui,
+                    self.pal,
+                    self.m,
+                )
+                .filter(|(h, it)| *h > 0 && !it.is_empty())
+                {
+                    for item in items {
+                        body_items.push(Placed::Item(offset_item(item, inner_x, inner_y)));
+                    }
+                    inner_y + dh
+                } else {
+                    let note_style = TextStyle {
+                        size: self.px(11).max(8),
+                        family: Family::Sans,
+                        italic: true,
+                        color: ui.text_muted,
+                        ..TextStyle::default()
+                    };
+                    let note_lh = self.m.line_height(&note_style);
+                    body_items.push(Placed::UiText {
+                        rect: Rect::new(inner_x, inner_y, inner_w, note_lh),
+                        text: "暂不支持该 Mermaid 类型，已显示源码".to_string(),
+                        style: note_style,
+                    });
+                    self.emit_wrapped_mono_raw(&block.raw, inner_x, inner_y + note_lh + self.px(6), inner_w, &mut body_items)
+                };
+
+                let total_h = (body_end_y + pad_y + bw - y).max(header_h + 2 * bw);
+                let card_rect = Rect::new(x, y, width, total_h);
+                let cw = (width as f32 - stroke).max(1.0);
+                let ch = (total_h as f32 - stroke).max(1.0);
+                self.out.push(Placed::Item(Item::Shape {
+                    rect: card_rect,
+                    shape: Arc::new(Vector {
+                        segs: rounded_rect_segs(inset, inset, cw, ch, radius),
+                        fill: Some(Brush::Solid(ui.code_bg)),
+                        pen: None,
+                    }),
+                }));
+                let header_strip_h = (bw + header_h).min(total_h);
+                let hh = (header_strip_h as f32 - inset).max(1.0);
+                self.out.push(Placed::Item(Item::Shape {
+                    rect: Rect::new(x, y, width, header_strip_h),
+                    shape: Arc::new(Vector {
+                        segs: top_rounded_rect_segs(inset, inset, cw, hh, radius),
+                        fill: Some(Brush::Solid(ui.surface)),
+                        pen: None,
+                    }),
+                }));
+                let div_y = y + bw + header_h;
+                if div_y < y + total_h - bw {
+                    let div_cy = stroke * 0.5;
+                    self.out.push(Placed::Item(Item::Shape {
+                        rect: Rect::new(x, div_y, width, bw),
+                        shape: Arc::new(Vector {
+                            segs: vec![Seg::Move(inset, div_cy), Seg::Line(inset + cw, div_cy)],
+                            fill: None,
+                            pen: Some(Pen { color: ui.border, width: stroke, dash: Dash::Solid }),
+                        }),
+                    }));
+                }
+                self.out.push(Placed::Item(Item::Shape {
+                    rect: card_rect,
+                    shape: Arc::new(Vector {
+                        segs: rounded_rect_segs(inset, inset, cw, ch, radius),
+                        fill: None,
+                        pen: Some(Pen { color: ui.border_strong, width: stroke, dash: Dash::Solid }),
+                    }),
+                }));
+                self.out.push(Placed::UiText { rect: title_rect, text: title_text.to_string(), style: title_style });
+                self.out.push(Placed::DiagramToggleButton {
+                    rect: tog_rect,
+                    id,
+                    show_source: block.show_source,
+                    style: btn_style,
+                });
+                self.out.push(Placed::DiagramCopyButton {
+                    rect: copy_rect,
+                    id,
+                    kind: DiagramKind::Mermaid,
+                    style: btn_style,
+                });
+                self.out.extend(body_items);
+                self.out.push(Placed::DiagramRaw {
+                    rect: card_rect,
+                    raw: block.raw.clone(),
+                    item_start: diag_item_start,
+                });
+                y + total_h + self.px(12)
+            }
+            DiagramKind::Math => {
+                let pad_x = self.px(18).max(8);
+                let pad_y = self.px(16).max(8);
+                let pill_style = TextStyle {
+                    size: self.px(10).max(8),
+                    family: Family::Sans,
+                    color: ui.text_muted,
+                    align: Align::Center,
+                    ..TextStyle::default()
+                };
+                let pill_tw = self.m.text_width("LaTeX", &pill_style).max(self.m.text_width("已复制", &pill_style));
+                let pill_w = pill_tw + self.px(12);
+                let pill_h = self.px(18).max(self.m.line_height(&pill_style) + self.px(2));
+                let pill_x = (x + width - self.px(8) - pill_w).max(x + 2);
+                let pill_y = y + self.px(6);
+                let pill_rect = Rect::new(pill_x, pill_y, pill_w, pill_h);
+                self.hits.push(HitTarget::CopyDiagram {
+                    rect: pill_rect,
+                    raw: block.raw.clone(),
+                    kind: DiagramKind::Math,
+                    id,
+                });
+
+                let inner_x = x + pad_x;
+                let inner_w = (width - 2 * pad_x).max(40);
+                let (math_h, math_items) =
+                    super::math_render::render_display(&block.raw, inner_w, self.factor, &ui, self.pal, self.m);
+
+                let max_item_right = math_items
+                    .iter()
+                    .map(|it| match it {
+                        Item::Fill { rect, .. }
+                        | Item::Text { rect, .. }
+                        | Item::Bitmap { rect, .. }
+                        | Item::Shape { rect, .. } => inner_x + rect.right(),
+                    })
+                    .max()
+                    .unwrap_or(inner_x);
+                let inner_y = if max_item_right >= pill_rect.x - self.px(6) {
+                    pill_rect.bottom() + self.px(6)
+                } else {
+                    y + pad_y
+                };
+
+                let mut body_items = Vec::new();
+                let body_end_y = if math_h > 0 && !math_items.is_empty() {
+                    for item in math_items {
+                        body_items.push(Placed::Item(offset_item(item, inner_x, inner_y)));
+                    }
+                    inner_y + math_h
+                } else {
+                    self.emit_wrapped_mono_raw(&block.raw, inner_x, inner_y, inner_w, &mut body_items)
+                };
+
+                let total_h = (body_end_y + pad_y - y).max(pill_h + self.px(14));
+                let card_rect = Rect::new(x, y, width, total_h);
+                let cw = (width as f32 - stroke).max(1.0);
+                let ch = (total_h as f32 - stroke).max(1.0);
+                self.out.push(Placed::Item(Item::Shape {
+                    rect: card_rect,
+                    shape: Arc::new(Vector {
+                        segs: rounded_rect_segs(inset, inset, cw, ch, radius),
+                        fill: Some(Brush::Solid(ui.quote_bg)),
+                        pen: Some(Pen { color: ui.border, width: stroke, dash: Dash::Solid }),
+                    }),
+                }));
+                self.out.extend(body_items);
+                self.out.push(Placed::DiagramCopyButton {
+                    rect: pill_rect,
+                    id,
+                    kind: DiagramKind::Math,
+                    style: pill_style,
+                });
+                self.out.push(Placed::DiagramRaw {
+                    rect: card_rect,
+                    raw: block.raw.clone(),
+                    item_start: diag_item_start,
+                });
+                y + total_h + self.px(12)
+            }
+        }
+    }
+
     fn table(&mut self, t: &Table, x: i32, y: i32, width: i32) -> i32 {
         let ncols = t.rows.iter().map(|r| r.iter().map(|c| c.span).sum::<usize>()).max().unwrap_or(0);
         if ncols == 0 {
@@ -880,6 +1208,47 @@ fn collect_headings(b: &Block, est_y: i32, out: &mut Vec<OutlineItem>) {
     }
 }
 
+fn offset_item(item: Item, dx: i32, dy: i32) -> Item {
+    let shift = |r: Rect| Rect::new(r.x + dx, r.y + dy, r.w, r.h);
+    match item {
+        Item::Fill { rect, color } => Item::Fill { rect: shift(rect), color },
+        Item::Text { rect, text, style } => Item::Text { rect: shift(rect), text, style },
+        Item::Bitmap { rect, bitmap } => Item::Bitmap { rect: shift(rect), bitmap },
+        Item::Shape { rect, shape } => Item::Shape { rect: shift(rect), shape },
+    }
+}
+
+fn toggle_diagram_by_id(blocks: &mut [Block], target: usize, cur: &mut usize) -> bool {
+    for b in blocks {
+        match b {
+            Block::Diagram(d) => {
+                let id = *cur;
+                *cur += 1;
+                if id == target {
+                    d.show_source = !d.show_source;
+                    return true;
+                }
+            }
+            Block::ThinkBox { body, expanded: true, .. } => {
+                if toggle_diagram_by_id(body, target, cur) {
+                    return true;
+                }
+            }
+            Block::Table(t) => {
+                for row in &mut t.rows {
+                    for cell in row {
+                        if toggle_diagram_by_id(&mut cell.blocks, target, cur) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn toggle_think_by_id(blocks: &mut [Block], target: usize, cur: &mut usize) -> bool {
     for b in blocks {
         match b {
@@ -1015,6 +1384,8 @@ pub struct FlowView {
     viewed: bool,
     /// CodeBox id whose copy pill was clicked, with click timestamp for 1.5s auto-reset.
     copied_code: Option<(usize, Instant)>,
+    /// Diagram id whose copy pill was clicked, with click timestamp for 1.5s auto-reset.
+    copied_diagram: Option<(usize, Instant)>,
     /// Index into `Layout::hits` currently hovered by the mouse pointer.
     hover_hit: Option<usize>,
     /// Active `Ctrl+F` search query and hit state.
@@ -1040,6 +1411,7 @@ impl FlowView {
             layout: None,
             viewed: false,
             copied_code: None,
+            copied_diagram: None,
             hover_hit: None,
             search_query: String::new(),
             search_query_lower: String::new(),
@@ -1054,9 +1426,15 @@ impl FlowView {
             .map(|(id, _)| id)
     }
 
-    /// Requests a lightweight repaint timer while a CodeBox copy pill shows `"已复制"`.
+    fn active_copied_diagram(&self) -> Option<usize> {
+        self.copied_diagram
+            .filter(|(_, at)| at.elapsed() < COPY_FEEDBACK_DURATION)
+            .map(|(id, _)| id)
+    }
+
+    /// Requests a lightweight repaint timer while a copy pill shows `"已复制"`.
     pub fn repaint_after(&self) -> Option<u32> {
-        self.active_copied_code().map(|_| 300)
+        (self.active_copied_code().is_some() || self.active_copied_diagram().is_some()).then_some(300)
     }
 
     /// Configures centered reading column width and line spacing percentage.
@@ -1102,6 +1480,7 @@ impl FlowView {
         self.layout = None;
         self.viewed = false;
         self.copied_code = None;
+        self.copied_diagram = None;
         self.hover_hit = None;
         self.search_hits.clear();
         self.pictures.clear();
@@ -1118,6 +1497,7 @@ impl FlowView {
         self.layout = None;
         self.viewed = false;
         self.copied_code = None;
+        self.copied_diagram = None;
         self.hover_hit = None;
         self.search_hits.clear();
     }
@@ -1176,11 +1556,15 @@ impl FlowView {
         enum Action {
             Copy(String, usize),
             ToggleThink(usize),
+            ToggleDiagram(usize),
+            CopyDiagram(String, DiagramKind, usize),
             OpenUrl(String),
         }
         let action = match &self.layout.as_ref()?.hits[idx] {
             HitTarget::CopyCode { raw, id, .. } => Action::Copy(raw.clone(), *id),
             HitTarget::ToggleThink { id, .. } => Action::ToggleThink(*id),
+            HitTarget::ToggleDiagram { id, .. } => Action::ToggleDiagram(*id),
+            HitTarget::CopyDiagram { raw, kind, id, .. } => Action::CopyDiagram(raw.clone(), *kind, *id),
             HitTarget::OpenUrl { url, .. } => Action::OpenUrl(url.clone()),
         };
         match action {
@@ -1195,9 +1579,29 @@ impl FlowView {
                     self.layout = None;
                     self.viewed = false;
                     self.copied_code = None;
+                    self.copied_diagram = None;
                     self.hover_hit = None;
                     self.search_hits.clear();
                 }
+                Some(*vp)
+            }
+            Action::ToggleDiagram(id) => {
+                if toggle_diagram_by_id(&mut self.blocks, id, &mut 0) {
+                    self.layout = None;
+                    self.viewed = false;
+                    self.hover_hit = None;
+                    self.search_hits.clear();
+                }
+                Some(*vp)
+            }
+            Action::CopyDiagram(raw, kind, id) => {
+                (self.host.platform.copy_text)(&raw);
+                let toast = match kind {
+                    DiagramKind::Mermaid => "toast:已复制 Mermaid 源码",
+                    DiagramKind::Math => "toast:已复制 LaTeX 公式",
+                };
+                (self.host.platform.trigger_action)(toast);
+                self.copied_diagram = Some((id, Instant::now()));
                 Some(*vp)
             }
             Action::OpenUrl(url) => {
@@ -1228,6 +1632,7 @@ impl FlowView {
                 prev_after: 0,
                 next_code_id: 0,
                 next_think_id: 0,
+                next_diagram_id: 0,
             });
         }
     }
@@ -1264,6 +1669,7 @@ impl FlowView {
             hits: std::mem::take(&mut l.hits),
             next_code_id: l.next_code_id,
             next_think_id: l.next_think_id,
+            next_diagram_id: l.next_diagram_id,
         };
         let mut laid = 0usize;
         while let Some(b) = self.blocks.get(l.next) {
@@ -1298,6 +1704,7 @@ impl FlowView {
         l.hits = flow.hits;
         l.next_code_id = flow.next_code_id;
         l.next_think_id = flow.next_think_id;
+        l.next_diagram_id = flow.next_diagram_id;
     }
 
     /// The layout at `vp`'s width and zoom, carried on until it reaches `until_y` (or the end),
@@ -1330,20 +1737,33 @@ impl FlowView {
             let (total_items, more_blocks) = {
                 let l = self.layout.as_ref().expect("ensured");
                 for (item_idx, p) in l.items.iter().enumerate().skip(scanned_items) {
-                    if let Placed::Item(Item::Text { rect, text, style }) = p {
-                        if style.hidden {
-                            continue;
-                        }
-                        for mr in super::text::find_matches_ci(text, &q_lower) {
-                            found.push((item_idx, mr.start, mr.end));
-                            hits.push(SearchHit { y: rect.y.max(0), page: None, label: None });
+                    match p {
+                        Placed::Item(Item::Text { rect, text, style }) => {
+                            if style.hidden {
+                                continue;
+                            }
+                            for mr in super::text::find_matches_ci(text, &q_lower) {
+                                found.push((item_idx, mr.start, mr.end));
+                                hits.push(SearchHit { y: rect.y.max(0), page: None, label: None });
+                                if hits.len() >= SEARCH_MAX_HITS {
+                                    break;
+                                }
+                            }
                             if hits.len() >= SEARCH_MAX_HITS {
                                 break;
                             }
                         }
-                        if hits.len() >= SEARCH_MAX_HITS {
-                            break;
+                        Placed::DiagramRaw { rect, raw, item_start } => {
+                            let already_matched = found.last().is_some_and(|&(idx, _, _)| idx >= *item_start);
+                            if !already_matched && !super::text::find_matches_ci(raw, &q_lower).is_empty() {
+                                found.push((item_idx, 0, 0));
+                                hits.push(SearchHit { y: rect.y.max(0), page: None, label: None });
+                                if hits.len() >= SEARCH_MAX_HITS {
+                                    break;
+                                }
+                            }
                         }
+                        _ => {}
                     }
                 }
                 (l.items.len(), l.next < self.blocks.len())
@@ -1424,6 +1844,10 @@ impl FlowView {
         if self.copied_code.is_some() && active_copied.is_none() {
             self.copied_code = None;
         }
+        let active_copied_diag = self.active_copied_diagram();
+        if self.copied_diagram.is_some() && active_copied_diag.is_none() {
+            self.copied_diagram = None;
+        }
         let active_hit = self.search_active.and_then(|i| self.search_hits.get(i).copied());
         let search_on = !vp.text_only && !self.search_query_lower.is_empty();
         let (hl_normal, hl_active) = if self.pal.dark {
@@ -1440,6 +1864,14 @@ impl FlowView {
         };
         let hovered_think = match hovered_hit {
             Some(HitTarget::ToggleThink { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let hovered_diag_toggle = match hovered_hit {
+            Some(HitTarget::ToggleDiagram { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let hovered_diag_copy = match hovered_hit {
+            Some(HitTarget::CopyDiagram { id, .. }) => Some(*id),
             _ => None,
         };
         // O(log N) viewport culling via monotonic prefix-max-bottom and block-level min-Y spans.
@@ -1516,6 +1948,62 @@ impl FlowView {
                     let lh = m.line_height(&text_style);
                     let ty = r.y + ((r.h - lh) / 2).max(0);
                     f.text(Rect::new(r.x, ty, r.w, lh.min(r.h)), label, text_style);
+                }
+                Placed::DiagramToggleButton { rect, id, show_source, style } => {
+                    let r = shift(*rect);
+                    let ui = ui_for(pal);
+                    let hovered = hovered_diag_toggle == Some(*id);
+                    let stroke = (1.0 * vp.factor()).max(1.0);
+                    let radius = r.h as f32 * 0.5;
+                    let (pill_bg, pill_border, text_color) = if *show_source {
+                        (ui.accent_soft, ui.accent, ui.accent)
+                    } else if hovered {
+                        (ui.surface_hover, ui.border_strong, ui.text)
+                    } else {
+                        (ui.popover_bg, ui.border_strong, ui.text_2)
+                    };
+                    ui_icons::rounded_box(&mut f, r, radius, Some(pill_bg), Some((pill_border, stroke, Dash::Solid)));
+                    let label = if *show_source { "图表" } else { "源码" };
+                    let text_style = TextStyle { color: text_color, ..*style };
+                    let lh = m.line_height(&text_style);
+                    let ty = r.y + ((r.h - lh) / 2).max(0);
+                    f.text(Rect::new(r.x, ty, r.w, lh.min(r.h)), label, text_style);
+                }
+                Placed::DiagramCopyButton { rect, id, kind, style } => {
+                    let r = shift(*rect);
+                    let ui = ui_for(pal);
+                    let copied = active_copied_diag == Some(*id);
+                    let hovered = hovered_diag_copy == Some(*id);
+                    let stroke = (1.0 * vp.factor()).max(1.0);
+                    let radius = r.h as f32 * 0.5;
+                    let (pill_bg, pill_border, text_color) = if copied {
+                        (ui.accent_soft, ui.accent, ui.accent)
+                    } else if hovered {
+                        (ui.surface_hover, ui.border_strong, ui.text)
+                    } else if *kind == DiagramKind::Math {
+                        (ui.surface, ui.border, ui.text_muted)
+                    } else {
+                        (ui.popover_bg, ui.border_strong, ui.text_2)
+                    };
+                    ui_icons::rounded_box(&mut f, r, radius, Some(pill_bg), Some((pill_border, stroke, Dash::Solid)));
+                    let label = if copied {
+                        "已复制"
+                    } else if *kind == DiagramKind::Math && !hovered {
+                        "LaTeX"
+                    } else {
+                        "复制"
+                    };
+                    let text_style = TextStyle { color: text_color, ..*style };
+                    let lh = m.line_height(&text_style);
+                    let ty = r.y + ((r.h - lh) / 2).max(0);
+                    f.text(Rect::new(r.x, ty, r.w, lh.min(r.h)), label, text_style);
+                }
+                Placed::DiagramRaw { rect, .. } => {
+                    if search_on && active_hit == Some((item_idx, 0, 0)) {
+                        let r = shift(*rect);
+                        let stroke = (2.0 * vp.factor()).max(1.5);
+                        ui_icons::rounded_box(&mut f, r, 8.0 * vp.factor(), None, Some((hl_active, stroke, Dash::Solid)));
+                    }
                 }
                 Placed::ThinkHeader { rect, id, expanded } => {
                     if hovered_think == Some(*id) {
@@ -1818,5 +2306,90 @@ mod tests {
         let scrolled = view.view(&vp.scrolled(0, hits[0].y), &FixedMeasure, &mut |_| None);
         assert!(scrolled.texts().iter().any(|t| t.contains("段落编号 350")));
         assert!(!scrolled.texts().iter().any(|t| t.contains("段落编号 0")));
+    }
+
+    #[test]
+    fn diagram_blocks_toggle_source_copy_with_toast_and_support_search() {
+        static DIAG_COPIED: Mutex<Option<String>> = Mutex::new(None);
+        static DIAG_ACTION: Mutex<Option<String>> = Mutex::new(None);
+        fn diag_copy(s: &str) {
+            *DIAG_COPIED.lock().unwrap() = Some(s.to_string());
+        }
+        fn diag_action(a: &str) {
+            *DIAG_ACTION.lock().unwrap() = Some(a.to_string());
+        }
+        static DIAG_PLATFORM: Platform = Platform { copy_text: diag_copy, trigger_action: diag_action, ..PORTABLE };
+        const DIAG_HOST: Host = Host { platform: &DIAG_PLATFORM, ..Host::INLINE };
+
+        let blocks = vec![
+            Block::Diagram(DiagramBlock {
+                kind: DiagramKind::Mermaid,
+                title: "Mermaid 流程图".into(),
+                raw: "flowchart LR\n  A[请求] --> B[响应]".into(),
+                show_source: false,
+            }),
+            Block::Diagram(DiagramBlock {
+                kind: DiagramKind::Math,
+                title: "LaTeX 公式".into(),
+                raw: r"\frac{a + b}{2}".into(),
+                show_source: false,
+            }),
+        ];
+        let mut view = FlowView::new(blocks, Palette::LIGHT, 28, 20, DIAG_HOST);
+        let vp = Viewport::new(800, 900);
+        let f = view.view(&vp, &FixedMeasure, &mut |_| None);
+        let texts = f.texts();
+        assert!(texts.contains(&"Mermaid 流程图"), "{texts:?}");
+        assert!(texts.contains(&"源码"), "{texts:?}");
+        assert!(texts.contains(&"复制"), "{texts:?}");
+        assert!(texts.contains(&"请求") && texts.contains(&"响应"), "{texts:?}");
+        assert!(texts.contains(&"LaTeX"), "{texts:?}");
+
+        // Toggle Mermaid source/chart mode.
+        let toggle_rect = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "源码" => Some(*rect),
+                _ => None,
+            })
+            .expect("source toggle pill");
+        let (tx, ty) = (toggle_rect.x + toggle_rect.w / 2, toggle_rect.y + toggle_rect.h / 2);
+        assert!(view.clickable_at(&vp, &FixedMeasure, tx, ty));
+        assert!(view.click(&vp, &FixedMeasure, tx, ty).is_some());
+        let f_src = view.view(&vp, &FixedMeasure, &mut |_| None);
+        assert!(f_src.texts().contains(&"图表"), "{:?}", f_src.texts());
+        assert!(f_src.texts().join(" ").contains("flowchart LR"));
+
+        // Click Mermaid copy pill.
+        let copy_rect = f_src
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "复制" => Some(*rect),
+                _ => None,
+            })
+            .expect("mermaid copy pill");
+        assert!(view.click(&vp, &FixedMeasure, copy_rect.x + copy_rect.w / 2, copy_rect.y + copy_rect.h / 2).is_some());
+        assert_eq!(DIAG_COPIED.lock().unwrap().as_deref(), Some("flowchart LR\n  A[请求] --> B[响应]"));
+        assert_eq!(DIAG_ACTION.lock().unwrap().as_deref(), Some("toast:已复制 Mermaid 源码"));
+        assert_eq!(view.repaint_after(), Some(300));
+
+        // Click LaTeX copy pill.
+        let latex_rect = f_src
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "LaTeX" => Some(*rect),
+                _ => None,
+            })
+            .expect("latex pill");
+        assert!(view.click(&vp, &FixedMeasure, latex_rect.x + latex_rect.w / 2, latex_rect.y + latex_rect.h / 2).is_some());
+        assert_eq!(DIAG_COPIED.lock().unwrap().as_deref(), Some(r"\frac{a + b}{2}"));
+        assert_eq!(DIAG_ACTION.lock().unwrap().as_deref(), Some("toast:已复制 LaTeX 公式"));
+
+        // Ctrl+F finds both visible labels and raw LaTeX commands.
+        assert!(!view.search("flowchart", &vp, &FixedMeasure).is_empty());
+        assert!(!view.search(r"\frac", &vp, &FixedMeasure).is_empty());
     }
 }

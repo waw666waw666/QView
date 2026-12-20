@@ -16,20 +16,29 @@
 //! pictures and placeholders from [`ooxml`](super::ooxml); line breaking from [`rich`](super::rich).
 //! Legacy .ppt is not claimed, so it gets a File card.
 
-use std::{collections::HashMap, path::Path, rc::Rc, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 use super::{
     drawing::{self, FillMode, Outline, Step},
     flow::{self, family_for, RunStyle},
-    pictures::{Picture, Pictures},
+    media,
     ooxml::{
         color::{self, Scheme, Slot},
         on_off, Node, Package, PartError, Rel,
     },
+    outline::OutlineItem,
     page_stack::{PageSource, PageStack, PagedDocument, PlacedPage},
+    pictures::{Picture, Pictures},
     rich::{self, Atom},
+    show_all,
     theme::Palette,
-    Align, Brush, Color, Dash, Document, Format, Frame, Item, Measure, OpenContext, Pen, Rect, Seg, Size, Vector,
+    Align, Brush, Color, Dash, Document, Format, Frame, Host, Item, Measure, OpenContext, Pen, Rect, SearchHit, Seg,
+    Selectable, Size, Vector, Viewport,
 };
 
 mod odp;
@@ -59,6 +68,15 @@ const DEFAULT_INSETS: [i64; 4] = [91_440, 45_720, 91_440, 45_720];
 /// Groups nested deeper than this are not drawn (a hostile file cannot recurse forever).
 const MAX_DEPTH: usize = 16;
 
+/// Cap on extracted PPTX slide outline entries.
+const MAX_OUTLINE_SLIDES: usize = 200;
+/// Maximum single slide XML size scanned when peeking slide titles on open.
+const MAX_TITLE_XML_BYTES: u64 = 256 * 1024;
+/// Total XML byte budget across all slides when peeking slide titles on open.
+const MAX_OUTLINE_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+/// Cap on displayed slide title characters in the outline sidebar.
+const MAX_SLIDE_TITLE_CHARS: usize = 80;
+
 fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     let mut pkg = Package::open(path)?;
     let main = pkg.main_part().ok_or("No presentation in this package")?;
@@ -80,9 +98,412 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
                 .collect()
         })
         .unwrap_or_default();
+    let slide_outline = extract_slide_outline(&mut pkg, &parts);
     let stack = PageStack::new(parts.iter().map(|_| (size.0 as f32, size.1 as f32)));
     let slides = parts.into_iter().map(|part| SlideSlot { part, parsed: None }).collect();
-    Ok(Box::new(PagedDocument::new(stack, PptxSlides { pkg, slides, templates: HashMap::new(), pictures: Pictures::new(ctx.host) })))
+    let fast: Box<dyn Document> = Box::new(PagedDocument::new(
+        stack,
+        PptxSlides { pkg, slides, templates: HashMap::new(), pictures: Pictures::new(ctx.host) },
+    ));
+
+    let mut upgrading = false;
+    let mut use_exact = false;
+    if ctx.docx_exact_mode && (ctx.host.platform.request_word_pdf)(path) {
+        upgrading = true;
+        use_exact = true;
+    }
+
+    Ok(Box::new(PptxHybridDoc {
+        fast,
+        pdf: None,
+        use_exact,
+        upgrading,
+        path: path.to_path_buf(),
+        slide_outline,
+        host: ctx.host,
+        pending_scroll_ratio: None,
+        last_extent_h: 1,
+        last_scroll_y: 0,
+    }))
+}
+
+/// Hybrid PPTX document: opens immediately in fast native slide rendering (~50 ms) and
+/// seamlessly hot-swaps to a clean background PowerPoint-exported PDFium print view when ready.
+pub struct PptxHybridDoc {
+    fast: Box<dyn Document>,
+    pdf: Option<Box<dyn Document>>,
+    use_exact: bool,
+    upgrading: bool,
+    path: PathBuf,
+    slide_outline: Vec<OutlineItem>,
+    host: Host,
+    pending_scroll_ratio: Option<f64>,
+    last_extent_h: i32,
+    last_scroll_y: i32,
+}
+
+impl PptxHybridDoc {
+    /// Returns and clears the scroll ratio captured just before hot-swapping to exact PDF mode.
+    pub fn take_pending_scroll_ratio(&mut self) -> Option<f64> {
+        self.pending_scroll_ratio.take()
+    }
+
+    /// Source presentation path associated with this document.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn using_pdf(&self) -> bool {
+        self.use_exact && self.pdf.is_some()
+    }
+
+    fn active(&self) -> &dyn Document {
+        if self.use_exact {
+            if let Some(pdf) = &self.pdf {
+                return pdf.as_ref();
+            }
+        }
+        self.fast.as_ref()
+    }
+
+    fn active_mut(&mut self) -> &mut dyn Document {
+        if self.use_exact {
+            if let Some(pdf) = &mut self.pdf {
+                return pdf.as_mut();
+            }
+        }
+        self.fast.as_mut()
+    }
+}
+
+fn is_generic_page_outline(items: &[OutlineItem]) -> bool {
+    !items.is_empty()
+        && items.iter().enumerate().all(|(i, it)| {
+            it.level == 1 && it.page == Some(i) && it.title == format!("第 {} 页", i + 1)
+        })
+}
+
+impl Document for PptxHybridDoc {
+    fn kind(&self) -> &'static str {
+        "pptx"
+    }
+
+    fn view(&mut self, vp: &Viewport, measure: &dyn Measure) -> Frame {
+        if self.using_pdf() {
+            self.pending_scroll_ratio = None;
+        }
+        let frame = self.active_mut().view(vp, measure);
+        if !vp.text_only {
+            self.last_extent_h = frame.extent.height;
+            self.last_scroll_y = vp.scroll_y;
+        }
+        frame
+    }
+
+    fn tabs(&self) -> Vec<String> {
+        self.active().tabs()
+    }
+
+    fn active_tab(&self) -> usize {
+        self.active().active_tab()
+    }
+
+    fn select_tab(&mut self, index: usize) -> bool {
+        self.active_mut().select_tab(index)
+    }
+
+    fn click(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
+        self.active_mut().click(vp, measure, x, y)
+    }
+
+    fn click_with(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
+        self.active_mut().click_with(vp, measure, x, y, ctrl, shift)
+    }
+
+    fn clickable_at(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.active_mut().clickable_at(vp, measure, x, y)
+    }
+
+    fn hover(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.active_mut().hover(vp, measure, x, y)
+    }
+
+    fn press_visual(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.active_mut().press_visual(vp, measure, x, y)
+    }
+
+    fn click_on_release_at(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.active_mut().click_on_release_at(vp, measure, x, y)
+    }
+
+    fn list_key(&mut self, vp: &Viewport, measure: &dyn Measure, cmd: i32) -> Option<Viewport> {
+        self.active_mut().list_key(vp, measure, cmd)
+    }
+
+    fn selectable(&mut self) -> Selectable<'_> {
+        self.active_mut().selectable()
+    }
+
+    fn busy(&self) -> bool {
+        self.active().busy()
+    }
+
+    fn capped(&self) -> bool {
+        self.active().capped()
+    }
+
+    fn show_all(&self) -> Option<show_all::AllCost> {
+        self.active().show_all()
+    }
+
+    fn view_key(&self) -> Option<&'static str> {
+        Some("pptx")
+    }
+
+    fn stop_before_exit(&self) -> bool {
+        self.active().stop_before_exit()
+    }
+
+    fn page_at(&self, vp: &Viewport) -> Option<usize> {
+        self.active().page_at(vp)
+    }
+
+    fn page_count(&self) -> Option<usize> {
+        self.active().page_count()
+    }
+
+    fn page_scroll(&self, vp: &Viewport, page: usize) -> Option<i32> {
+        self.active().page_scroll(vp, page)
+    }
+
+    fn search(&mut self, query: &str, vp: &Viewport, measure: &dyn Measure) -> Vec<SearchHit> {
+        self.active_mut().search(query, vp, measure)
+    }
+
+    fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        if query.is_empty() {
+            self.fast.set_search_highlight("", None);
+            if let Some(pdf) = &mut self.pdf {
+                pdf.set_search_highlight("", None);
+            }
+            return;
+        }
+        self.active_mut().set_search_highlight(query, active);
+    }
+
+    fn media_key(&mut self, key: media::PlayKey) -> bool {
+        self.active_mut().media_key(key)
+    }
+
+    fn drag(&mut self, vp: &Viewport, x: i32, y: i32) -> bool {
+        self.active_mut().drag(vp, x, y)
+    }
+
+    fn take_volume(&mut self) -> Option<u8> {
+        self.active_mut().take_volume()
+    }
+
+    fn repaint_after(&self) -> Option<u32> {
+        self.active().repaint_after()
+    }
+
+    fn servers_answered(&mut self, ask: u32, yes: bool) -> bool {
+        self.active_mut().servers_answered(ask, yes)
+    }
+
+    fn outline(&self) -> Vec<OutlineItem> {
+        if self.use_exact {
+            if let Some(pdf) = &self.pdf {
+                let pdf_items = pdf.outline();
+                if pdf_items.len() >= 2 && !is_generic_page_outline(&pdf_items) {
+                    return pdf_items;
+                }
+                if !self.slide_outline.is_empty() {
+                    return self.slide_outline.clone();
+                }
+                return pdf_items;
+            }
+        }
+        self.slide_outline.clone()
+    }
+
+    fn outline_scroll(&self, vp: &Viewport, item: &OutlineItem) -> i32 {
+        if let Some(page) = item.page {
+            if let Some(y) = self.page_scroll(vp, page) {
+                return y;
+            }
+        }
+        item.target_y
+    }
+
+    fn active_outline(&self, vp: &Viewport) -> Option<usize> {
+        let items = self.outline();
+        if items.is_empty() {
+            return None;
+        }
+        if let Some(cur_page) = self.page_at(vp) {
+            if items.iter().any(|it| it.page.is_some()) {
+                let mut active = 0;
+                for (i, it) in items.iter().enumerate() {
+                    if it.page.is_some_and(|p| p <= cur_page) {
+                        active = i;
+                    }
+                }
+                return Some(active);
+            }
+        }
+        let y = vp.scroll_y + 48;
+        let mut active = 0;
+        for (i, it) in items.iter().enumerate() {
+            if it.target_y <= y {
+                active = i;
+            }
+        }
+        Some(active)
+    }
+
+    fn docx_exact_mode(&self) -> Option<bool> {
+        Some(self.use_exact && self.pdf.is_some())
+    }
+
+    fn docx_upgrading(&self) -> bool {
+        self.upgrading
+    }
+
+    fn toggle_docx_mode(&mut self) -> bool {
+        if self.pdf.is_some() {
+            self.use_exact = !self.use_exact;
+            return true;
+        }
+        if !self.upgrading && (self.host.platform.request_word_pdf)(&self.path) {
+            self.upgrading = true;
+            self.use_exact = true;
+            return true;
+        }
+        false
+    }
+
+    fn apply_word_pdf(&mut self, pdf: Box<dyn Document>) -> bool {
+        if self.last_extent_h > 0 && self.last_scroll_y > 0 {
+            self.pending_scroll_ratio =
+                Some((self.last_scroll_y as f64 / self.last_extent_h as f64).clamp(0.0, 1.0));
+        }
+        self.pdf = Some(pdf);
+        self.upgrading = false;
+        self.use_exact = true;
+        true
+    }
+
+    fn word_pdf_failed(&mut self) {
+        self.upgrading = false;
+        if self.pdf.is_none() {
+            self.use_exact = false;
+        }
+    }
+}
+
+/// Peeks slide titles within a bounded byte budget to populate the outline sidebar
+/// (`第 N 页: <title>`, or `第 N 页` when untitled) without eagerly parsing full slide layouts.
+fn extract_slide_outline(pkg: &mut Package, parts: &[String]) -> Vec<OutlineItem> {
+    let mut out = Vec::with_capacity(parts.len().min(MAX_OUTLINE_SLIDES));
+    let mut budget = MAX_OUTLINE_SCAN_BYTES;
+    for (i, part) in parts.iter().take(MAX_OUTLINE_SLIDES).enumerate() {
+        let title_text = if budget > 0 {
+            let part_size = pkg.size(part).unwrap_or(0);
+            if part_size > 0 && part_size <= MAX_TITLE_XML_BYTES && part_size <= budget {
+                budget = budget.saturating_sub(part_size);
+                pkg.xml_part_up_to(part, MAX_TITLE_XML_BYTES)
+                    .ok()
+                    .and_then(|root| extract_slide_title(&root))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let title = match title_text {
+            Some(t) => format!("第 {} 页: {t}", i + 1),
+            None => format!("第 {} 页", i + 1),
+        };
+        out.push(OutlineItem { level: 1, title, target_y: 0, page: Some(i) });
+    }
+    out
+}
+
+fn extract_slide_title(root: &Node) -> Option<String> {
+    let tree = root.path(&["cSld", "spTree"])?;
+    let mut fallback: Option<String> = None;
+    collect_slide_title(tree, &mut fallback, 0).or(fallback)
+}
+
+fn collect_slide_title(tree: &Node, fallback: &mut Option<String>, depth: usize) -> Option<String> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    for n in tree.elems() {
+        match n.name.as_str() {
+            "sp" => {
+                let ph = ph_of(n);
+                let ph_ty = ph.and_then(|p| p.attr("type")).unwrap_or("");
+                if matches!(ph_ty, "dt" | "ftr" | "sldNum" | "hdr") {
+                    continue;
+                }
+                let Some(tx) = n.child("txBody") else { continue };
+                let text = extract_tx_body_title(tx);
+                if text.is_empty() {
+                    continue;
+                }
+                if ph.is_some() && ph_kind(ph_ty) == "title" {
+                    return Some(text);
+                }
+                if fallback.is_none() {
+                    *fallback = Some(text);
+                }
+            }
+            "grpSp" => {
+                if let Some(t) = collect_slide_title(n, fallback, depth + 1) {
+                    return Some(t);
+                }
+            }
+            "AlternateContent" => {
+                if let Some(fb) = n.child("Fallback") {
+                    if let Some(t) = collect_slide_title(fb, fallback, depth + 1) {
+                        return Some(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_tx_body_title(tx: &Node) -> String {
+    let mut raw = String::new();
+    for p in tx.elems().filter(|e| e.name == "p") {
+        if !raw.is_empty() {
+            raw.push(' ');
+        }
+        for r in p.elems() {
+            match r.name.as_str() {
+                "r" | "fld" => {
+                    if let Some(t) = r.child("t") {
+                        raw.push_str(&t.text());
+                    }
+                }
+                "br" => raw.push(' '),
+                _ => {}
+            }
+        }
+    }
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let clipped: String = chars.by_ref().take(MAX_SLIDE_TITLE_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{clipped}...")
+    } else {
+        clipped
+    }
 }
 
 pub struct PptxSlides {
@@ -1080,5 +1501,248 @@ fn arrowheads(f: &mut Frame, r: Rect, segs: &[Seg], l: Line, pen: Pen) {
             Seg::Close,
         ];
         f.items.push(Item::Shape { rect: r, shape: Arc::new(Vector { segs, fill: Some(Brush::Solid(l.color)), pen: None }) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::{
+        platform::{Platform, PORTABLE},
+        FixedMeasure, Steps,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeDoc {
+        kind: &'static str,
+        outline: Vec<OutlineItem>,
+        pages: usize,
+        extent_h: i32,
+    }
+
+    impl FakeDoc {
+        fn new(kind: &'static str, outline: Vec<OutlineItem>, pages: usize, extent_h: i32) -> Self {
+            FakeDoc { kind, outline, pages, extent_h }
+        }
+    }
+
+    impl Document for FakeDoc {
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn view(&mut self, vp: &Viewport, _m: &dyn Measure) -> Frame {
+            Frame::new(Color::WHITE, Size { width: vp.width, height: self.extent_h }, Steps::for_viewport(vp))
+        }
+        fn view_key(&self) -> Option<&'static str> {
+            Some(self.kind)
+        }
+        fn page_at(&self, vp: &Viewport) -> Option<usize> {
+            (self.pages > 0).then(|| (vp.scroll_y.max(0) as usize / 800).min(self.pages - 1))
+        }
+        fn page_count(&self) -> Option<usize> {
+            (self.pages > 0).then_some(self.pages)
+        }
+        fn page_scroll(&self, _vp: &Viewport, page: usize) -> Option<i32> {
+            (page < self.pages).then_some(page as i32 * 800)
+        }
+        fn outline(&self) -> Vec<OutlineItem> {
+            self.outline.clone()
+        }
+        fn search(&mut self, query: &str, _vp: &Viewport, _m: &dyn Measure) -> Vec<SearchHit> {
+            if query.is_empty() {
+                Vec::new()
+            } else {
+                vec![SearchHit {
+                    y: 120,
+                    page: (self.pages > 0).then_some(0),
+                    label: Some(self.kind.to_string()),
+                }]
+            }
+        }
+    }
+
+    fn make_hybrid(slide_outline: Vec<OutlineItem>, host: Host) -> PptxHybridDoc {
+        PptxHybridDoc {
+            fast: Box::new(FakeDoc::new("pptx", Vec::new(), 3, 2400)),
+            pdf: None,
+            use_exact: false,
+            upgrading: false,
+            path: PathBuf::from("deck.pptx"),
+            slide_outline,
+            host,
+            pending_scroll_ratio: None,
+            last_extent_h: 2400,
+            last_scroll_y: 0,
+        }
+    }
+
+    #[test]
+    fn hybrid_pptx_transitions_toggles_and_clears_upgrading_on_failure() {
+        static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+        fn fake_request(_p: &Path) -> bool {
+            REQUESTS.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        static TEST_PLATFORM: Platform = Platform { request_word_pdf: fake_request, ..PORTABLE };
+        let host = Host { platform: &TEST_PLATFORM, ..Host::INLINE };
+        let slides = vec![
+            OutlineItem { level: 1, title: "第 1 页: 封面".into(), target_y: 0, page: Some(0) },
+            OutlineItem { level: 1, title: "第 2 页: 架构".into(), target_y: 0, page: Some(1) },
+            OutlineItem { level: 1, title: "第 3 页: 总结".into(), target_y: 0, page: Some(2) },
+        ];
+        let mut doc = make_hybrid(slides.clone(), host);
+        assert_eq!(doc.kind(), "pptx");
+        assert_eq!(doc.view_key(), Some("pptx"));
+        assert_eq!(doc.page_count(), Some(3));
+        assert_eq!(doc.docx_exact_mode(), Some(false));
+        assert!(!doc.docx_upgrading());
+        assert_eq!(doc.outline(), slides);
+
+        // Toggle when no PDF is loaded requests background conversion.
+        assert!(doc.toggle_docx_mode());
+        assert!(doc.docx_upgrading());
+        assert_eq!(doc.docx_exact_mode(), Some(false));
+        assert!(REQUESTS.load(Ordering::Relaxed) >= 1);
+
+        // Conversion failure clears `docx_upgrading` and stays cleanly on native slides.
+        doc.word_pdf_failed();
+        assert!(!doc.docx_upgrading());
+        assert_eq!(doc.docx_exact_mode(), Some(false));
+
+        // Scroll partway down in native slides, then hot-swap to exact PDF.
+        let vp = Viewport::new(800, 600).scrolled(0, 600);
+        let _ = doc.view(&vp, &FixedMeasure);
+        let pdf_bookmarks = vec![
+            OutlineItem { level: 1, title: "封面".into(), target_y: 0, page: Some(0) },
+            OutlineItem { level: 1, title: "架构".into(), target_y: 0, page: Some(1) },
+        ];
+        assert!(doc.apply_word_pdf(Box::new(FakeDoc::new("pdf", pdf_bookmarks.clone(), 4, 3200))));
+        assert_eq!(doc.kind(), "pptx");
+        assert_eq!(doc.view_key(), Some("pptx"));
+        assert_eq!(doc.docx_exact_mode(), Some(true));
+        assert!(!doc.docx_upgrading());
+        assert_eq!(doc.page_count(), Some(4));
+        assert_eq!(doc.outline(), pdf_bookmarks);
+        assert_eq!(doc.outline_scroll(&vp, &pdf_bookmarks[1]), 800);
+        assert!((doc.take_pending_scroll_ratio().unwrap() - 0.25).abs() < 1e-6);
+
+        let hits = doc.search("架构", &vp, &FixedMeasure);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].label.as_deref(), Some("pdf"));
+
+        // Toggle back to fast native slides and then back to exact PDF.
+        assert!(doc.toggle_docx_mode());
+        assert_eq!(doc.docx_exact_mode(), Some(false));
+        assert_eq!(doc.view_key(), Some("pptx"));
+        assert_eq!(doc.page_count(), Some(3));
+        assert_eq!(doc.outline(), slides);
+
+        assert!(doc.toggle_docx_mode());
+        assert_eq!(doc.docx_exact_mode(), Some(true));
+        assert_eq!(doc.page_count(), Some(4));
+    }
+
+    #[test]
+    fn hybrid_pptx_prefers_slide_titles_over_generic_pdf_page_outline() {
+        let slides = vec![
+            OutlineItem { level: 1, title: "第 1 页: 项目概览".into(), target_y: 0, page: Some(0) },
+            OutlineItem { level: 1, title: "第 2 页: 核心设计".into(), target_y: 0, page: Some(1) },
+        ];
+        let mut doc = make_hybrid(slides.clone(), Host::INLINE);
+        let generic_pages = vec![
+            OutlineItem { level: 1, title: "第 1 页".into(), target_y: 0, page: Some(0) },
+            OutlineItem { level: 1, title: "第 2 页".into(), target_y: 0, page: Some(1) },
+        ];
+        assert!(doc.apply_word_pdf(Box::new(FakeDoc::new("pdf", generic_pages.clone(), 2, 1600))));
+        assert_eq!(doc.outline(), slides);
+
+        // When no slide outline exists, generic PDF pages are forwarded.
+        let mut plain = make_hybrid(Vec::new(), Host::INLINE);
+        assert!(plain.apply_word_pdf(Box::new(FakeDoc::new("pdf", generic_pages.clone(), 2, 1600))));
+        assert_eq!(plain.outline(), generic_pages);
+    }
+
+    #[test]
+    fn open_pptx_requests_exact_warmup_and_extracts_slide_outline() {
+        use std::io::Write;
+        static REQ: AtomicUsize = AtomicUsize::new(0);
+        fn accept(_p: &Path) -> bool {
+            REQ.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        static PPT_PLATFORM: Platform = Platform { request_word_pdf: accept, ..PORTABLE };
+        let host = Host { platform: &PPT_PLATFORM, ..Host::INLINE };
+
+        let dir = std::env::temp_dir().join(format!("qview-pptx-hybrid-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("sample.pptx");
+        {
+            let f = std::fs::File::create(&p).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
+            let rel_base = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+            let p_ns = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main""#;
+
+            z.start_file("_rels/.rels", opts).unwrap();
+            write!(
+                z,
+                r#"<?xml version="1.0"?><Relationships xmlns="{rels_ns}"><Relationship Id="rId1" Type="{rel_base}/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#
+            )
+            .unwrap();
+            z.start_file("ppt/presentation.xml", opts).unwrap();
+            write!(
+                z,
+                r#"<?xml version="1.0"?><p:presentation {p_ns}><p:sldIdLst><p:sldId id="256" r:id="rIdS1"/><p:sldId id="257" r:id="rIdS2"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>"#
+            )
+            .unwrap();
+            z.start_file("ppt/_rels/presentation.xml.rels", opts).unwrap();
+            write!(
+                z,
+                r#"<?xml version="1.0"?><Relationships xmlns="{rels_ns}"><Relationship Id="rIdS1" Type="{rel_base}/slide" Target="slides/slide1.xml"/><Relationship Id="rIdS2" Type="{rel_base}/slide" Target="slides/slide2.xml"/></Relationships>"#
+            )
+            .unwrap();
+            z.start_file("ppt/slides/slide1.xml", opts).unwrap();
+            write!(
+                z,
+                r#"<?xml version="1.0"?><p:sld {p_ns}><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>封面标题</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+            )
+            .unwrap();
+            z.start_file("ppt/slides/slide2.xml", opts).unwrap();
+            write!(
+                z,
+                r#"<?xml version="1.0"?><p:sld {p_ns}><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="3" name="Box"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>第二页内容</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+            )
+            .unwrap();
+            z.finish().unwrap();
+        }
+
+        let ctx_exact = OpenContext { host, docx_exact_mode: true, ..OpenContext::default() };
+        let mut doc = open(&p, &ctx_exact).unwrap();
+        assert_eq!(doc.kind(), "pptx");
+        assert_eq!(doc.view_key(), Some("pptx"));
+        assert!(doc.docx_upgrading());
+        assert_eq!(doc.docx_exact_mode(), Some(false));
+        assert_eq!(doc.page_count(), Some(2));
+        assert!(REQ.load(Ordering::Relaxed) >= 1);
+        let outline = doc.outline();
+        assert_eq!(
+            outline,
+            vec![
+                OutlineItem { level: 1, title: "第 1 页: 封面标题".into(), target_y: 0, page: Some(0) },
+                OutlineItem { level: 1, title: "第 2 页: 第二页内容".into(), target_y: 0, page: Some(1) },
+            ]
+        );
+        doc.word_pdf_failed();
+        assert!(!doc.docx_upgrading());
+
+        let ctx_fast = OpenContext { host, docx_exact_mode: false, ..OpenContext::default() };
+        let doc_fast = open(&p, &ctx_fast).unwrap();
+        assert!(!doc_fast.docx_upgrading());
+        assert_eq!(doc_fast.docx_exact_mode(), Some(false));
+
+        drop(doc);
+        drop(doc_fast);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

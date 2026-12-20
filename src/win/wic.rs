@@ -11,9 +11,10 @@ use windows::{
     Win32::{
         Foundation::GENERIC_READ,
         Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_ContainerFormatTiff, GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder,
-            IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
-            WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand, WICRect,
+            CLSID_WICImagingFactory, GUID_ContainerFormatGif, GUID_ContainerFormatTiff, GUID_WICPixelFormat32bppPBGRA,
+            IWICBitmapDecoder, IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory, IWICMetadataQueryReader,
+            WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+            WICDecodeMetadataCacheOnDemand, WICRect,
         },
         System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
     },
@@ -25,6 +26,209 @@ use qlite::documents::{
     Bitmap, Color, Rect, Size,
 };
 
+/// Maximum frames decoded from an animated GIF to bound memory and seek cost.
+const MAX_GIF_FRAMES: usize = 600;
+
+/// Largest logical GIF canvas composited in memory (16 MP = 64 MiB PBGRA).
+const MAX_GIF_CANVAS_PIXELS: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum GifDisposal {
+    None,
+    RestoreBg(Rect),
+    RestorePrev,
+}
+
+struct GifAnim {
+    decoder: IWICBitmapDecoder,
+    count: usize,
+    logical: Size,
+    /// Composited logical canvas (premultiplied BGRA, `logical.width * logical.height * 4`).
+    canvas: Vec<u8>,
+    /// Backup canvas saved before a disposal-3 ("restore previous") frame.
+    prev_backup: Option<Vec<u8>>,
+    /// Index of the frame currently composited onto `canvas`.
+    current_frame: Option<usize>,
+    /// Disposal action to apply after `current_frame` before drawing the next frame.
+    pending_disposal: GifDisposal,
+    /// Cached per-frame delay in milliseconds.
+    delays: Vec<Option<u32>>,
+}
+
+impl GifAnim {
+    fn new(decoder: IWICBitmapDecoder, count: usize, logical: Size) -> Self {
+        let len = (logical.width.max(1) as usize) * (logical.height.max(1) as usize) * 4;
+        GifAnim {
+            decoder,
+            count,
+            logical,
+            canvas: vec![0u8; len],
+            prev_backup: None,
+            current_frame: None,
+            pending_disposal: GifDisposal::None,
+            delays: vec![None; count],
+        }
+    }
+
+    fn step_to(&mut self, factory: &IWICImagingFactory, target: usize) -> Result<u32, String> {
+        let target = target % self.count;
+        if self.current_frame == Some(target) {
+            return Ok(self.delays[target].unwrap_or(100));
+        }
+        if self.current_frame.is_none() || self.current_frame.is_some_and(|c| c > target) {
+            self.canvas.fill(0);
+            self.prev_backup = None;
+            self.pending_disposal = GifDisposal::None;
+            self.current_frame = None;
+        }
+        let start = self.current_frame.map_or(0, |c| c + 1);
+        let (cw, ch) = (self.logical.width, self.logical.height);
+        for idx in start..=target {
+            if self.current_frame.is_some() {
+                match self.pending_disposal {
+                    GifDisposal::None => {}
+                    GifDisposal::RestoreBg(rect) => clear_canvas_rect(&mut self.canvas, cw, ch, rect),
+                    GifDisposal::RestorePrev => {
+                        if let Some(prev) = self.prev_backup.take() {
+                            self.canvas = prev;
+                        }
+                    }
+                }
+            }
+
+            let frame = unsafe { self.decoder.GetFrame(idx as u32) }.map_err(unreadable)?;
+            let (mut fw, mut fh) = (0u32, 0u32);
+            unsafe { frame.GetSize(&mut fw, &mut fh) }.map_err(unreadable)?;
+            let reader = unsafe { frame.GetMetadataQueryReader() }.ok();
+
+            let delay_cs = reader.as_ref().and_then(|r| prop_u16(r, w!("/grctlext/Delay"))).unwrap_or(10);
+            let raw_ms = delay_cs as u32 * 10;
+            let delay_ms = if raw_ms < 20 { 100 } else { raw_ms };
+            let disposal = reader.as_ref().and_then(|r| prop_u16(r, w!("/grctlext/Disposal"))).unwrap_or(0) as u8;
+            let left = reader.as_ref().and_then(|r| prop_u16(r, w!("/imgdesc/Left"))).unwrap_or(0) as i32;
+            let top = reader.as_ref().and_then(|r| prop_u16(r, w!("/imgdesc/Top"))).unwrap_or(0) as i32;
+            let desc_w = reader
+                .as_ref()
+                .and_then(|r| prop_u16(r, w!("/imgdesc/Width")))
+                .map(|v| v as u32)
+                .filter(|&v| v > 0)
+                .unwrap_or(fw);
+            let desc_h = reader
+                .as_ref()
+                .and_then(|r| prop_u16(r, w!("/imgdesc/Height")))
+                .map(|v| v as u32)
+                .filter(|&v| v > 0)
+                .unwrap_or(fh);
+            let blit_w = fw.min(desc_w) as i32;
+            let blit_h = fh.min(desc_h) as i32;
+
+            if disposal == 3 {
+                self.prev_backup = Some(self.canvas.clone());
+            } else {
+                self.prev_backup = None;
+            }
+
+            if fw > 0 && fh > 0 && blit_w > 0 && blit_h > 0 {
+                let stride = fw.checked_mul(4).ok_or("GIF frame too wide")?;
+                let byte_len = (stride as usize).checked_mul(fh as usize).ok_or("GIF frame too large")?;
+                let mut buf = vec![0u8; byte_len];
+                unsafe {
+                    let conv = factory.CreateFormatConverter().map_err(unreadable)?;
+                    conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
+                        .map_err(unreadable)?;
+                    conv.CopyPixels(std::ptr::null(), stride, &mut buf).map_err(unreadable)?;
+                }
+                blend_pbgra_onto_canvas(&mut self.canvas, cw, ch, &buf, fw as usize, left, top, blit_w, blit_h);
+            }
+
+            self.pending_disposal = match disposal {
+                2 => GifDisposal::RestoreBg(Rect::new(left, top, blit_w, blit_h)),
+                3 => GifDisposal::RestorePrev,
+                _ => GifDisposal::None,
+            };
+            self.current_frame = Some(idx);
+            self.delays[idx] = Some(delay_ms);
+        }
+        Ok(self.delays[target].unwrap_or(100))
+    }
+}
+
+fn prop_u16(reader: &IWICMetadataQueryReader, path: PCWSTR) -> Option<u16> {
+    let mut v = PROPVARIANT::default();
+    unsafe { reader.GetMetadataByName(path, &mut v) }.ok()?;
+    u16::try_from(&v).ok().or_else(|| u32::try_from(&v).ok().and_then(|n| u16::try_from(n).ok()))
+}
+
+fn gif_logical_size(decoder: &IWICBitmapDecoder, fallback: Size) -> Size {
+    let Ok(reader) = (unsafe { decoder.GetMetadataQueryReader() }) else {
+        return Size { width: fallback.width.max(1), height: fallback.height.max(1) };
+    };
+    let w = prop_u16(&reader, w!("/logscrdesc/Width")).unwrap_or(0) as i32;
+    let h = prop_u16(&reader, w!("/logscrdesc/Height")).unwrap_or(0) as i32;
+    if w > 0 && h > 0 {
+        Size { width: w, height: h }
+    } else {
+        Size { width: fallback.width.max(1), height: fallback.height.max(1) }
+    }
+}
+
+fn clear_canvas_rect(canvas: &mut [u8], cw: i32, ch: i32, rect: Rect) {
+    let x0 = rect.x.clamp(0, cw);
+    let y0 = rect.y.clamp(0, ch);
+    let x1 = rect.x.saturating_add(rect.w).clamp(0, cw);
+    let y1 = rect.y.saturating_add(rect.h).clamp(0, ch);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let row_bytes = (x1 - x0) as usize * 4;
+    for y in y0..y1 {
+        let start = (y as usize * cw as usize + x0 as usize) * 4;
+        canvas[start..start + row_bytes].fill(0);
+    }
+}
+
+fn blend_pbgra_onto_canvas(
+    canvas: &mut [u8],
+    cw: i32,
+    ch: i32,
+    src: &[u8],
+    src_stride_px: usize,
+    left: i32,
+    top: i32,
+    blit_w: i32,
+    blit_h: i32,
+) {
+    let dst_x0 = left.clamp(0, cw);
+    let dst_y0 = top.clamp(0, ch);
+    let dst_x1 = left.saturating_add(blit_w).clamp(0, cw);
+    let dst_y1 = top.saturating_add(blit_h).clamp(0, ch);
+    if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
+        return;
+    }
+    for dy in dst_y0..dst_y1 {
+        let sy = (dy - top) as usize;
+        let src_row = sy * src_stride_px;
+        let dst_row = dy as usize * cw as usize;
+        for dx in dst_x0..dst_x1 {
+            let sx = (dx - left) as usize;
+            let si = (src_row + sx) * 4;
+            let di = (dst_row + dx as usize) * 4;
+            let sa = src[si + 3];
+            if sa == 255 {
+                canvas[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            } else if sa > 0 {
+                let inv = 255 - sa as u32;
+                let oa = (sa as u32 + (canvas[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                for c in 0..3 {
+                    let oc = (src[si + c] as u32 + (canvas[di + c] as u32 * inv + 127) / 255).min(oa as u32) as u8;
+                    canvas[di + c] = oc;
+                }
+                canvas[di + 3] = oa;
+            }
+        }
+    }
+}
+
 /// One opened image: its first frame, ready to decode at any size. `'a` = borrowed bytes.
 /// A multi-page TIFF also keeps its decoder, to reach the other pages.
 pub struct Image<'a> {
@@ -34,6 +238,8 @@ pub struct Image<'a> {
     orientation: Orientation,
     /// The decoder and page count of a TIFF with more than one page.
     pages: Option<(IWICBitmapDecoder, usize)>,
+    /// Animated GIF decoder, frame count, logical screen size and composited canvas.
+    gif_anim: Option<GifAnim>,
     /// The last page scaled for rendering (page, full size): reused for each of its tiles.
     scaled: Option<(usize, Size, IWICBitmapSource)>,
     /// Which photo codec to name when decoding fails ("HEIC").
@@ -141,10 +347,24 @@ impl Image<'static> {
         let mut image = Self::from_frame(factory, frame).map_err(|e| hint.map_or(e, str::to_string))?;
         image.codec_hint = hint;
         image._source = held;
-        let tiff = unsafe { decoder.GetContainerFormat() }.is_ok_and(|g| g == GUID_ContainerFormatTiff);
-        let count = if tiff { unsafe { decoder.GetFrameCount() }.unwrap_or(1) as usize } else { 1 };
-        if count > 1 {
-            image.pages = Some((decoder, count));
+        let fmt = unsafe { decoder.GetContainerFormat() }.ok();
+        if fmt == Some(GUID_ContainerFormatTiff) {
+            let count = unsafe { decoder.GetFrameCount() }.unwrap_or(1) as usize;
+            if count > 1 {
+                image.pages = Some((decoder, count));
+            }
+        } else if fmt == Some(GUID_ContainerFormatGif) {
+            let raw_count = unsafe { decoder.GetFrameCount() }.unwrap_or(1) as usize;
+            if raw_count > 1 {
+                let logical = gif_logical_size(&decoder, image.stored);
+                let px = (logical.width.max(1) as u64).saturating_mul(logical.height.max(1) as u64);
+                if px <= MAX_GIF_CANVAS_PIXELS {
+                    let count = raw_count.min(MAX_GIF_FRAMES);
+                    image.stored = logical;
+                    image.orientation = Orientation::UPRIGHT;
+                    image.gif_anim = Some(GifAnim::new(decoder, count, logical));
+                }
+            }
         }
         Ok(image)
     }
@@ -229,7 +449,18 @@ impl<'a> Image<'a> {
         unsafe { frame.GetSize(&mut w, &mut h) }.map_err(unreadable)?;
         let orientation = Orientation::from_exif(exif_orientation(&frame).unwrap_or(1));
         let stored = Size { width: w as i32, height: h as i32 };
-        Ok(Image { factory, frame, stored, orientation, pages: None, scaled: None, codec_hint: None, _source: None, _bytes: PhantomData })
+        Ok(Image {
+            factory,
+            frame,
+            stored,
+            orientation,
+            pages: None,
+            gif_anim: None,
+            scaled: None,
+            codec_hint: None,
+            _source: None,
+            _bytes: PhantomData,
+        })
     }
 }
 
@@ -331,6 +562,48 @@ impl Image<'_> {
         let upright = self.orientation.displayed(target);
         Ok(Bitmap { alpha: true, width: upright.width, height: upright.height, bgrx: pixels })
     }
+
+    fn render_gif_frame(&mut self, index: usize, max: Size, bg: Color, alpha: bool) -> Result<(Bitmap, u32), String> {
+        let anim = self.gif_anim.as_mut().ok_or("Not an animated GIF")?;
+        let delay = anim.step_to(&self.factory, index)?;
+        let logical = anim.logical;
+        let target = fit_within(logical, max);
+        let pbgra = if target == logical {
+            anim.canvas.clone()
+        } else {
+            let cw = logical.width as u32;
+            let ch = logical.height as u32;
+            let tw = target.width as u32;
+            let th = target.height as u32;
+            let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+            unsafe {
+                let src_bmp = self
+                    .factory
+                    .CreateBitmapFromMemory(cw, ch, &GUID_WICPixelFormat32bppPBGRA, cw * 4, &anim.canvas)
+                    .map_err(unreadable)?;
+                let scaler = self.factory.CreateBitmapScaler().map_err(unreadable)?;
+                scaler.Initialize(&src_bmp, tw, th, WICBitmapInterpolationModeFant).map_err(unreadable)?;
+                let conv = self.factory.CreateFormatConverter().map_err(unreadable)?;
+                conv.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
+                    .map_err(unreadable)?;
+                conv.CopyPixels(std::ptr::null(), tw * 4, &mut out).map_err(unreadable)?;
+            }
+            // Premultiplied BGRA invariant for GDI AlphaBlend after Fant resampling.
+            for px in out.chunks_exact_mut(4) {
+                let a = px[3];
+                px[0] = px[0].min(a);
+                px[1] = px[1].min(a);
+                px[2] = px[2].min(a);
+            }
+            out
+        };
+        let bmp = if alpha {
+            Bitmap { alpha: true, width: target.width, height: target.height, bgrx: pbgra }
+        } else {
+            composite(target.width, target.height, pbgra, bg)
+        };
+        Ok((bmp, delay))
+    }
 }
 
 impl Source for Image<'_> {
@@ -356,11 +629,34 @@ impl Source for Image<'_> {
     }
 
     fn decode(&mut self, max: Size, bg: Color) -> Result<Bitmap, String> {
+        if self.gif_anim.is_some() {
+            return self.render_gif_frame(0, max, bg, false).map(|(b, _)| b);
+        }
         let b = self.decode_pbgra(max)?;
         Ok(composite(b.width, b.height, b.bgrx, bg))
     }
 
-    fn decode_alpha(&mut self, max: Size, _bg: Color) -> Result<Bitmap, String> {
+    fn decode_alpha(&mut self, max: Size, bg: Color) -> Result<Bitmap, String> {
+        if self.gif_anim.is_some() {
+            return self.render_gif_frame(0, max, bg, true).map(|(b, _)| b);
+        }
         self.decode_pbgra(max)
+    }
+
+    fn anim_frames(&self) -> usize {
+        self.gif_anim.as_ref().map_or(1, |g| g.count)
+    }
+
+    fn anim_label(&self) -> &'static str {
+        "GIF"
+    }
+
+    fn anim_frame(&mut self, index: usize, max: Size, bg: Color, alpha: bool) -> Result<(Bitmap, u32), String> {
+        if self.gif_anim.is_some() {
+            self.render_gif_frame(index, max, bg, alpha)
+        } else {
+            let b = if alpha { self.decode_alpha(max, bg)? } else { self.decode(max, bg)? };
+            Ok((b, 100))
+        }
     }
 }

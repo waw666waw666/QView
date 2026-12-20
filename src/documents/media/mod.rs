@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use transport::{Caps, Event, PlayState, Speed, Step, Transport, FULL_VOLUME, STEP_LIMIT};
+pub use transport::{Caps, Event, PlayState, Speed, Step, Transport, FULL_VOLUME, RATE_PRESETS, STEP_LIMIT};
 
 use super::{
     platform::Platform, theme, ui_icons, Bitmap, Brush, Color, Dash, Document, Format, Frame, Item, Measure, OpenContext, Rect, Selectable, Seg, Size,
@@ -77,12 +77,24 @@ pub trait Engine {
 /// The keys a media preview takes while the Preview has the focus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayKey {
-    /// Enter: play or pause.
+    /// Enter / K / Space (when enabled): play or pause.
     Toggle,
-    /// Left: back [`JUMP`].
+    /// Left: back [`JUMP`] (or previous frame on paused animated images).
     Back,
-    /// Right: forward [`JUMP`].
+    /// Right: forward [`JUMP`] (or next frame on paused animated images).
     Forward,
+    /// M: toggle mute / unmute.
+    Mute,
+    /// S: cycle playback speed preset (`1.0x -> 1.25x -> 1.5x -> 2.0x -> 0.5x -> 1.0x`).
+    CycleSpeed,
+    /// `]` / `>`: step playback speed up one preset.
+    SpeedUp,
+    /// `[` / `<`: step playback speed down one preset.
+    SpeedDown,
+    /// Up: increase volume by 10%.
+    VolumeUp,
+    /// Down: decrease volume by 10%.
+    VolumeDown,
 }
 
 /// Where Windows gets the decoder for a type it doesn't play out of the box, to add to the
@@ -171,6 +183,8 @@ enum MediaControl {
     Seek,
     Mute,
     Volume,
+    Speed,
+    Snapshot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +242,10 @@ pub struct Layout {
     pub volume: Rect,
     /// The elapsed and total time, right-aligned.
     pub time: Rect,
+    /// Clickable playback speed pill (`"1.0x"`..`"2.0x"`). Empty on narrow windows.
+    pub speed: Rect,
+    /// Video-only frame snapshot button (`"截帧"`). Empty on narrow windows.
+    pub snapshot: Rect,
 }
 
 /// Where everything goes in `vp`; the speaker and volume slider only if the file has `sound`.
@@ -236,8 +254,23 @@ pub fn layout(vp: &Viewport, sound: bool) -> Layout {
     let strip = vp.px(40).min(h);
     let controls = Rect::new(0, h - strip, w, strip);
     let button = Rect::new(0, controls.y, strip, strip);
-    let time_w = vp.px(110).min((w - strip).max(0));
-    let time = Rect::new(w - time_w - vp.px(10), controls.y, time_w, strip);
+    let pad_r = vp.px(10);
+    let gap = vp.px(6);
+    let mut right_edge = w - pad_r;
+    let mut snapshot = Rect::new(right_edge, controls.y, 0, strip);
+    let mut speed = Rect::new(right_edge, controls.y, 0, strip);
+    if w >= vp.px(520) {
+        let snap_w = vp.px(42);
+        snapshot = Rect::new(right_edge - snap_w, controls.y, snap_w, strip);
+        right_edge = snapshot.x - gap;
+    }
+    if w >= vp.px(380) {
+        let speed_w = vp.px(44);
+        speed = Rect::new(right_edge - speed_w, controls.y, speed_w, strip);
+        right_edge = speed.x - gap;
+    }
+    let time_w = vp.px(102).min((right_edge - strip).max(0));
+    let time = Rect::new(right_edge - time_w, controls.y, time_w, strip);
     let track_x = button.right() + vp.px(4);
     let (mut speaker, mut volume) = (Rect::new(time.x, controls.y, 0, strip), Rect::new(time.x, controls.y, 0, strip));
     let mut track_end = time.x;
@@ -248,7 +281,34 @@ pub fn layout(vp: &Viewport, sound: bool) -> Layout {
         track_end = speaker.x;
     }
     let track = Rect::new(track_x, controls.y, (track_end - vp.px(12) - track_x).max(0), strip);
-    Layout { content: Rect::new(0, 0, w, h - strip), controls, button, track, speaker, volume, time }
+    Layout { content: Rect::new(0, 0, w, h - strip), controls, button, track, speaker, volume, time, speed, snapshot }
+}
+
+/// Formats a playback speed percentage (e.g. `100` -> `"1.0x"`, `125` -> `"1.25x"`).
+pub fn rate_label(pct: u16) -> String {
+    if pct % 10 == 0 {
+        format!("{}.{}x", pct / 100, (pct % 100) / 10)
+    } else {
+        format!("{}.{:02}x", pct / 100, pct % 100)
+    }
+}
+
+fn next_cycle_rate(cur: u16) -> u16 {
+    match cur {
+        100 => 125,
+        125 => 150,
+        150 => 200,
+        200 => 50,
+        _ => 100,
+    }
+}
+
+fn step_rate(cur: u16, up: bool) -> u16 {
+    if up {
+        RATE_PRESETS.iter().copied().find(|&r| r > cur).unwrap_or(RATE_PRESETS[RATE_PRESETS.len() - 1])
+    } else {
+        RATE_PRESETS.iter().rev().copied().find(|&r| r < cur).unwrap_or(RATE_PRESETS[0])
+    }
 }
 
 /// The volume at window x `x` on the slider `r`: 0 at its left end, [`FULL_VOLUME`] at its right.
@@ -316,6 +376,30 @@ impl MediaDoc {
         self.set_volume(v);
     }
 
+    /// Control layout for this document: audio drops the video-only snapshot button and
+    /// shifts the speed pill flush right while keeping track, speaker and volume identical.
+    fn controls_layout(&self, vp: &Viewport) -> Layout {
+        let mut l = layout(vp, self.sound);
+        if !self.video && l.snapshot.w > 0 {
+            let right = l.snapshot.right();
+            l.speed.x = right - l.speed.w;
+            l.time.w = (l.speed.x - vp.px(6) - l.time.x).max(0);
+            l.snapshot = Rect::new(right, l.controls.y, 0, l.controls.h);
+        }
+        l
+    }
+
+    fn apply_rate(&mut self, target: u16) {
+        self.transport.set_rate(target);
+        self.sync();
+        let actual = self.transport.rate_pct();
+        if actual == target {
+            (self.platform.trigger_action)(&format!("toast:播放速度 {}", rate_label(actual)));
+        } else {
+            (self.platform.trigger_action)("toast:当前格式不支持变速播放");
+        }
+    }
+
     /// A key while the Preview has the focus. True when it was a media key.
     pub fn key(&mut self, key: PlayKey) -> bool {
         self.sync();
@@ -323,6 +407,44 @@ impl MediaDoc {
             PlayKey::Toggle => self.transport.toggle(),
             PlayKey::Back => self.jump(false),
             PlayKey::Forward => self.jump(true),
+            PlayKey::Mute => {
+                if self.sound {
+                    self.toggle_mute();
+                    let msg = if self.transport.volume() == 0 { "toast:已静音" } else { "toast:已取消静音" };
+                    (self.platform.trigger_action)(msg);
+                } else {
+                    (self.platform.trigger_action)("toast:当前媒体无音轨");
+                }
+            }
+            PlayKey::CycleSpeed => {
+                let next = next_cycle_rate(self.transport.rate_pct());
+                self.apply_rate(next);
+                return true;
+            }
+            PlayKey::SpeedUp => {
+                let next = step_rate(self.transport.rate_pct(), true);
+                self.apply_rate(next);
+                return true;
+            }
+            PlayKey::SpeedDown => {
+                let next = step_rate(self.transport.rate_pct(), false);
+                self.apply_rate(next);
+                return true;
+            }
+            PlayKey::VolumeUp => {
+                if self.sound {
+                    let next = self.transport.volume().saturating_add(10).min(FULL_VOLUME);
+                    self.set_volume(next);
+                    (self.platform.trigger_action)(&format!("toast:音量 {}%", next));
+                }
+            }
+            PlayKey::VolumeDown => {
+                if self.sound {
+                    let next = self.transport.volume().saturating_sub(10);
+                    self.set_volume(next);
+                    (self.platform.trigger_action)(&format!("toast:音量 {}%", next));
+                }
+            }
         }
         self.sync();
         true
@@ -438,6 +560,33 @@ impl MediaDoc {
         };
         let lh = m.line_height(&style);
         f.text(Rect::new(l.time.x, l.time.y + (l.time.h - lh) / 2, l.time.w, lh), text, style);
+
+        if l.speed.w > 0 {
+            let pill_h = vp.px(24).min((bar_rect.h - vp.px(6)).max(1)).max(vp.px(16));
+            let pill = Rect::new(l.speed.x, l.speed.y + (l.speed.h - pill_h) / 2, l.speed.w, pill_h);
+            let pct = self.transport.rate_pct();
+            let active = pct != 100;
+            let hot = self.hovered == Some(MediaControl::Speed);
+            let fill = if hot { Some(c.hover) } else { None };
+            let border_col = if active { c.played } else { c.strip_border };
+            ui_icons::rounded_box(f, pill, vp.px(6) as f32, fill, Some((border_col, stroke_w, Dash::Solid)));
+            let fg = if active { c.played } else if hot { c.text } else { c.soft };
+            let st = TextStyle { align: super::Align::Center, bold: active, ..TextStyle::sized(vp.px(11)) }.colored(fg);
+            let plh = m.line_height(&st);
+            f.text(Rect::new(pill.x, pill.y + (pill.h - plh) / 2, pill.w, plh), rate_label(pct), st);
+        }
+
+        if l.snapshot.w > 0 {
+            let pill_h = vp.px(24).min((bar_rect.h - vp.px(6)).max(1)).max(vp.px(16));
+            let pill = Rect::new(l.snapshot.x, l.snapshot.y + (l.snapshot.h - pill_h) / 2, l.snapshot.w, pill_h);
+            let hot = self.hovered == Some(MediaControl::Snapshot);
+            let fill = if hot { Some(c.hover) } else { None };
+            ui_icons::rounded_box(f, pill, vp.px(6) as f32, fill, Some((c.strip_border, stroke_w, Dash::Solid)));
+            let fg = if hot { c.text } else { c.soft };
+            let st = TextStyle { align: super::Align::Center, ..TextStyle::sized(vp.px(11)) }.colored(fg);
+            let plh = m.line_height(&st);
+            f.text(Rect::new(pill.x, pill.y + (pill.h - plh) / 2, pill.w, plh), "截帧", st);
+        }
     }
 
     /// The speaker (with waves for the volume, or a cross when muted) and the slider.
@@ -628,6 +777,10 @@ fn hit_control(l: &Layout, x: i32, y: i32) -> Option<MediaControl> {
         Some(MediaControl::Mute)
     } else if hit_rect(l.volume, x, y) {
         Some(MediaControl::Volume)
+    } else if hit_rect(l.speed, x, y) {
+        Some(MediaControl::Speed)
+    } else if hit_rect(l.snapshot, x, y) {
+        Some(MediaControl::Snapshot)
     } else {
         None
     }
@@ -646,11 +799,27 @@ impl Document for MediaDoc {
         true
     }
 
+    fn is_media(&self) -> bool {
+        true
+    }
+
+    fn copy_image(&mut self) -> Option<Bitmap> {
+        if !self.video {
+            return None;
+        }
+        self.engine.frame().map(|b| Bitmap {
+            alpha: false,
+            width: b.width,
+            height: b.height,
+            bgrx: b.bgrx.clone(),
+        })
+    }
+
     fn view(&mut self, vp: &Viewport, m: &dyn Measure) -> Frame {
         self.sync();
         let c = self.colors();
         let mut f = Frame::new(c.bg, Size { width: vp.width, height: vp.height }, Steps::for_viewport(vp));
-        let l = layout(vp, self.sound);
+        let l = self.controls_layout(vp);
         if self.video {
             self.draw_video(&mut f, vp, l.content, &c, m);
         } else {
@@ -661,7 +830,7 @@ impl Document for MediaDoc {
     }
 
     fn clickable_at(&mut self, vp: &Viewport, _m: &dyn Measure, x: i32, y: i32) -> bool {
-        let l = layout(vp, self.sound);
+        let l = self.controls_layout(vp);
         hit_control(&l, x, y).is_some()
     }
 
@@ -669,17 +838,28 @@ impl Document for MediaDoc {
         let next = if x < 0 || y < 0 {
             None
         } else {
-            let l = layout(vp, self.sound);
+            let l = self.controls_layout(vp);
             hit_control(&l, x, y)
         };
         std::mem::replace(&mut self.hovered, next) != next
     }
 
     fn click(&mut self, vp: &Viewport, _m: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
-        let l = layout(vp, self.sound);
+        let l = self.controls_layout(vp);
         self.sync();
         self.dragging = None;
-        if hit_rect(l.volume, x, y) {
+        if hit_rect(l.speed, x, y) {
+            let next = next_cycle_rate(self.transport.rate_pct());
+            self.apply_rate(next);
+            return Some(vp.clone());
+        } else if hit_rect(l.snapshot, x, y) {
+            if self.engine.frame().is_some() {
+                (self.platform.trigger_action)("copy_image");
+            } else {
+                (self.platform.trigger_action)("toast:暂无可截取的视频帧");
+            }
+            return Some(vp.clone());
+        } else if hit_rect(l.volume, x, y) {
             self.dragging = Some(DragTarget::Volume);
             self.set_volume(volume_at(l.volume, x));
         } else if hit_rect(l.speaker, x, y) {
@@ -973,5 +1153,93 @@ mod tests {
         assert!(doc.drag(&vp, l.track.x + l.track.w * 3 / 4, ty));
         let f = doc.view(&vp, &FixedMeasure);
         assert!(f.texts().iter().any(|t| t.starts_with("1:15 / 1:40")), "scrubbed time: {:?}", f.texts());
+    }
+
+    struct VideoStub {
+        clock: Duration,
+        duration: Duration,
+        events: Vec<Event>,
+        frame: Option<Arc<Bitmap>>,
+    }
+
+    impl Engine for VideoStub {
+        fn info(&self) -> MediaInfo {
+            MediaInfo { duration: Some(self.duration), ..MediaInfo::default() }
+        }
+        fn caps(&self) -> Caps {
+            Caps { scrub: true, mute_first: false, sound: true }
+        }
+        fn clock(&self) -> Duration {
+            self.clock
+        }
+        fn frame(&self) -> Option<Arc<Bitmap>> {
+            self.frame.clone()
+        }
+        fn events(&mut self) -> Vec<Event> {
+            std::mem::take(&mut self.events)
+        }
+        fn run(&mut self, step: Step) -> Result<(), String> {
+            match step {
+                Step::Start(Some(at)) => {
+                    self.clock = at;
+                    self.events.push(Event::Started);
+                }
+                Step::Start(None) => self.events.push(Event::Started),
+                Step::Pause => self.events.push(Event::Paused),
+                Step::Speed(s) => self.events.push(Event::SpeedChanged(s)),
+                Step::Mute | Step::Volume(_) => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn speed_mute_volume_keys_and_video_frame_snapshot() {
+        let bmp = Arc::new(Bitmap { alpha: false, width: 4, height: 2, bgrx: vec![42; 32] });
+        let eng = VideoStub {
+            clock: Duration::ZERO,
+            duration: Duration::from_secs(60),
+            events: vec![Event::Ready],
+            frame: Some(bmp),
+        };
+        let mut doc = document(Box::new(eng), "clip.mp4".into(), true, None, true, 80, &PORTABLE);
+        assert!(doc.is_media());
+        let vp = Viewport::new(800, 600);
+        let f0 = doc.view(&vp, &FixedMeasure);
+        assert!(f0.texts().contains(&"1.0x"), "{:?}", f0.texts());
+        assert!(f0.texts().contains(&"截帧"), "{:?}", f0.texts());
+
+        // Cycle speed via S key: 1.0x -> 1.25x -> 1.5x -> 2.0x -> 0.5x -> 1.0x.
+        for expect in ["1.25x", "1.5x", "2.0x", "0.5x", "1.0x"] {
+            assert!(doc.media_key(PlayKey::CycleSpeed));
+            let f = doc.view(&vp, &FixedMeasure);
+            assert!(f.texts().contains(&expect), "expected {expect} in {:?}", f.texts());
+        }
+        assert!(doc.media_key(PlayKey::SpeedUp));
+        assert!(doc.view(&vp, &FixedMeasure).texts().contains(&"1.25x"));
+        assert!(doc.media_key(PlayKey::SpeedDown));
+        assert!(doc.view(&vp, &FixedMeasure).texts().contains(&"1.0x"));
+
+        // Mute and volume step keys.
+        assert!(doc.media_key(PlayKey::VolumeDown));
+        assert_eq!(doc.take_volume(), Some(70));
+        assert!(doc.media_key(PlayKey::VolumeUp));
+        assert_eq!(doc.take_volume(), Some(80));
+        assert!(doc.media_key(PlayKey::Mute));
+        assert_eq!(doc.take_volume(), Some(0));
+        assert!(doc.media_key(PlayKey::Mute));
+        assert_eq!(doc.take_volume(), Some(80));
+
+        // Video snapshot copy returns upright opaque BGRA bitmap, and speed/snapshot pills are clickable.
+        let snap = doc.copy_image().expect("video frame snapshot");
+        assert!(!snap.alpha);
+        assert_eq!((snap.width, snap.height), (4, 2));
+        assert_eq!(snap.bgrx[0], 42);
+
+        let l = layout(&vp, true);
+        assert!(doc.clickable_at(&vp, &FixedMeasure, l.speed.x + l.speed.w / 2, l.speed.y + l.speed.h / 2));
+        assert!(doc.clickable_at(&vp, &FixedMeasure, l.snapshot.x + l.snapshot.w / 2, l.snapshot.y + l.snapshot.h / 2));
+        assert!(doc.click(&vp, &FixedMeasure, l.speed.x + l.speed.w / 2, l.speed.y + l.speed.h / 2).is_some());
+        assert!(doc.view(&vp, &FixedMeasure).texts().contains(&"1.25x"));
     }
 }

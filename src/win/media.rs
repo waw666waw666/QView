@@ -145,6 +145,8 @@ struct Inner {
     events: Vec<Event>,
     /// The speed last asked for, reported when the session says it changed.
     speed: Speed,
+    /// Last speed confirmed by Media Foundation, used if an async rate change is rejected.
+    last_ok_speed: Speed,
     shape: Option<Shape>,
     frame: Option<Arc<Bitmap>>,
 }
@@ -228,6 +230,7 @@ unsafe impl<T> Send for Free<T> {}
 struct MfEngine {
     session: IMFMediaSession,
     rate: Option<IMFRateControl>,
+    rate_support: Option<IMFRateSupport>,
     clock: Option<IMFPresentationClock>,
     shared: Arc<Shared>,
     info: MediaInfo,
@@ -270,7 +273,15 @@ impl MfEngine {
     unsafe fn build(mf: &'static Mf, source: &IMFMediaSource) -> windows::core::Result<MfEngine> {
         let pd = source.CreatePresentationDescriptor()?;
         let duration = pd.GetUINT64(&MF_PD_DURATION).ok().map(|d| Duration::from_nanos(d.saturating_mul(100)));
-        let shared = Arc::new(Shared { state: Mutex::new(Inner { events: Vec::new(), speed: Speed::Normal, shape: None, frame: None }) });
+        let shared = Arc::new(Shared {
+            state: Mutex::new(Inner {
+                events: Vec::new(),
+                speed: Speed::Normal,
+                last_ok_speed: Speed::Normal,
+                shape: None,
+                frame: None,
+            }),
+        });
         let topology: IMFTopology = out(|p| (mf.create_topology)(p))?;
         let (mut audio, mut video) = (false, false);
         for i in 0..pd.GetStreamDescriptorCount()? {
@@ -353,14 +364,16 @@ impl MfEngine {
 
         let info = MediaInfo { duration, ..tags(mf, source) };
         let rate: Option<IMFRateControl> = service(mf, &session, &MF_RATE_CONTROL_SERVICE).ok();
+        let rate_support: Option<IMFRateSupport> = service(mf, &session, &MF_RATE_CONTROL_SERVICE).ok();
         // Speed 0 shows one frame and holds it: how a paused video shows where it is.
         let still = video
             && rate.is_some()
-            && service::<IMFRateSupport>(mf, &session, &MF_RATE_CONTROL_SERVICE)
-                .is_ok_and(|r| r.IsRateSupported(false, 0.0, std::ptr::null_mut()).is_ok());
+            && rate_support
+                .as_ref()
+                .is_some_and(|r| r.IsRateSupported(false, 0.0, std::ptr::null_mut()).is_ok());
         // A file with no sound has nothing to mute.
         let caps = Caps { scrub: still, mute_first: audio && muted(), sound: audio };
-        Ok(MfEngine { session, rate, clock: None, shared, info, caps, closed: Some(closed) })
+        Ok(MfEngine { session, rate, rate_support, clock: None, shared, info, caps, closed: Some(closed) })
     }
 
     /// The session's clock, kept once it exists (after the first start).
@@ -380,7 +393,14 @@ fn pump(session: &IMFMediaSession, shared: &Shared) {
         if kind == MESessionClosed.0 {
             return;
         }
-        let e = if status.is_err() {
+        let e = if kind == MESessionRateChanged.0 && status.is_err() {
+            // Asynchronous rate rejection (codec/renderer refused speed): keep playing at the
+            // last confirmed speed instead of failing the whole preview.
+            let mut st = shared.state.lock().unwrap();
+            let fallback = st.last_ok_speed;
+            st.speed = fallback;
+            Event::SpeedChanged(fallback)
+        } else if status.is_err() {
             Event::Failed(reason(&status.into()))
         } else if kind == MESessionTopologyStatus.0 {
             let ready = unsafe { event.GetUINT32(&MF_EVENT_TOPOLOGY_STATUS) }.ok() == Some(MF_TOPOSTATUS_READY.0 as u32);
@@ -400,7 +420,10 @@ fn pump(session: &IMFMediaSession, shared: &Shared) {
         } else if kind == MESessionScrubSampleComplete.0 {
             Event::ScrubDone
         } else if kind == MESessionRateChanged.0 {
-            Event::SpeedChanged(shared.state.lock().unwrap().speed)
+            let mut st = shared.state.lock().unwrap();
+            let sp = st.speed;
+            st.last_ok_speed = sp;
+            Event::SpeedChanged(sp)
         } else if kind == MESessionEnded.0 {
             Event::Ended
         } else {
@@ -502,8 +525,30 @@ impl Engine for MfEngine {
                 Step::Pause => self.session.Pause(),
                 Step::Speed(speed) => match &self.rate {
                     Some(r) => {
-                        self.shared.state.lock().unwrap().speed = speed;
-                        r.SetRate(false, if speed == Speed::Still { 0.0 } else { 1.0 })
+                        let factor = speed.factor();
+                        let prev = {
+                            let mut st = self.shared.state.lock().unwrap();
+                            let p = st.speed;
+                            st.speed = speed;
+                            p
+                        };
+                        let res = if matches!(speed, Speed::Rate(_)) {
+                            let try_non_thin = self
+                                .rate_support
+                                .as_ref()
+                                .map_or(true, |rs| rs.IsRateSupported(false, factor, std::ptr::null_mut()).is_ok());
+                            if try_non_thin {
+                                r.SetRate(false, factor).or_else(|_| r.SetRate(true, factor))
+                            } else {
+                                r.SetRate(true, factor).or_else(|_| r.SetRate(false, factor))
+                            }
+                        } else {
+                            r.SetRate(false, factor)
+                        };
+                        if res.is_err() {
+                            self.shared.state.lock().unwrap().speed = prev;
+                        }
+                        res
                     }
                     None => Err(MF_E_UNSUPPORTED_RATE.into()),
                 },

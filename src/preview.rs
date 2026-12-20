@@ -265,6 +265,38 @@ impl Preview {
         self.doc.encoding_label()
     }
 
+    /// Dual-mode HTML state: `Some(true)` = rendered web view, `Some(false)` = source code.
+    pub fn html_rendered_mode(&self) -> Option<bool> {
+        self.doc.html_rendered_mode()
+    }
+
+    /// Toggles an HTML document between rendered web view and syntax-highlighted source.
+    pub fn toggle_html_mode(&mut self) -> bool {
+        if !self.doc.toggle_html_mode() {
+            return false;
+        }
+        self.selection.clear();
+        self.text_selected = false;
+        self.text_lines = None;
+        self.vp = self.vp.scrolled(0, 0);
+        true
+    }
+
+    /// True if the active document is an audio or video media player.
+    pub fn is_media(&self) -> bool {
+        self.doc.is_media()
+    }
+
+    /// True if the active FileCard offers switching into the virtualized Hex viewer.
+    pub fn force_hex_available(&self) -> bool {
+        self.doc.force_hex_available()
+    }
+
+    /// True if the active document is currently the virtualized Hex binary viewer.
+    pub fn is_hex(&self) -> bool {
+        self.doc.kind() == "hex"
+    }
+
     /// Runs an in-document search (`Ctrl+F`) at the current viewport.
     pub fn search(&mut self, query: &str, measure: &dyn Measure) -> Vec<SearchHit> {
         self.doc.search(query, &self.vp, measure)

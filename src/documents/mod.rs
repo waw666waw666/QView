@@ -51,6 +51,8 @@ pub mod flow;
 pub mod folder;
 pub mod font;
 pub mod grid;
+pub mod hex;
+pub mod html_doc;
 pub mod icon;
 pub mod emf_profiles;
 pub mod image;
@@ -61,6 +63,8 @@ pub mod later;
 pub mod locale;
 pub mod listing;
 pub mod mail;
+pub mod math_render;
+pub mod mermaid_render;
 pub mod notebook;
 pub mod markdown;
 pub mod media;
@@ -428,6 +432,26 @@ pub trait Document {
 
     /// True if this FileCard offers forcing plain-text preview for an unknown non-empty file.
     fn force_text_available(&self) -> bool {
+        false
+    }
+
+    /// True if this FileCard offers forcing virtualized Hex binary view.
+    fn force_hex_available(&self) -> bool {
+        false
+    }
+
+    /// Dual-mode HTML document state: `Some(true)` = rendered web view, `Some(false)` = source code.
+    fn html_rendered_mode(&self) -> Option<bool> {
+        None
+    }
+
+    /// Toggle HTML document between rendered web view and syntax-highlighted source.
+    fn toggle_html_mode(&mut self) -> bool {
+        false
+    }
+
+    /// True if this document is an active audio/video media player (for Space-to-pause setting).
+    fn is_media(&self) -> bool {
         false
     }
 }
@@ -800,7 +824,12 @@ pub fn open(path: &Path, ctx: &OpenContext) -> Box<dyn Document> {
         return file_card::not_on_disk(path, SANDBOX_FAILED);
     }
     match format_for(path) {
-        Some(f) => hand_off(f, path, ctx).unwrap_or_else(|reason| file_card::open(path, Some(&reason))),
+        Some(f) => {
+            if f.name == text::FORMAT.name && html_doc::is_html_path(path) && ctx.types.shown(f.name) == Shown::Preview {
+                return html_doc::open(path, ctx).unwrap_or_else(|reason| file_card::open(path, Some(&reason)));
+            }
+            hand_off(f, path, ctx).unwrap_or_else(|reason| file_card::open(path, Some(&reason)))
+        }
         None => unclaimed(path, ctx),
     }
 }
@@ -812,6 +841,17 @@ pub fn open_as_text(path: &Path, ctx: &OpenContext) -> Box<dyn Document> {
     }
     match text::open_text(path, ctx) {
         Ok(doc) => Box::new(doc),
+        Err(reason) => file_card::open(path, Some(&reason)),
+    }
+}
+
+/// Forces opening `path` in the virtualized 3-column Hex + ASCII binary inspector.
+pub fn open_as_hex(path: &Path, ctx: &OpenContext) -> Box<dyn Document> {
+    if REFUSE_FILES.load(std::sync::atomic::Ordering::Relaxed) {
+        return file_card::not_on_disk(path, SANDBOX_FAILED);
+    }
+    match hex::open(path, ctx) {
+        Ok(doc) => doc,
         Err(reason) => file_card::open(path, Some(&reason)),
     }
 }
