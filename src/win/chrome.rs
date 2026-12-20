@@ -1957,13 +1957,16 @@ impl ChromeState {
         if avail < px(32) {
             return;
         }
-        let icon_kind = match ctx.subview_trail.last() {
-            Some(last) => FileIconKind::for_entry(last, ctx.doc_kind == "folder"),
-            None => ctx.file_icon,
+        let (icon_name, icon_dir) = match ctx.subview_trail.last() {
+            Some(last) => (last.as_str(), ctx.doc_kind == "folder"),
+            None => (
+                ctx.title,
+                ctx.doc_kind == "folder" || ctx.file_icon == FileIconKind::Folder,
+            ),
         };
-        let icon_s = px(18);
+        let icon_s = px(20);
         let icon_r = Rect::new(cur_x, (topbar_h - icon_s) / 2, icon_s, icon_s);
-        file_icons::draw(frame, icon_r, icon_kind, ui.dark);
+        file_icons::draw_entry(frame, icon_r, icon_name, icon_dir, ui.dark);
 
         let text_x = icon_r.right() + px(8);
         let text_avail = (right_x - text_x).max(0);

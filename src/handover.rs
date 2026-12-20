@@ -286,6 +286,37 @@ pub fn parse_decoder_request(data: &str) -> Option<DecoderRequest> {
     (pid != 0 && real(stdin) && real(stdout)).then_some(DecoderRequest { pid, stdin, stdout, path })
 }
 
+/// Viewer -> the decoder broker: fetch a Windows native Shell/UWP icon rendered to `px × px`
+/// premultiplied BGRA pixels for a folder (`"__dir__"`) or lowercase extension key.
+/// The data is [`shell_icon_request`]; the answer is a `FILE_MAP_READ`-only anonymous section
+/// handle duplicated into the Viewer (holding `[w: i32, h: i32, bgrx...]`), or 0 on failure.
+pub const SHELL_ICON_REQUEST: usize = 0x7176_7369; // "qvsi"
+
+/// What a [`SHELL_ICON_REQUEST`] message asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellIconRequest {
+    pub pid: u32,
+    pub px: i32,
+    pub key: String,
+}
+
+/// Encodes a [`SHELL_ICON_REQUEST`] payload: `pid|px|key`.
+pub fn shell_icon_request(pid: u32, px: i32, key: &str) -> String {
+    format!("{pid}|{px}|{key}")
+}
+
+/// Parses a [`SHELL_ICON_REQUEST`] payload (`pid|px|key`), validating bounds and key safety.
+pub fn parse_shell_icon_request(data: &str) -> Option<ShellIconRequest> {
+    let mut parts = data.split('|');
+    let pid: u32 = parts.next()?.parse().ok().filter(|&p| p != 0)?;
+    let px: i32 = parts.next()?.parse().ok().filter(|&p| (16..=128).contains(&p))?;
+    let key = parts.next()?;
+    if parts.next().is_some() || !crate::documents::file_icons::is_valid_icon_key(key) {
+        return None;
+    }
+    Some(ShellIconRequest { pid, px, key: key.to_string() })
+}
+
 /// Anyone -> a Viewer in an AppContainer: a path message ([`SHOW_PATH`], [`TOGGLE_PATH`],
 /// [`SWITCH_PATH`], said by [`How`]) with the file, already open. Such a Viewer can't open the
 /// user's files by name, so whoever hands it a file opens it and copies the handle in, and
@@ -1114,6 +1145,39 @@ mod qview_ipc_tests {
         assert_eq!(parse_save(&save_message(&Change::TocVisible(false)).unwrap()), Some(Change::TocVisible(false)));
         for bad in ["toc_width:", "toc_width:155", "toc_width:301", "toc_width:-10", "toc_width: 200", "toc_visible:yes", "toc_visible:1"] {
             assert_eq!(parse_save(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn shell_icon_request_round_trips_and_validates() {
+        let dir_msg = shell_icon_request(4321, 25, "__dir__");
+        assert_eq!(
+            parse_shell_icon_request(&dir_msg),
+            Some(ShellIconRequest { pid: 4321, px: 25, key: "__dir__".into() })
+        );
+        let ext_msg = shell_icon_request(4321, 60, "docx");
+        assert_eq!(
+            parse_shell_icon_request(&ext_msg),
+            Some(ShellIconRequest { pid: 4321, px: 60, key: "docx".into() })
+        );
+        let empty_ext = shell_icon_request(4321, 20, "");
+        assert_eq!(
+            parse_shell_icon_request(&empty_ext),
+            Some(ShellIconRequest { pid: 4321, px: 20, key: String::new() })
+        );
+        for bad in [
+            "",
+            "0|20|txt",
+            "12|15|txt",
+            "12|129|txt",
+            "12|-20|txt",
+            "12|20|TXT",
+            "12|20|../txt",
+            "12|20|a|b",
+            "12|20|__evil__",
+            "12|20",
+        ] {
+            assert_eq!(parse_shell_icon_request(bad), None, "{bad}");
         }
     }
 }

@@ -14,13 +14,13 @@ use std::path::{Path, PathBuf};
 use super::Event;
 use crate::handover::{
     parse_copy_out, parse_decoder_request, parse_file_request, parse_install_ext_request,
-    parse_plugin_convert_request, parse_query_default_app, parse_save, parse_sibling_request,
-    parse_viewer_path_request, parse_word_pdf_request, virustotal_url, CopyOutRequest,
-    DecoderRequest, FileRequest, InstallExtRequest, PluginConvertRequest, SiblingRequest,
-    ViewerPathRequest, WordPdfRequest, COPY_OUT, COPY_TEXT, FILE_REQUEST, INSTALL_EXTENSION,
-    LOOK_UP_HASH, NAVIGATE_SIBLING, OPEN_EXTERNAL, OPEN_SETTINGS, PINNED, PIN_REFUSED,
-    PLUGIN_CONVERT_REQUEST, QUERY_DEFAULT_APP, RELOAD_SETTINGS, RETIRED, REVEAL_EXPLORER,
-    SAVE_SETTING, SPAWN_DECODER, UNPINNED, WORD_PDF_REQUEST,
+    parse_plugin_convert_request, parse_query_default_app, parse_save, parse_shell_icon_request,
+    parse_sibling_request, parse_viewer_path_request, parse_word_pdf_request, virustotal_url,
+    CopyOutRequest, DecoderRequest, FileRequest, InstallExtRequest, PluginConvertRequest,
+    ShellIconRequest, SiblingRequest, ViewerPathRequest, WordPdfRequest, COPY_OUT, COPY_TEXT,
+    FILE_REQUEST, INSTALL_EXTENSION, LOOK_UP_HASH, NAVIGATE_SIBLING, OPEN_EXTERNAL, OPEN_SETTINGS,
+    PINNED, PIN_REFUSED, PLUGIN_CONVERT_REQUEST, QUERY_DEFAULT_APP, RELOAD_SETTINGS, RETIRED,
+    REVEAL_EXPLORER, SAVE_SETTING, SHELL_ICON_REQUEST, SPAWN_DECODER, UNPINNED, WORD_PDF_REQUEST,
 };
 
 /// Which of the Helper's windows the message reached.
@@ -66,6 +66,8 @@ pub enum Request {
     WordPdf(WordPdfRequest),
     /// Convert a file through a trusted installed extension plugin in the background.
     PluginConvert(PluginConvertRequest),
+    /// Fetch a native Windows Shell/UWP icon bitmap for a sandboxed Viewer.
+    ShellIcon(ShellIconRequest),
 }
 
 /// The request in a message with `tag` and `data` that reached `window`, or None to refuse it.
@@ -76,6 +78,7 @@ pub fn read(window: Window, tag: usize, data: Option<&str>) -> Option<Request> {
             FILE_REQUEST => parse_file_request(data?).map(Request::File),
             WORD_PDF_REQUEST => parse_word_pdf_request(data?).map(Request::WordPdf),
             PLUGIN_CONVERT_REQUEST => parse_plugin_convert_request(data?).map(Request::PluginConvert),
+            SHELL_ICON_REQUEST => parse_shell_icon_request(data?).map(Request::ShellIcon),
             _ => None,
         },
         Window::Helper => match tag {

@@ -66,6 +66,7 @@ use super::wic;
 pub fn install() {
     locale::install(Locale { local_time, ansi_decode, codepage_decode });
     qlite::documents::file_card::install_action_hook(trigger_action);
+    qlite::documents::file_icons::install_system_provider(super::shell_icons::get_for_entry);
 }
 
 /// What documents get from Windows.

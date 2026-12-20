@@ -29,10 +29,12 @@ use std::{
 };
 
 use qlite::{
+    documents::Bitmap,
     extensions::{self, MAX_EXT_EXTRACTED_BYTES, MAX_PLUGIN_OUTPUT_BYTES, MAX_PLUGIN_TIMEOUT_SECS},
     handover::{
-        self, PluginConvertRequest, WordPdfRequest, DECODER_BROKER_CLASS, PLUGIN_CONVERT_READY,
-        PLUGIN_CONVERT_REQUEST, SPAWN_DECODER, WORD_PDF_READY, WORD_PDF_REQUEST,
+        self, PluginConvertRequest, ShellIconRequest, WordPdfRequest, DECODER_BROKER_CLASS,
+        PLUGIN_CONVERT_READY, PLUGIN_CONVERT_REQUEST, SHELL_ICON_REQUEST, SPAWN_DECODER,
+        WORD_PDF_READY, WORD_PDF_REQUEST,
     },
     helper::intake::{self, Request},
     photo_pipe::{PhotoInput, Pipes, Process},
@@ -41,8 +43,9 @@ use windows::{
     core::PCWSTR,
     Win32::{
         Foundation::{
-            CloseHandle, DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS,
-            GENERIC_READ, HANDLE, HWND, LPARAM, LRESULT, WAIT_TIMEOUT, WPARAM,
+            CloseHandle, DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS,
+            DUPLICATE_SAME_ACCESS, GENERIC_READ, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+            LRESULT, WAIT_TIMEOUT, WPARAM,
         },
         Storage::FileSystem::{
             GetFileType, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
@@ -57,6 +60,10 @@ use windows::{
                 JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
             LibraryLoader::GetModuleHandleW,
+            Memory::{
+                CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
+                PAGE_READWRITE,
+            },
             Pipes::CreatePipe,
             Threading::{
                 GetCurrentProcess, GetCurrentProcessId, OpenProcess, TerminateProcess, WaitForSingleObject,
@@ -129,6 +136,9 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             Some(Request::PluginConvert(req)) => {
                 return LRESULT(dispatch_plugin_convert(req) as isize);
             }
+            // Native Windows Shell / UWP icon bitmap for a sandboxed Viewer, delivered via an
+            // anonymous FILE_MAP_READ shared-memory section (zero disk writes).
+            Some(Request::ShellIcon(req)) => unsafe { serve_shell_icon(&req) },
             _ => None,
         };
         return LRESULT(handle.unwrap_or(0));
@@ -1551,6 +1561,91 @@ pub fn request_plugin_convert(hwnd: HWND, plugin_id: &str, path: &Path) -> bool 
     let ok = ask(broker, PLUGIN_CONVERT_REQUEST, &msg, 1500) == Some(1);
     drop(anchor_file);
     ok
+}
+
+// ---- Native Windows Shell/UWP icon broker (zero disk writes) ------------------------------
+
+/// Helper-side handler for [`SHELL_ICON_REQUEST`]: verifies caller, resolves & caches the
+/// native Windows icon in Helper RAM, writes `[width: i32, height: i32, bgrx...]` into an
+/// anonymous page-file-backed section, and duplicates a `FILE_MAP_READ`-only handle into the
+/// Viewer process.
+unsafe fn serve_shell_icon(req: &ShellIconRequest) -> Option<isize> {
+    let viewer = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, false, req.pid).ok()?;
+    let _viewer_guard = HandleGuard(viewer);
+    if !may_take_from(viewer, req.pid) {
+        return None;
+    }
+    let bmp = super::shell_icons::resolve_local(&req.key, req.px)?;
+    let expected_pixels = (req.px as usize).checked_mul(req.px as usize)?.checked_mul(4)?;
+    if bmp.width != req.px || bmp.height != req.px || bmp.bgrx.len() != expected_pixels {
+        return None;
+    }
+    let total = 8usize.checked_add(expected_pixels)?;
+    let mapping = CreateFileMappingW(
+        INVALID_HANDLE_VALUE,
+        None,
+        PAGE_READWRITE,
+        0,
+        total as u32,
+        PCWSTR::null(),
+    )
+    .ok()?;
+    let _map_guard = HandleGuard(mapping);
+
+    let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, total);
+    if view.Value.is_null() {
+        return None;
+    }
+    let dst = std::slice::from_raw_parts_mut(view.Value as *mut u8, total);
+    dst[0..4].copy_from_slice(&bmp.width.to_le_bytes());
+    dst[4..8].copy_from_slice(&bmp.height.to_le_bytes());
+    dst[8..total].copy_from_slice(&bmp.bgrx);
+    let _ = UnmapViewOfFile(view);
+
+    let mut theirs = HANDLE::default();
+    DuplicateHandle(
+        GetCurrentProcess(),
+        mapping,
+        viewer,
+        &mut theirs,
+        FILE_MAP_READ.0,
+        false,
+        DUPLICATE_HANDLE_OPTIONS(0),
+    )
+    .ok()?;
+    Some(theirs.0 as isize)
+}
+
+/// Viewer-side client for [`SHELL_ICON_REQUEST`]: requests a cached Windows native icon from
+/// the Helper broker, maps the returned `FILE_MAP_READ` section, validates exact dimensions,
+/// copies the premultiplied BGRA pixels into RAM, and closes the section handle.
+pub fn request_shell_icon(broker: HWND, key: &str, px: i32) -> Option<Arc<Bitmap>> {
+    let px = px.clamp(16, 128);
+    let msg = handover::shell_icon_request(unsafe { GetCurrentProcessId() }, px, key);
+    let raw = ask(broker, SHELL_ICON_REQUEST, &msg, 2000).filter(|&h| h != 0)?;
+    let handle = HANDLE(raw as *mut _);
+    let _guard = HandleGuard(handle);
+
+    let expected_pixels = (px as usize).checked_mul(px as usize)?.checked_mul(4)?;
+    let total = 8usize.checked_add(expected_pixels)?;
+    unsafe {
+        let view = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, total);
+        if view.Value.is_null() {
+            return None;
+        }
+        let src = std::slice::from_raw_parts(view.Value as *const u8, total);
+        let w = i32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+        let h = i32::from_le_bytes([src[4], src[5], src[6], src[7]]);
+        let out = if w == px && h == px {
+            let mut bgrx = Vec::with_capacity(expected_pixels);
+            bgrx.extend_from_slice(&src[8..total]);
+            Some(Arc::new(Bitmap { alpha: true, width: w, height: h, bgrx }))
+        } else {
+            None
+        };
+        let _ = UnmapViewOfFile(view);
+        out
+    }
 }
 
 // ---- the Viewer's end ---------------------------------------------------------------------

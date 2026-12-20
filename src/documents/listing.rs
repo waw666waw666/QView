@@ -1683,7 +1683,7 @@ impl Document for Listing {
         let indent = vp.px(20);
         let has_dirs = self.rows.iter().any(|r| r.is_dir);
         let arrow_w = if has_dirs && !filter_active { vp.px(16) } else { 0 };
-        let icon_w = vp.px(18);
+        let icon_w = vp.px(20);
         let icon_gap = vp.px(8);
         let dark = theme::is_dark();
         let rule = ui.border;
@@ -1935,8 +1935,13 @@ impl Document for Listing {
                         arrow(&mut f, x + arrow_w / 2, y + row_h / 2, vp.px(4), self.opens[at], ui.text_muted);
                     }
                     let x = x + arrow_w;
-                    let kind = super::file_icons::FileIconKind::for_entry(&r.name, r.is_dir);
-                    super::file_icons::draw(&mut f, Rect::new(x, y + (row_h - icon_w) / 2, icon_w, icon_w), kind, dark);
+                    super::file_icons::draw_entry(
+                        &mut f,
+                        Rect::new(x, y + (row_h - icon_w) / 2, icon_w, icon_w),
+                        &r.name,
+                        r.is_dir,
+                        dark,
+                    );
                     let text_x = x + icon_w + icon_gap;
                     let s = if r.is_dir { dir_style } else { style };
                     f.text(Rect::new(text_x, y + text_off, (pad + name_w - text_x).max(0), text_lh), r.name.clone(), s);

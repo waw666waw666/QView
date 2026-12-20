@@ -522,10 +522,11 @@ impl Document for FileCard {
         );
 
         let mut y = card_y + l.pad_top;
-        file_icons::draw(
+        file_icons::draw_entry(
             &mut f,
             Rect::new(card_x + (card_w - l.icon_sz) / 2, y, l.icon_sz, l.icon_sz),
-            self.icon_kind,
+            &self.name,
+            self.icon_kind == FileIconKind::Folder,
             ui.dark,
         );
         y += l.icon_sz + l.gap_icon;

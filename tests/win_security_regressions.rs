@@ -20,10 +20,11 @@ use qlite::documents::{
     Color, FixedMeasure, Host, Item, Measure, OpenContext, Rect, TextStyle, Viewport,
 };
 use qlite::handover::{
-    default_app_reply, parse_default_app_reply, parse_query_default_app, parse_viewer_path_request,
-    parse_word_pdf_ready, parse_word_pdf_request, query_default_app, viewer_path_request, word_pdf_ready,
-    word_pdf_request, FileKind, WordPdfReady, OPEN_EXTERNAL, OPEN_SETTINGS, QUERY_DEFAULT_APP, REVEAL_EXPLORER,
-    WORD_PDF_REQUEST,
+    default_app_reply, parse_default_app_reply, parse_query_default_app, parse_shell_icon_request,
+    parse_viewer_path_request, parse_word_pdf_ready, parse_word_pdf_request, query_default_app,
+    shell_icon_request, viewer_path_request, word_pdf_ready, word_pdf_request, FileKind,
+    WordPdfReady, OPEN_EXTERNAL, OPEN_SETTINGS, QUERY_DEFAULT_APP, REVEAL_EXPLORER,
+    SHELL_ICON_REQUEST, WORD_PDF_REQUEST,
 };
 use qlite::helper::grant::{anchor_for, child_under_dir, grant, Anchor, Grant, Refusal};
 use qlite::helper::intake::{is_blocked_external_ext, read, Request, Window};
@@ -188,6 +189,36 @@ fn word_pdf_request_requires_valid_anchor_and_broker_window() {
         read(Window::Helper, OPEN_SETTINGS, Some("extensions")),
         Some(Request::OpenSettings(Some(ref t))) if t == "extensions"
     ));
+
+    // SHELL_ICON_REQUEST is DecoderBroker-only and strictly bounds pid, pixel size, and icon key.
+    let dir_icon = shell_icon_request(4321, 25, "__dir__");
+    assert!(matches!(
+        read(Window::DecoderBroker, SHELL_ICON_REQUEST, Some(&dir_icon)),
+        Some(Request::ShellIcon(req)) if req.pid == 4321 && req.px == 25 && req.key == "__dir__"
+    ));
+    let ext_icon = shell_icon_request(4321, 60, "docx");
+    assert!(matches!(
+        read(Window::DecoderBroker, SHELL_ICON_REQUEST, Some(&ext_icon)),
+        Some(Request::ShellIcon(req)) if req.pid == 4321 && req.px == 60 && req.key == "docx"
+    ));
+    assert!(read(Window::Helper, SHELL_ICON_REQUEST, Some(&dir_icon)).is_none());
+    for bad_icon in [
+        None,
+        Some(""),
+        Some("0|25|txt"),
+        Some("4321|15|txt"),
+        Some("4321|129|txt"),
+        Some("4321|25|../etc"),
+        Some("4321|25|a\\b"),
+        Some("4321|25|DOCX"),
+        Some("4321|25|__fake__"),
+        Some("4321|25|txt|extra"),
+    ] {
+        assert!(read(Window::DecoderBroker, SHELL_ICON_REQUEST, bad_icon).is_none(), "SHELL_ICON_REQUEST accepted {bad_icon:?}");
+        if let Some(raw) = bad_icon {
+            assert!(parse_shell_icon_request(raw).is_none(), "parse_shell_icon_request accepted {raw:?}");
+        }
+    }
     assert!(read(Window::DecoderBroker, OPEN_SETTINGS, None).is_none());
     let query = query_default_app(0x2222, ".MD");
     assert_eq!(parse_query_default_app(&query), Some((0x2222, "md".to_string())));

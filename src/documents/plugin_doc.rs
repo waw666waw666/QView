@@ -17,7 +17,7 @@ use crate::extensions::PluginRoute;
 use crate::host_frame::mix;
 
 use super::{
-    file_icons::{self, FileIconKind},
+    file_icons,
     media, outline, show_all, theme, ui_icons, wrap, Align, Bitmap, Color, Dash, Document, Frame,
     Host, Measure, OpenContext, Rect, SearchHit, Selectable, Size, Steps, TextStyle, Viewport,
 };
@@ -363,11 +363,12 @@ impl PluginDoc {
         );
 
         // File icon.
-        let icon_kind = FileIconKind::for_path(&self.source_path, false);
-        file_icons::draw(
+        let file_name = self.source_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        file_icons::draw_entry(
             &mut f,
             Rect::new(card_x + (card_w - l.icon_sz) / 2, card_y + l.icon_y, l.icon_sz, l.icon_sz),
-            icon_kind,
+            file_name,
+            false,
             ui.dark,
         );
 

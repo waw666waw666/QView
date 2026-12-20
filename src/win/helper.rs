@@ -1386,7 +1386,13 @@ extern "system" fn pin_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             Some(Request::InstallExtension(req)) => install_extension(req),
             // Asynchronous friendly default-app lookup for Viewer Open-button tooltips.
             Some(Request::QueryDefaultApp { hwnd: viewer_hwnd, ext }) => query_default_app(viewer_hwnd, ext),
-            Some(Request::SpawnDecoder(_) | Request::File(_) | Request::WordPdf(_) | Request::PluginConvert(_))
+            Some(
+                Request::SpawnDecoder(_)
+                | Request::File(_)
+                | Request::WordPdf(_)
+                | Request::PluginConvert(_)
+                | Request::ShellIcon(_),
+            )
             | None => false,
         };
         return LRESULT(handled as isize);

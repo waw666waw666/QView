@@ -228,6 +228,10 @@ impl Frame {
         self.items.push(Item::Shape { rect, shape });
     }
 
+    pub fn bitmap(&mut self, rect: Rect, bitmap: Arc<Bitmap>) {
+        self.items.push(Item::Bitmap { rect, bitmap });
+    }
+
     /// Every text item's string, in paint order. Handy for tests and tracing.
     pub fn texts(&self) -> Vec<&str> {
         self.items

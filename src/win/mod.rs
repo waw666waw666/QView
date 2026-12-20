@@ -30,6 +30,7 @@ mod sandbox;
 mod self_watch;
 mod settings_save;
 mod settings_window;
+mod shell_icons;
 mod test_copy;
 mod signature;
 mod theme;

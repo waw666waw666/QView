@@ -1,9 +1,70 @@
-//! Minimal theme-harmonized geometric colored vector icons for files and folders.
-//! Rendered through `Frame::shape` (GDI+ anti-aliased paths), matching QView v6 UI.
+//! File and folder icons: uses native Windows system icons when installed by the OS layer
+//! (`install_system_provider`), with minimal geometric vector fallback for tests and non-Windows.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
-use super::{Brush, Color, Dash, Frame, Pen, Rect, Seg, Vector};
+use super::{Bitmap, Brush, Color, Dash, Frame, Pen, Rect, Seg, Vector};
+
+type SystemIconProvider = fn(&str, bool, i32) -> Option<Arc<Bitmap>>;
+
+static SYSTEM_ICON_PROVIDER: OnceLock<SystemIconProvider> = OnceLock::new();
+
+/// Registers the OS-native icon resolver once at startup from `win::platform::install()`.
+pub fn install_system_provider(provider: SystemIconProvider) -> bool {
+    SYSTEM_ICON_PROVIDER.set(provider).is_ok()
+}
+
+/// Normalizes a file or folder entry name into a bounded, IPC-safe Shell icon cache key:
+/// `"__dir__"` for folders, lowercase ASCII extension (`1..=24` chars) for known extensions,
+/// or `""` for extensionless / non-ASCII extensions (generic file icon).
+pub fn icon_key(name: &str, is_dir: bool) -> String {
+    if is_dir {
+        return "__dir__".to_string();
+    }
+    let path = Path::new(name);
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .or_else(|| {
+            let fname = path.file_name()?.to_string_lossy();
+            let rest = fname.strip_prefix('.')?;
+            (!rest.is_empty() && !rest.contains('.')).then(|| rest.to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    if ext.is_empty() || ext.len() > 24 || ext.starts_with("__") {
+        return String::new();
+    }
+    if ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
+        ext
+    } else {
+        String::new()
+    }
+}
+
+/// Validates a Shell icon cache key sent over IPC between a sandboxed Viewer and the Helper.
+pub fn is_valid_icon_key(key: &str) -> bool {
+    key == "__dir__"
+        || key.is_empty()
+        || (key.len() <= 24
+            && !key.starts_with("__")
+            && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'))
+}
+
+/// Draws the native OS icon for `(name, is_dir)` at `rect`, falling back to vector icons
+/// only when no system provider is installed or Windows fails to supply an icon.
+pub fn draw_entry(frame: &mut Frame, rect: Rect, name: &str, is_dir: bool, dark: bool) {
+    if rect.w > 0 && rect.h > 0 {
+        let px = rect.w.min(rect.h).clamp(16, 128);
+        if let Some(bmp) = SYSTEM_ICON_PROVIDER.get().and_then(|f| f(name, is_dir, px)) {
+            frame.bitmap(rect, bmp);
+            return;
+        }
+    }
+    draw(frame, rect, FileIconKind::for_entry(name, is_dir), dark);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileIconKind {
@@ -280,5 +341,27 @@ mod tests {
         assert_eq!(FileIconKind::for_entry(".", false), FileIconKind::Text);
         assert_eq!(FileIconKind::for_entry("..", false), FileIconKind::Text);
         assert_eq!(FileIconKind::for_path(Path::new(r"C:\tmp\.zip"), false), FileIconKind::Archive);
+    }
+
+    #[test]
+    fn icon_key_and_validation_normalize_and_guard_inputs() {
+        assert_eq!(icon_key("folder", true), "__dir__");
+        assert_eq!(icon_key("anything.txt", true), "__dir__");
+        assert_eq!(icon_key("Report.DOCX", false), "docx");
+        assert_eq!(icon_key("notes.md", false), "md");
+        assert_eq!(icon_key(".zip", false), "zip");
+        assert_eq!(icon_key("README", false), "");
+        assert_eq!(icon_key("weird.a b", false), "");
+        assert_eq!(icon_key("bad.__dir__", false), "");
+        assert_eq!(icon_key("file.中文", false), "");
+
+        assert!(is_valid_icon_key("__dir__"));
+        assert!(is_valid_icon_key(""));
+        assert!(is_valid_icon_key("docx"));
+        assert!(is_valid_icon_key("qview-ext"));
+        assert!(is_valid_icon_key("c_1"));
+        for bad in ["__other", "../etc", "a\\b", "a/b", "DOCX", "a.b", "a|b", "a:b", "abcdefghijklmnopqrstuvwxyz"] {
+            assert!(!is_valid_icon_key(bad), "must reject {bad:?}");
+        }
     }
 }
