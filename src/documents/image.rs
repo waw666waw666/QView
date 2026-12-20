@@ -14,14 +14,14 @@
 //! A multi-page TIFF (scans, faxes) is shown as a stack of pages like a PDF, with a page label.
 //! Only the tiles of pages on screen are decoded, under a 4 MB cache like PDF's.
 
-use std::{collections::VecDeque, path::Path, sync::Arc, time::Instant};
+use std::{path::Path, sync::Arc, time::Instant};
 
 use super::platform::Platform;
 use super::{
     theme, ui_icons,
     page_stack::{self, PageSource, PageStack, PagedDocument, PlacedPage, TileCache},
     Align, Bitmap, Brush, Color, Dash, Document, Format, Frame, Item, Measure, OpenContext, Rect, Seg, Selectable, Size, Steps, TextStyle, Vector,
-    ViewMode, Viewport,
+    ViewMode, Viewport, MAX_ZOOM, MIN_ZOOM,
 };
 
 pub const EXTENSIONS: &[&str] = &[
@@ -111,6 +111,11 @@ pub trait Source {
         };
         Ok((b, 100))
     }
+
+    /// On-demand EXIF metadata fields (`(label, value)` pairs) for the info popover.
+    fn exif_fields(&mut self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
 }
 
 /// The pages of a multi-page image, stacked and scrolled like a PDF's.
@@ -122,12 +127,16 @@ pub fn pages_document(mut src: Box<dyn Source>) -> Box<dyn Document> {
         })
         .collect();
     let stack = PageStack::new(sizes);
-    Box::new(PagedDocument::new(stack, ImagePages { src, cache: TileCache::new(PAGE_CACHE_BYTES) }))
+    Box::new(PagedDocument::new(
+        stack,
+        ImagePages { src, cache: TileCache::new(PAGE_CACHE_BYTES), last_paper: theme::ui_colors().paper_bg },
+    ))
 }
 
 pub struct ImagePages {
     src: Box<dyn Source>,
     cache: TileCache,
+    last_paper: Color,
 }
 
 impl PageSource for ImagePages {
@@ -137,11 +146,29 @@ impl PageSource for ImagePages {
 
     fn draw_page(&mut self, f: &mut Frame, placed: &PlacedPage, _scale: f64, window: Size, _m: &dyn Measure) {
         self.cache.set_budget(page_stack::tile_cache_budget(window));
-        f.fill(placed.rect, Color::WHITE);
+        let paper = theme::ui_colors().paper_bg;
+        let dark = theme::is_dark();
+        if paper != self.last_paper {
+            self.cache.clear();
+            self.last_paper = paper;
+        }
+        f.fill(placed.rect, paper);
         let full = Size { width: placed.rect.w, height: placed.rect.h };
-        let ImagePages { src, cache } = self;
+        let ImagePages { src, cache, .. } = self;
         page_stack::draw_tiled(f, cache, placed, window, |tile| {
-            src.render_page(placed.index, full, tile, Color::WHITE).ok()
+            let render_bg = if dark { Color::WHITE } else { paper };
+            let mut bmp = src.render_page(placed.index, full, tile, render_bg).ok()?;
+            if dark {
+                // Soften pure white (#FFFFFF -> paper_bg) so both transparent and opaque
+                // scanned TIFF pages match PDF's soft dark-mode paper without glare or seams.
+                let (pr, pg, pb) = (paper.r as u16, paper.g as u16, paper.b as u16);
+                for px in bmp.bgrx.chunks_exact_mut(4) {
+                    px[0] = ((px[0] as u16 * pb + 127) / 255) as u8;
+                    px[1] = ((px[1] as u16 * pg + 127) / 255) as u8;
+                    px[2] = ((px[2] as u16 * pr + 127) / 255) as u8;
+                }
+            }
+            Some(bmp)
         });
     }
 
@@ -172,6 +199,14 @@ fn paper_bg() -> Color {
 
 /// Maximum RAM held by decoded animation frames inside one `ImageDoc` (16 MiB).
 const ANIM_CACHE_BUDGET: usize = 16 * 1024 * 1024;
+
+/// Maximum edge length when decoding a zoomed animated GIF/WebP frame.
+const ANIM_MAX_EDGE: i32 = 2048;
+
+/// Maximum frames prefilled in one forward pass on a paused backward-step cache miss.
+const ANIM_BACKWARD_PREFILL: usize = 16;
+
+type AnimCacheKey = (Size, Color, bool, u8);
 
 struct ImageDoc {
     src: Box<dyn Source>,
@@ -207,14 +242,17 @@ struct ImageDoc {
     anim_last: Option<Instant>,
     /// Delay (ms) of the current animation frame.
     anim_delay_ms: u32,
+    /// Currently displayed animation frame `(index, key, bitmap, delay_ms)`, always kept
+    /// regardless of [`ANIM_CACHE_BUDGET`] so oversized frames never re-decode on repaint.
+    anim_current: Option<(usize, AnimCacheKey, Arc<Bitmap>, u32)>,
+    /// Last frame index decoded from `self.src` (tracks decoder cursor to avoid O(N^2) rewinds).
+    anim_last_decoded: Option<usize>,
     /// Bounded cache of decoded animation frames `(bitmap, delay_ms)` up to [`ANIM_CACHE_BUDGET`].
     anim_cache: Vec<Option<(Arc<Bitmap>, u32)>>,
-    /// FIFO insertion order of indices stored in `anim_cache`, for bounded eviction.
-    anim_cache_order: VecDeque<usize>,
     /// Total pixel bytes currently resident in `anim_cache`.
     anim_cache_bytes: usize,
     /// Parameters `(target_size, bg, checker, rotate_steps)` that `anim_cache` was built for.
-    anim_cache_key: Option<(Size, Color, bool, u8)>,
+    anim_cache_key: Option<AnimCacheKey>,
     /// Whether the pointer currently hovers over the animation control pill.
     anim_pill_hover: bool,
 }
@@ -240,8 +278,9 @@ impl ImageDoc {
             anim_playing: true,
             anim_last: None,
             anim_delay_ms: 100,
+            anim_current: None,
+            anim_last_decoded: None,
             anim_cache,
-            anim_cache_order: VecDeque::new(),
             anim_cache_bytes: 0,
             anim_cache_key: None,
             anim_pill_hover: false,
@@ -252,11 +291,13 @@ impl ImageDoc {
         for slot in &mut self.anim_cache {
             *slot = None;
         }
-        self.anim_cache_order.clear();
         self.anim_cache_bytes = 0;
         self.anim_cache_key = None;
+        self.anim_current = None;
     }
 
+    /// Inserts `index` into `anim_cache`, evicting the frames furthest from `index` on the
+    /// animation ring so both forward playback, looping and backward stepping retain nearby frames.
     fn store_anim_cache(&mut self, index: usize, bitmap: Arc<Bitmap>, delay_ms: u32) {
         if index >= self.anim_cache.len() {
             return;
@@ -267,10 +308,20 @@ impl ImageDoc {
         }
         if let Some((old, _)) = self.anim_cache[index].take() {
             self.anim_cache_bytes = self.anim_cache_bytes.saturating_sub(old.bgrx.len());
-            self.anim_cache_order.retain(|&i| i != index);
         }
+        let n = self.anim_frames.max(1);
         while self.anim_cache_bytes.saturating_add(bytes) > ANIM_CACHE_BUDGET {
-            let Some(evict) = self.anim_cache_order.pop_front() else {
+            let evict = self
+                .anim_cache
+                .iter()
+                .enumerate()
+                .filter(|&(i, slot)| i != index && slot.is_some())
+                .max_by_key(|&(i, _)| {
+                    let d = i.abs_diff(index);
+                    d.min(n.saturating_sub(d))
+                })
+                .map(|(i, _)| i);
+            let Some(evict) = evict else {
                 self.anim_cache_bytes = 0;
                 break;
             };
@@ -279,8 +330,28 @@ impl ImageDoc {
             }
         }
         self.anim_cache[index] = Some((bitmap, delay_ms));
-        self.anim_cache_order.push_back(index);
         self.anim_cache_bytes = self.anim_cache_bytes.saturating_add(bytes);
+    }
+
+    fn decode_and_cache_anim_frame(
+        &mut self,
+        idx: usize,
+        decode_max: Size,
+        cache_key: AnimCacheKey,
+        make_current: bool,
+    ) -> Result<(Arc<Bitmap>, u32), String> {
+        let (b, delay_ms) = self.src.anim_frame(idx, decode_max, self.bg, self.checker)?;
+        self.anim_last_decoded = Some(idx);
+        let b = if self.rotate_steps != 0 { rotate_bitmap_cw(&b, self.rotate_steps) } else { b };
+        let arc_b = Arc::new(b);
+        let delay = delay_ms.max(16);
+        self.store_anim_cache(idx, arc_b.clone(), delay);
+        if make_current {
+            self.anim_delay_ms = delay;
+            self.anim_current = Some((idx, cache_key, arc_b.clone(), delay));
+            self.cache = Some(arc_b.clone());
+        }
+        Ok((arc_b, delay))
     }
 
     fn toggle_anim_play(&mut self) {
@@ -300,18 +371,19 @@ impl ImageDoc {
         if self.anim_frames <= 1 || self.error.is_some() || self.card.is_some() {
             return Rect::default();
         }
-        if vp.width < vp.px(120) || vp.height < vp.px(60) {
+        let ui_vp = vp.zoomed(1.0);
+        if vp.width < ui_vp.px(120) || vp.height < ui_vp.px(60) {
             return Rect::default();
         }
-        let style = TextStyle::sized(vp.px(11));
+        let style = TextStyle::sized(ui_vp.px(11));
         let text = self.anim_pill_text();
         let text_w = m.text_width(&text, &style);
-        let pad_x = vp.px(10);
-        let icon_w = vp.px(10);
-        let gap = vp.px(6);
-        let pill_h = vp.px(26).max(m.line_height(&style) + vp.px(6));
-        let pill_w = (pad_x + icon_w + gap + text_w + pad_x).min((vp.width - vp.px(24)).max(0));
-        let margin = vp.px(12);
+        let pad_x = ui_vp.px(10);
+        let icon_w = ui_vp.px(10);
+        let gap = ui_vp.px(6);
+        let pill_h = ui_vp.px(26).max(m.line_height(&style) + ui_vp.px(6));
+        let pill_w = (pad_x + icon_w + gap + text_w + pad_x).min((vp.width - ui_vp.px(24)).max(0));
+        let margin = ui_vp.px(12);
         Rect::new(margin, vp.height - margin - pill_h, pill_w, pill_h)
     }
 
@@ -320,17 +392,18 @@ impl ImageDoc {
         if rect.w <= 0 || rect.h <= 0 {
             return;
         }
+        let ui_vp = vp.zoomed(1.0);
         let ui = theme::ui_colors();
         let fill = if self.anim_pill_hover { ui.surface_hover } else { ui.bar_bg };
         let border = if !self.anim_playing { ui.accent } else { ui.border_strong };
         let fg = if !self.anim_playing { ui.accent } else { ui.text };
-        let stroke = vp.px(1).max(1) as f32;
+        let stroke = ui_vp.px(1).max(1) as f32;
         ui_icons::rounded_box(f, rect, rect.h as f32 * 0.5, Some(fill), Some((border, stroke, Dash::Solid)));
 
-        let pad_x = vp.px(10);
-        let icon_w = vp.px(10);
-        let gap = vp.px(6);
-        let icon_h = vp.px(10).max(6);
+        let pad_x = ui_vp.px(10);
+        let icon_w = ui_vp.px(10);
+        let gap = ui_vp.px(6);
+        let icon_h = ui_vp.px(10).max(6);
         let ix = rect.x + pad_x;
         let iy = rect.y + (rect.h - icon_h) / 2;
         if self.anim_playing {
@@ -348,7 +421,7 @@ impl ImageDoc {
             f.items.push(Item::Shape { rect: Rect::new(ix, iy, icon_w, icon_h), shape: Arc::new(tri) });
         }
 
-        let style = TextStyle { align: Align::Left, ..TextStyle::sized(vp.px(11)) }.colored(fg);
+        let style = TextStyle { align: Align::Left, ..TextStyle::sized(ui_vp.px(11)) }.colored(fg);
         let lh = m.line_height(&style);
         let tx = ix + icon_w + gap;
         let tw = (rect.right() - pad_x - tx).max(0);
@@ -480,10 +553,19 @@ impl Document for ImageDoc {
         }
         self.tiles.clear();
         let eff_native = self.effective_native_size();
-        let shown = shown_size(eff_native, vp, false);
+        let shown = shown_size(eff_native, vp, self.anim_frames > 1);
 
         if self.anim_frames > 1 {
-            let desired_box = window;
+            // When zoomed in or filling a tall animation, decode crisply up to `shown` capped at
+            // `ANIM_MAX_EDGE` (2048px per edge) so Fill/Zoom aren't blurry or dead toggles.
+            let desired_box = if shown.width > vp.width || shown.height > vp.height {
+                Size {
+                    width: shown.width.max(window.width).min(ANIM_MAX_EDGE),
+                    height: shown.height.max(window.height).min(ANIM_MAX_EDGE),
+                }
+            } else {
+                window
+            };
             let target = fit_within(eff_native, desired_box);
             let cache_key = (target, self.bg, self.checker, self.rotate_steps);
             if self.anim_cache_key != Some(cache_key) {
@@ -506,25 +588,61 @@ impl Document for ImageDoc {
                         self.anim_last = Some(now);
                     }
                 }
-                if let Some((cached_bmp, delay)) = self.anim_cache.get(self.anim_index).and_then(|s| s.clone()) {
-                    self.anim_delay_ms = delay;
-                    self.cache = Some(cached_bmp);
-                } else {
-                    let decode_max = if self.rotate_steps % 2 == 1 {
-                        Size { width: desired_box.height, height: desired_box.width }
+                let target_idx = self.anim_index;
+                if let Some((cur_idx, cur_key, cur_bmp, cur_delay)) = &self.anim_current {
+                    if *cur_idx == target_idx && *cur_key == cache_key {
+                        self.anim_delay_ms = *cur_delay;
+                        self.cache = Some(cur_bmp.clone());
                     } else {
-                        desired_box
-                    };
-                    match self.src.anim_frame(self.anim_index, decode_max, self.bg, self.checker) {
-                        Ok((b, delay_ms)) => {
-                            let b = if self.rotate_steps != 0 { rotate_bitmap_cw(&b, self.rotate_steps) } else { b };
-                            let arc_b = Arc::new(b);
-                            let delay = delay_ms.max(16);
-                            self.anim_delay_ms = delay;
-                            self.store_anim_cache(self.anim_index, arc_b.clone(), delay);
-                            self.cache = Some(arc_b);
+                        self.cache = None;
+                    }
+                } else {
+                    self.cache = None;
+                }
+                if self.cache.is_none() {
+                    if let Some((cached_bmp, delay)) = self.anim_cache.get(target_idx).and_then(|s| s.clone()) {
+                        self.anim_delay_ms = delay;
+                        self.anim_current = Some((target_idx, cache_key, cached_bmp.clone(), delay));
+                        self.cache = Some(cached_bmp);
+                    } else {
+                        let decode_max = if self.rotate_steps % 2 == 1 {
+                            Size { width: desired_box.height, height: desired_box.width }
+                        } else {
+                            desired_box
+                        };
+                        // On a paused backward-step or wrap-around cache miss, populate a small
+                        // preceding window in one forward pass so consecutive backward steps hit
+                        // cache in O(1) instead of rewinding from frame 0 on every keypress (O(N^2)).
+                        let frame_bytes = (target.width.max(1) as usize)
+                            .saturating_mul(target.height.max(1) as usize)
+                            .saturating_mul(4);
+                        let max_fit = if frame_bytes > 0 { ANIM_CACHE_BUDGET / frame_bytes } else { 0 };
+                        let window_len = max_fit.min(ANIM_BACKWARD_PREFILL);
+                        let should_prefill = !self.anim_playing
+                            && window_len >= 2
+                            && target_idx > 0
+                            && self.anim_last_decoded.is_some_and(|last| last > target_idx || target_idx > last + 1);
+                        if should_prefill {
+                            let mut start = target_idx.saturating_sub(window_len - 1);
+                            if let Some(last) = self.anim_last_decoded {
+                                if last < target_idx {
+                                    start = start.max(last + 1);
+                                }
+                            }
+                            for idx in start..=target_idx {
+                                if idx < target_idx && self.anim_cache.get(idx).is_some_and(Option::is_some) {
+                                    continue;
+                                }
+                                if let Err(e) =
+                                    self.decode_and_cache_anim_frame(idx, decode_max, cache_key, idx == target_idx)
+                                {
+                                    self.error = Some(e);
+                                    break;
+                                }
+                            }
+                        } else if let Err(e) = self.decode_and_cache_anim_frame(target_idx, decode_max, cache_key, true) {
+                            self.error = Some(e);
                         }
-                        Err(e) => self.error = Some(e),
                     }
                 }
             }
@@ -673,6 +791,54 @@ impl Document for ImageDoc {
         self.checker
     }
 
+    fn meta_badge(&self) -> Option<String> {
+        if self.error.is_some() || self.card.is_some() {
+            return None;
+        }
+        let s = self.effective_native_size();
+        if s.width <= 0 || s.height <= 0 {
+            return None;
+        }
+        if self.anim_frames > 1 {
+            Some(format!("{}×{} · {} 帧", s.width, s.height, self.anim_frames))
+        } else {
+            Some(format!("{}×{}", s.width, s.height))
+        }
+    }
+
+    fn actual_size_zoom(&self, vp: &Viewport) -> Option<f32> {
+        if self.error.is_some() || self.card.is_some() || vp.width <= 0 || vp.height <= 0 {
+            return None;
+        }
+        let native = self.effective_native_size();
+        if native.width <= 0 || native.height <= 0 {
+            return None;
+        }
+        let window = Size { width: vp.width, height: vp.height };
+        let uses_fill = vp.mode == ViewMode::Fill
+            && (self.anim_frames > 1 || (!self.no_tiles && self.rotate_steps == 0));
+        let base = if uses_fill { fill_width(native, vp.width) } else { fit_within(native, window) };
+        let zx = native.width as f32 / base.width.max(1) as f32;
+        let zy = native.height as f32 / base.height.max(1) as f32;
+        Some(zx.max(zy).clamp(MIN_ZOOM, MAX_ZOOM))
+    }
+
+    fn exif_info(&mut self) -> Vec<(&'static str, String)> {
+        if self.error.is_some() || self.card.is_some() {
+            return Vec::new();
+        }
+        let mut info = Vec::new();
+        let s = self.effective_native_size();
+        if s.width > 0 && s.height > 0 {
+            info.push(("像素尺寸", format!("{}×{}", s.width, s.height)));
+        }
+        if self.anim_frames > 1 {
+            info.push(("动图帧数", format!("{} 帧 ({})", self.anim_frames, self.src.anim_label())));
+        }
+        info.extend(self.src.exif_fields());
+        info
+    }
+
     fn copy_image(&mut self) -> Option<Bitmap> {
         if self.error.is_some() || self.card.is_some() {
             return None;
@@ -684,7 +850,11 @@ impl Document for ImageDoc {
             } else {
                 max
             };
-            return match self.src.anim_frame(self.anim_index, decode_max, Color::WHITE, false) {
+            let res = self.src.anim_frame(self.anim_index, decode_max, Color::WHITE, false);
+            if res.is_ok() {
+                self.anim_last_decoded = Some(self.anim_index);
+            }
+            return match res {
                 Ok((b, _)) => {
                     let b = if b.alpha { composite(b.width, b.height, b.bgrx, Color::WHITE) } else { b };
                     Some(if self.rotate_steps != 0 { rotate_bitmap_cw(&b, self.rotate_steps) } else { b })
@@ -1302,5 +1472,140 @@ mod tests {
         // Toggle resumes playback and repaint timer.
         assert!(doc.media_key(PlayKey::Toggle));
         assert!(doc.repaint_after().is_some());
+
+        // Pill stays constant UI size and clickable even at 400% zoom.
+        let pill_1x = doc.anim_pill_rect(&vp, &FixedMeasure);
+        let vp_4x = vp.zoomed(4.0);
+        let pill_4x = doc.anim_pill_rect(&vp_4x, &FixedMeasure);
+        assert_eq!(pill_1x, pill_4x, "animation pill must not scale with document zoom");
+        assert!(doc.clickable_at(&vp_4x, &FixedMeasure, pill_4x.x + 4, pill_4x.y + 4));
+    }
+
+    struct CountingAnimStub {
+        size: Size,
+        frames: usize,
+        decodes: std::rc::Rc<std::cell::Cell<usize>>,
+        rewinds: std::rc::Rc<std::cell::Cell<usize>>,
+        cursor: Option<usize>,
+        exif: Vec<(&'static str, String)>,
+    }
+
+    impl Source for CountingAnimStub {
+        fn size(&self) -> Size {
+            self.size
+        }
+        fn decode(&mut self, max: Size, bg: Color) -> Result<Bitmap, String> {
+            self.anim_frame(0, max, bg, false).map(|(b, _)| b)
+        }
+        fn anim_frames(&self) -> usize {
+            self.frames
+        }
+        fn anim_frame(&mut self, index: usize, max: Size, _bg: Color, alpha: bool) -> Result<(Bitmap, u32), String> {
+            let idx = index % self.frames;
+            if self.cursor.is_some_and(|c| c > idx) {
+                self.rewinds.set(self.rewinds.get() + 1);
+            }
+            self.cursor = Some(idx);
+            self.decodes.set(self.decodes.get() + 1);
+            let s = fit_within(self.size, max);
+            Ok((Bitmap { alpha, width: s.width, height: s.height, bgrx: vec![idx as u8; (s.width * s.height * 4) as usize] }, 60))
+        }
+        fn exif_fields(&mut self) -> Vec<(&'static str, String)> {
+            self.exif.clone()
+        }
+    }
+
+    #[test]
+    fn oversized_anim_frame_stays_cached_in_anim_current_and_backward_step_avoids_quadratic_rewinds() {
+        use super::super::{media::PlayKey, FixedMeasure};
+        // Oversized frame: 2049x2049x4 > 16 MiB ANIM_CACHE_BUDGET when decoded at 2048x2048?
+        // Use 2048x2048? 2048*2048*4 = 16 MiB exact; use 2500x2000 window so target > 16 MiB.
+        let decodes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let rewinds = std::rc::Rc::new(std::cell::Cell::new(0));
+        let src = CountingAnimStub {
+            size: Size { width: 2500, height: 2000 },
+            frames: 3,
+            decodes: decodes.clone(),
+            rewinds: rewinds.clone(),
+            cursor: None,
+            exif: vec![("相机厂商", "Sony".into())],
+        };
+        let mut doc = ImageDoc::new(Box::new(src), surround_bg);
+        let big_vp = Viewport::new(2500, 2000);
+        let _ = doc.view(&big_vp, &FixedMeasure);
+        assert_eq!(decodes.get(), 1);
+        assert!(doc.media_key(PlayKey::Toggle)); // pause
+        // Repeated repaints/hovers while paused must reuse `anim_current` without re-decoding.
+        for _ in 0..5 {
+            let _ = doc.view(&big_vp, &FixedMeasure);
+        }
+        assert_eq!(decodes.get(), 1, "oversized active frame must never re-decode while paused");
+
+        // F1: meta_badge, actual_size_zoom, exif_info.
+        assert_eq!(doc.meta_badge().as_deref(), Some("2500×2000 · 3 帧"));
+        let fit_vp = Viewport { mode: ViewMode::Fit, ..Viewport::new(1000, 1000) };
+        let z = doc.actual_size_zoom(&fit_vp).unwrap();
+        assert!((z - 2.5).abs() < 0.02, "expected ~2.5x zoom for 1:1, got {z}");
+        let info = doc.exif_info();
+        assert_eq!(info[0], ("像素尺寸", "2500×2000".to_string()));
+        assert_eq!(info[1], ("动图帧数", "3 帧 (GIF)".to_string()));
+        assert_eq!(info[2], ("相机厂商", "Sony".to_string()));
+
+        // Backward stepping across 20 uncached frames should rewind at most once per batch, not O(N^2).
+        let dec2 = std::rc::Rc::new(std::cell::Cell::new(0));
+        let rew2 = std::rc::Rc::new(std::cell::Cell::new(0));
+        let src2 = CountingAnimStub {
+            size: Size { width: 200, height: 200 },
+            frames: 40,
+            decodes: dec2.clone(),
+            rewinds: rew2.clone(),
+            cursor: None,
+            exif: Vec::new(),
+        };
+        let mut doc2 = ImageDoc::new(Box::new(src2), surround_bg);
+        let vp = Viewport::new(400, 400);
+        let _ = doc2.view(&vp, &FixedMeasure);
+        assert!(doc2.media_key(PlayKey::Toggle)); // pause at frame 0
+        // Step backward wraps to frame 39, then step backward 10 more times.
+        for _ in 0..11 {
+            assert!(doc2.media_key(PlayKey::Back));
+            let _ = doc2.view(&vp, &FixedMeasure);
+        }
+        assert_eq!(rew2.get(), 0, "tail wrap + backward steps should prefill in one pass with zero rewinds");
+    }
+
+    #[test]
+    fn multipage_tiff_uses_soft_dark_paper_matching_pdf() {
+        use super::super::FixedMeasure;
+        struct WhitePage;
+        impl Source for WhitePage {
+            fn size(&self) -> Size {
+                Size { width: 200, height: 200 }
+            }
+            fn pages(&self) -> usize {
+                2
+            }
+            fn decode(&mut self, _max: Size, _bg: Color) -> Result<Bitmap, String> {
+                unreachable!()
+            }
+            fn render_page(&mut self, _index: usize, _full: Size, src: Rect, _bg: Color) -> Result<Bitmap, String> {
+                let mut bgrx = Vec::with_capacity((src.w * src.h * 4) as usize);
+                for _ in 0..(src.w * src.h) {
+                    bgrx.extend_from_slice(&[255, 255, 255, 0]);
+                }
+                Ok(Bitmap { alpha: false, width: src.w, height: src.h, bgrx })
+            }
+        }
+        theme::set_scheme(theme::Scheme::DarkGraphite);
+        let mut doc = pages_document(Box::new(WhitePage));
+        let f = doc.view(&Viewport::new(400, 400), &FixedMeasure);
+        let paper = theme::ui_colors().paper_bg;
+        assert_eq!(paper, Color::hex(0xEDEDED));
+        let bmp = f.items.iter().find_map(|i| match i {
+            Item::Bitmap { bitmap, .. } => Some(bitmap),
+            _ => None,
+        }).expect("tiff tile");
+        assert_eq!(&bmp.bgrx[0..3], &[paper.b, paper.g, paper.r], "dark TIFF tile must soften white to dark paper");
+        theme::set_scheme(theme::Scheme::LightClassic);
     }
 }

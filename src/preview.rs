@@ -287,6 +287,40 @@ impl Preview {
         self.doc.is_media()
     }
 
+    /// Short document-specific badge appended to topbar meta (e.g. `"3840×2160"`, `"44.1 kHz · 320 kbps"`).
+    pub fn meta_badge(&self) -> Option<String> {
+        self.doc.meta_badge()
+    }
+
+    /// Returns the viewport zoom multiplier that renders an image at true `1:1` native pixels.
+    pub fn actual_size_zoom(&self) -> Option<f32> {
+        self.doc.actual_size_zoom(&self.vp)
+    }
+
+    /// On-demand EXIF / image metadata pairs for the `I` info popover.
+    pub fn exif_info(&mut self) -> Vec<(&'static str, String)> {
+        self.doc.exif_info()
+    }
+
+    /// Toggles listing search-only row filtering (`"仅看匹配"`). Returns new state if supported.
+    pub fn toggle_search_filter(&mut self) -> Option<bool> {
+        self.doc.toggle_search_filter()
+    }
+
+    /// True while listing search-only row filtering is active.
+    pub fn search_filter_active(&self) -> bool {
+        self.doc.search_filter_active()
+    }
+
+    /// True if a click at document-local (`x`, `y`) hits an interactive control (overlay button,
+    /// sheet tab, GIF/media control, link, or listing row).
+    pub fn clickable_at(&mut self, x: i32, y: i32, measure: &dyn Measure) -> bool {
+        self.over_button(x, y)
+            || self.tabs.hit(x, y).is_some()
+            || self.tabs.hit_scroll(x, y).is_some()
+            || self.doc.clickable_at(&self.vp, measure, x, y)
+    }
+
     /// True if the active FileCard offers switching into the virtualized Hex viewer.
     pub fn force_hex_available(&self) -> bool {
         self.doc.force_hex_available()
@@ -575,11 +609,18 @@ impl Preview {
     /// Keyboard zoom reset (`Ctrl+0`) or zoom pill click: restores 100% zoom around viewport center.
     /// Returns true if zoom changed.
     pub fn zoom_reset(&mut self) -> bool {
-        if (self.vp.zoom - 1.0).abs() <= 0.001 {
+        self.set_zoom(1.0)
+    }
+
+    /// Sets viewport zoom to `zoom` (clamped to [`crate::documents::MIN_ZOOM`]..=[`crate::documents::MAX_ZOOM`])
+    /// while keeping the viewport center anchored. Returns true if zoom changed.
+    pub fn set_zoom(&mut self, zoom: f32) -> bool {
+        let target = zoom.clamp(crate::documents::MIN_ZOOM, crate::documents::MAX_ZOOM);
+        if (self.vp.zoom - target).abs() <= 0.001 {
             return false;
         }
         let (cx, cy) = (self.vp.width / 2, self.vp.height / 2);
-        self.vp = self.vp.zoom_at(1.0, cx, cy);
+        self.vp = self.vp.zoom_at(target, cx, cy);
         true
     }
 

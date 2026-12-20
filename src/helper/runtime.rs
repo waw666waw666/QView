@@ -83,6 +83,8 @@ pub trait ViewerProcess {
     fn start(&mut self, path: &Path, failed: bool);
     /// Asks the open Preview to close.
     fn close(&mut self) -> Delivery;
+    /// Asks the open live Preview to play/pause its active audio/video player.
+    fn toggle_media_pause(&mut self) {}
     /// Brings forward a pinned window showing `path`, if there is one.
     fn raise_pinned(&mut self, path: &Path) -> PinCheck;
     /// Stops watching the Viewer: it was pinned.
@@ -247,6 +249,7 @@ impl<P: Ports> Runtime<P> {
                 Delivery::Starting => self.wait_for_viewer(Waiting::Close),
                 Delivery::Delivered | Delivery::NoViewer => self.waiting = None,
             },
+            Action::ToggleMediaPause => self.ports.toggle_media_pause(),
             Action::Wait(d) => self.settle_at = Some(self.ports.now() + d),
             Action::Notice(text) => self.ports.notice(&text),
             Action::Paused(paused) => self.ports.set_paused(paused),

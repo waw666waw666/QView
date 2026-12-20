@@ -16,7 +16,9 @@ use std::path::Path;
 use crate::documents::FileBytes;
 
 use super::grid::{self, CondLook, GridCell, GridSource};
+use super::platform::Platform;
 use super::row_index::{ByteMark, RowIndex, Scan};
+use super::sheet::CellPreviewBar;
 use super::{theme, Align, Color, Document, Format, Frame, Measure, OpenContext, SearchHit, Selectable, Viewport};
 
 pub const EXTENSIONS: &[&str] = &["csv", "tsv"];
@@ -51,6 +53,8 @@ pub struct CsvDocument {
     search_query_lower: String,
     search_active: Option<usize>,
     search_hits: Vec<(usize, usize)>,
+    platform: &'static Platform,
+    preview_bar: CellPreviewBar,
 }
 
 /// Splits CSV into records, one row each (a quoted field may hold line breaks).
@@ -102,6 +106,8 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
         search_query_lower: String::new(),
         search_active: None,
         search_hits: Vec::new(),
+        platform: ctx.host.platform,
+        preview_bar: CellPreviewBar::default(),
     };
     // The first record gives the grid its columns before the first paint; wider rows
     // found while scrolling widen it.
@@ -279,6 +285,31 @@ impl CsvDocument {
     fn row_count(&self) -> usize {
         self.index.rows_estimate(self.bytes().len()) as usize
     }
+
+    fn handle_click(&mut self, vp: &Viewport, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
+        if self.preview_bar.handle_bar_click(x, y, self.platform) {
+            return Some(*vp);
+        }
+        if !super::page_stack::legacy_chrome() && !ctrl {
+            if shift {
+                self.preview_bar.clear();
+            } else {
+                let hit = grid::hit(self, vp, x, y);
+                match hit {
+                    (Some(r), Some(c)) if r < self.rows() && c < self.cols() => {
+                        let text = if self.load(r) {
+                            self.cache.rows[r - self.cache.first].get(c).map(|(t, _)| t.clone())
+                        } else {
+                            None
+                        };
+                        self.preview_bar.set_cell(r, c, text);
+                    }
+                    _ => self.preview_bar.clear(),
+                }
+            }
+        }
+        None
+    }
 }
 
 impl GridSource for CsvDocument {
@@ -329,6 +360,22 @@ impl Document for CsvDocument {
 
     fn capped(&self) -> bool {
         self.index.capped(self.map.as_deref().map_or(0, <[u8]>::len))
+    }
+
+    fn clickable_at(&mut self, _vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.preview_bar.clickable_at(x, y)
+    }
+
+    fn hover(&mut self, _vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.preview_bar.hover(x, y)
+    }
+
+    fn click(&mut self, vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
+        self.handle_click(vp, x, y, false, false)
+    }
+
+    fn click_with(&mut self, vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
+        self.handle_click(vp, x, y, ctrl, shift)
     }
 
     fn search(&mut self, query: &str, vp: &Viewport, _m: &dyn Measure) -> Vec<SearchHit> {
@@ -441,6 +488,98 @@ impl Document for CsvDocument {
             known = now;
             frame = grid::view(self, vp, m, &pal);
         }
+        let (rows, cols) = (self.rows(), self.cols());
+        self.preview_bar.sync_selection(vp, rows, cols);
+        self.preview_bar.draw(&mut frame, vp, m, pal.paper);
         frame
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::{page_stack, platform::PORTABLE, FixedMeasure, Host, Item};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+
+    static COPIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static ACTIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn rec_copy(s: &str) {
+        COPIED.lock().unwrap().push(s.to_string());
+    }
+
+    fn rec_action(s: &str) {
+        ACTIONS.lock().unwrap().push(s.to_string());
+    }
+
+    static TEST_PLATFORM: Platform = Platform { copy_text: rec_copy, trigger_action: rec_action, ..PORTABLE };
+
+    #[test]
+    fn cell_preview_bar_shows_for_long_cells_copies_and_closes() {
+        struct Guards(std::path::PathBuf);
+        impl Drop for Guards {
+            fn drop(&mut self) {
+                page_stack::set_show_label(true);
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "qlite-csv-preview-bar-{}-{}.csv",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let long_text = "A very long cell description that overflows standard column width";
+        let body = format!("id,note\n1,short\n2,\"{long_text}\"\n");
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        let _guards = Guards(path.clone());
+
+        page_stack::set_show_label(false);
+        let host = Host { platform: &TEST_PLATFORM, ..Host::INLINE };
+        let ctx = OpenContext { host, ..OpenContext::default() };
+        let mut doc = open(&path, &ctx).unwrap();
+        let vp = Viewport::new(800, 400);
+        let _ = doc.view(&vp, &FixedMeasure);
+
+        // Clicking short cell B2 does not open the preview bar.
+        assert!(doc.click(&vp, &FixedMeasure, 180, 50).is_none());
+        let f_short = doc.view(&vp, &FixedMeasure);
+        assert!(!f_short.texts().contains(&"复制"), "{:?}", f_short.texts());
+
+        // Clicking long cell B3 opens the top preview bar with address badge, full text, and copy pill.
+        assert!(doc.click(&vp, &FixedMeasure, 180, 70).is_none());
+        let f_long = doc.view(&vp, &FixedMeasure);
+        let t = f_long.texts();
+        assert!(t.contains(&"B3"), "{t:?}");
+        assert!(t.contains(&"复制"), "{t:?}");
+        assert!(t.iter().any(|s| s.contains("A very long cell description")), "{t:?}");
+
+        // Clicking "复制" copies the full text and queues toast.
+        COPIED.lock().unwrap().clear();
+        ACTIONS.lock().unwrap().clear();
+        let copy_pt = f_long
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == "复制" => Some((rect.x + rect.w / 2, rect.y + rect.h / 2)),
+                _ => None,
+            })
+            .expect("copy pill");
+        assert!(doc.clickable_at(&vp, &FixedMeasure, copy_pt.0, copy_pt.1));
+        assert!(doc.hover(&vp, &FixedMeasure, copy_pt.0, copy_pt.1));
+        assert!(doc.click(&vp, &FixedMeasure, copy_pt.0, copy_pt.1).is_some());
+        assert_eq!(COPIED.lock().unwrap().last().map(String::as_str), Some(long_text));
+        assert_eq!(ACTIONS.lock().unwrap().last().map(String::as_str), Some("toast:已复制单元格内容"));
+
+        // Clicking close button dismisses the bar.
+        assert!(doc.clickable_at(&vp, &FixedMeasure, 779, 15));
+        assert!(doc.click(&vp, &FixedMeasure, 779, 15).is_some());
+        let f_closed = doc.view(&vp, &FixedMeasure);
+        assert!(!f_closed.texts().contains(&"复制"), "{:?}", f_closed.texts());
+        assert!(!f_closed.texts().contains(&"B3"), "{:?}", f_closed.texts());
     }
 }

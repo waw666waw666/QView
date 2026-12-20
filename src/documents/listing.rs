@@ -46,7 +46,7 @@ use super::{
     file_card::{self, date_text, display_size},
     locale::CivilTime,
     platform::Host,
-    theme, ui_icons, Align, Bitmap, Color, Dash, Document, Frame, Measure, OpenContext, Pen, Rect, SearchHit, Seg, Selectable, Size, Steps, TextStyle, Vector, Viewport,
+    theme, ui_icons, Align, Bitmap, Brush, Color, Dash, Document, Frame, Measure, OpenContext, Pen, Rect, SearchHit, Seg, Selectable, Size, Steps, TextStyle, Vector, Viewport,
 };
 use crate::handover::CopyOutcome;
 use crate::host_frame::mix;
@@ -189,6 +189,7 @@ pub fn new_folder(
     let bg = host(ctx);
     let mut doc = Listing::blank("folder", empty, bg, ctx, None);
     if ctx.embedded_rows.is_none() {
+        doc.on_network = (ctx.host.platform.on_network)(&root);
         doc.folder_root = Some(root);
         doc.ctx = Some(ctx.clone());
     }
@@ -461,6 +462,24 @@ fn count(entries: &mut dyn Entries, shared: &Shared, news: &mut News) {
     news.now();
 }
 
+/// Active sort column for folder and archive listings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SortCol {
+    #[default]
+    Name,
+    Size,
+    Modified,
+}
+
+/// Shared state for an on-demand background subfolder size calculation.
+struct DirSizeState {
+    sizes: Mutex<HashMap<PathBuf, u64>>,
+    running: AtomicBool,
+    done: AtomicBool,
+    capped: AtomicBool,
+    stop: AtomicBool,
+}
+
 /// One line of the listing: a folder or a file, indented under the folders that hold it.
 struct Row {
     /// The last part of the entry's path.
@@ -468,9 +487,11 @@ struct Row {
     depth: usize,
     is_dir: bool,
     /// A file's size in bytes; for a folder, what the files under it add up to when every entry
-    /// was read (else `None`). Formatted at paint time to match the active chrome units.
+    /// was read or calculated on demand (else `None`). Formatted at paint time to match the active chrome units.
     size_bytes: Option<u64>,
     date: String,
+    /// Sortable timestamp in seconds since Unix epoch (or monotonic civil seconds for zip local dates).
+    modified_key: Option<i64>,
     /// A folder's path inside the archive ("a/b"), which keeps it open or closed when the rows
     /// are rebuilt; a file's name as the archive gives it, to copy it out by.
     path: String,
@@ -568,6 +589,27 @@ struct Listing {
     search_hits: Vec<usize>,
     /// Active match index into `search_hits`.
     search_active: Option<usize>,
+    /// When true (and `search_query` is non-empty), only rows matching `search_query` are shown.
+    search_filter_only: bool,
+    /// Clickable "显示全部" reset pill in the summary strip while search-only filtering is active.
+    reset_filter_rect: Option<Rect>,
+    /// Whether the mouse pointer is over the search-filter reset pill.
+    hover_reset_filter: bool,
+    /// Active column sort and direction (default `(Name, true)` matching original `order()`).
+    sort_col: SortCol,
+    sort_asc: bool,
+    /// Clickable column header hit rects `[Name, Size, Modified]` as last drawn.
+    col_headers: Option<[Rect; 3]>,
+    /// Column header currently under the mouse pointer.
+    hover_col: Option<SortCol>,
+    /// True if `folder_root` resides on a network share (suppresses on-demand dir-size walk).
+    on_network: bool,
+    /// Shared state for on-demand background subfolder size calculation.
+    dir_sizes: Option<Arc<DirSizeState>>,
+    /// Clickable "计算目录大小" pill on the right of the summary line (modern chrome only).
+    dir_size_btn: Option<Rect>,
+    /// Whether the mouse pointer is over the "计算目录大小" pill.
+    hover_dir_size: bool,
 }
 
 /// A "Copy to..." in progress: the files are unpacked into a staging folder on a thread,
@@ -639,6 +681,9 @@ pub const COPY_CAP: u64 = 4 << 30;
 impl Drop for Listing {
     fn drop(&mut self) {
         self.shared.stop.store(true, Relaxed);
+        if let Some(ds) = &self.dir_sizes {
+            ds.stop.store(true, Relaxed);
+        }
         self.close_inside();
         // A copy still under way removes its staging folder (and then this one) when done.
         if let Some(job) = &self.copy {
@@ -710,6 +755,17 @@ impl Listing {
             search_query: String::new(),
             search_hits: Vec::new(),
             search_active: None,
+            search_filter_only: false,
+            reset_filter_rect: None,
+            hover_reset_filter: false,
+            sort_col: SortCol::Name,
+            sort_asc: true,
+            col_headers: None,
+            hover_col: None,
+            on_network: false,
+            dir_sizes: None,
+            dir_size_btn: None,
+            hover_dir_size: false,
         }
     }
 
@@ -719,6 +775,9 @@ impl Listing {
         self.pressed_row = None;
         self.hover_show_all = false;
         self.hover_bar = None;
+        self.hover_col = None;
+        self.hover_reset_filter = false;
+        self.hover_dir_size = false;
     }
 
     /// True if row `at` reacts to a plain click (directory toggle/drill-in or openable file).
@@ -1061,6 +1120,96 @@ fn date(e: &Entry) -> String {
     }
 }
 
+fn civil_secs(c: CivilTime) -> i64 {
+    let y = c.year - i64::from(c.month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = c.month as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + c.day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + c.hour as i64 * 3600 + c.minute as i64 * 60
+}
+
+fn entry_timestamp(e: &Entry) -> Option<i64> {
+    match (e.modified, e.local) {
+        (Some(t), _) => Some(match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(err) => -(err.duration().as_secs() as i64),
+        }),
+        (None, Some(c)) => Some(civil_secs(c)),
+        (None, None) => None,
+    }
+}
+
+fn cmp_name(a: &Row, b: &Row) -> Ordering {
+    a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name))
+}
+
+fn cmp_row(a: &Row, b: &Row, col: SortCol, asc: bool) -> Ordering {
+    // Folders always stay above files regardless of sort column or direction.
+    b.is_dir.cmp(&a.is_dir).then_with(|| match col {
+        SortCol::Name => {
+            let o = cmp_name(a, b);
+            if asc { o } else { o.reverse() }
+        }
+        SortCol::Size => match (a.size_bytes, b.size_bytes) {
+            (Some(sa), Some(sb)) => {
+                let o = sa.cmp(&sb);
+                (if asc { o } else { o.reverse() }).then_with(|| cmp_name(a, b))
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => cmp_name(a, b),
+        },
+        SortCol::Modified => match (a.modified_key, b.modified_key) {
+            (Some(ta), Some(tb)) => {
+                let o = ta.cmp(&tb);
+                (if asc { o } else { o.reverse() }).then_with(|| cmp_name(a, b))
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => cmp_name(a, b),
+        },
+    })
+}
+
+/// Tree-aware sort: keeps every folder's subtree intact underneath it while sorting siblings at
+/// each depth (folders always above files). Fast-paths flat listings with zero extra copies.
+fn sort_rows_tree(rows: Vec<Row>, col: SortCol, asc: bool) -> Vec<Row> {
+    if rows.len() <= 1 {
+        return rows;
+    }
+    let base_depth = rows[0].depth;
+    if rows.iter().all(|r| r.depth == base_depth) {
+        let mut flat = rows;
+        flat.sort_by(|a, b| cmp_row(a, b, col, asc));
+        return flat;
+    }
+    let mut groups: Vec<Vec<Row>> = Vec::new();
+    for row in rows {
+        if row.depth == base_depth || groups.is_empty() {
+            groups.push(vec![row]);
+        } else {
+            groups.last_mut().unwrap().push(row);
+        }
+    }
+    for g in &mut groups {
+        if g.len() > 2 {
+            let children = g.split_off(1);
+            let sorted_children = sort_rows_tree(children, col, asc);
+            g.extend(sorted_children);
+        }
+    }
+    groups.sort_by(|a, b| cmp_row(&a[0], &b[0], col, asc));
+    let total: usize = groups.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for g in groups {
+        out.extend(g);
+    }
+    out
+}
+
 /// The rows of `entries` as a tree: each folder once, above what it holds, whether or not
 /// the archive has an entry of its own for it. `complete` (every entry was read) lets
 /// folders show the size of what they hold.
@@ -1085,7 +1234,15 @@ fn rows(entries: &[Entry], complete: bool) -> (Vec<Row>, Tally) {
             tally.dirs += 1;
             sizes.push(Some(0));
             let path = folders[..=k].join("/");
-            rows.push(Row { name: part.to_string(), depth: open.len() - 1, is_dir: true, size_bytes: None, date: if own { date(e) } else { String::new() }, path });
+            rows.push(Row {
+                name: part.to_string(),
+                depth: open.len() - 1,
+                is_dir: true,
+                size_bytes: None,
+                date: if own { date(e) } else { String::new() },
+                modified_key: if own { entry_timestamp(e) } else { None },
+                path,
+            });
         }
         if *is_dir {
             continue;
@@ -1105,7 +1262,15 @@ fn rows(entries: &[Entry], complete: bool) -> (Vec<Row>, Tally) {
             }
         }
         sizes.push(size);
-        rows.push(Row { name: p[p.len() - 1].to_string(), depth: open.len(), is_dir: false, size_bytes: None, date: date(e), path: e.name.clone() });
+        rows.push(Row {
+            name: p[p.len() - 1].to_string(),
+            depth: open.len(),
+            is_dir: false,
+            size_bytes: None,
+            date: date(e),
+            modified_key: entry_timestamp(e),
+            path: e.name.clone(),
+        });
     }
     for (row, size) in rows.iter_mut().zip(sizes) {
         row.size_bytes = size.filter(|_| complete || !row.is_dir);
@@ -1114,6 +1279,109 @@ fn rows(entries: &[Entry], complete: bool) -> (Vec<Row>, Tally) {
 }
 
 impl Listing {
+    fn filter_active(&self) -> bool {
+        self.search_filter_only && !self.search_query.is_empty()
+    }
+
+    fn hit_col_header(&self, x: i32, y: i32) -> Option<SortCol> {
+        let [name, size, modified] = self.col_headers?;
+        if inside(name, x, y) {
+            Some(SortCol::Name)
+        } else if inside(size, x, y) {
+            Some(SortCol::Size)
+        } else if inside(modified, x, y) {
+            Some(SortCol::Modified)
+        } else {
+            None
+        }
+    }
+
+    fn apply_dir_sizes_to_rows(&mut self) -> bool {
+        let (Some(root), Some(ds)) = (&self.folder_root, &self.dir_sizes) else {
+            return false;
+        };
+        let map = ds.sizes.lock().unwrap_or_else(|p| p.into_inner());
+        if map.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for r in &mut self.rows {
+            if r.is_dir && r.depth == 0 {
+                let p = root.join(&r.path);
+                if let Some(&sz) = map.get(&p) {
+                    if r.size_bytes != Some(sz) {
+                        r.size_bytes = Some(sz);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn sync_dir_sizes(&mut self) {
+        if self.apply_dir_sizes_to_rows() && self.sort_col == SortCol::Size {
+            self.apply_sort();
+        }
+    }
+
+    fn apply_sort(&mut self) {
+        let rows = std::mem::take(&mut self.rows);
+        self.rows = sort_rows_tree(rows, self.sort_col, self.sort_asc);
+        self.hover_row = None;
+        self.pressed_row = None;
+        self.focus_row = None;
+        self.shown();
+    }
+
+    fn toggle_sort(&mut self, col: SortCol) {
+        if self.sort_col == col {
+            self.sort_asc = !self.sort_asc;
+        } else {
+            self.sort_col = col;
+            // Name defaults ascending (A->Z); Size and Modified default descending (largest / newest first).
+            self.sort_asc = matches!(col, SortCol::Name);
+        }
+        self.apply_sort();
+    }
+
+    fn start_dir_sizes(&mut self) {
+        let Some(root) = self.folder_root.clone() else { return };
+        if self.on_network {
+            return;
+        }
+        if self.dir_sizes.as_ref().is_some_and(|ds| ds.running.load(Relaxed)) {
+            return;
+        }
+        let dirs: Vec<PathBuf> = self
+            .rows
+            .iter()
+            .filter(|r| r.is_dir && r.depth == 0)
+            .map(|r| root.join(&r.path))
+            .collect();
+        if dirs.is_empty() {
+            return;
+        }
+        let state = Arc::new(DirSizeState {
+            sizes: Mutex::new(HashMap::new()),
+            running: AtomicBool::new(true),
+            done: AtomicBool::new(false),
+            capped: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
+        self.dir_sizes = Some(Arc::clone(&state));
+        self.hover_dir_size = false;
+        self.dir_size_btn = None;
+        let wake = self.bg.wake;
+        start(self.bg, move || {
+            let capped = super::folder::compute_dir_sizes(dirs, &state.sizes, &state.stop, wake);
+            state.capped.store(capped, Relaxed);
+            state.running.store(false, Relaxed);
+            state.done.store(true, Relaxed);
+            wake();
+        });
+    }
+
     /// Brings `rows` up to date with the source: the first view reads a cheap one; each view
     /// takes what the thread of a slow one has read since the last.
     fn catch_up(&mut self) {
@@ -1121,6 +1389,11 @@ impl Listing {
             let first: Vec<Entry> = source.by_ref().take(CAP).collect();
             let next = if first.len() < CAP { None } else { source.next() };
             (self.rows, self.tally) = rows(&first, next.is_none() && source.end() == End::Complete);
+            self.apply_dir_sizes_to_rows();
+            if (self.sort_col, self.sort_asc) != (SortCol::Name, true) {
+                let r = std::mem::take(&mut self.rows);
+                self.rows = sort_rows_tree(r, self.sort_col, self.sort_asc);
+            }
             self.shown();
             self.cheap = true;
             let shared = &self.shared;
@@ -1141,6 +1414,7 @@ impl Listing {
             return;
         }
         if self.cheap {
+            self.sync_dir_sizes();
             return;
         }
         let shared = Arc::clone(&self.shared);
@@ -1163,6 +1437,11 @@ impl Listing {
                 self.read = first.len();
                 self.whole = complete;
                 (self.rows, self.tally) = rows(&first, complete);
+                self.apply_dir_sizes_to_rows();
+                if (self.sort_col, self.sort_asc) != (SortCol::Name, true) {
+                    let r = std::mem::take(&mut self.rows);
+                    self.rows = sort_rows_tree(r, self.sort_col, self.sort_asc);
+                }
                 self.shown();
                 self.last_rebuild = Some(Instant::now());
             }
@@ -1181,6 +1460,7 @@ impl Listing {
                 self.tally.bytes = if n == u64::MAX { 0 } else { n };
             }
         }
+        self.sync_dir_sizes();
     }
 
     /// True if the listing stopped short of the source's end and can read it all.
@@ -1232,24 +1512,34 @@ impl Listing {
         self.toggled.get(&row.path).copied().unwrap_or_else(|| self.open_by_default(row, roots))
     }
 
-    /// Recomputes [`Listing::shown`] from the rows and which folders are open.
+    /// Recomputes [`Listing::shown`] from the rows, which folders are open, and any active
+    /// search-only row filter.
     fn shown(&mut self) {
         let roots = self.rows.iter().filter(|r| r.depth == 0).count();
-        let mut shown = Vec::with_capacity(self.rows.len());
-        // Rows deeper than this are inside a closed folder.
-        let mut closed_below = usize::MAX;
-        for (i, r) in self.rows.iter().enumerate() {
-            if r.depth > closed_below {
-                continue;
-            }
-            closed_below = usize::MAX;
-            shown.push(i);
-            if r.is_dir && !self.is_open(r, roots) {
-                closed_below = r.depth;
-            }
-        }
-        self.shown = shown;
         self.opens = self.rows.iter().map(|r| r.is_dir && self.is_open(r, roots)).collect();
+        let shown = if self.filter_active() {
+            self.rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| r.name.to_lowercase().contains(&self.search_query).then_some(i))
+                .collect()
+        } else {
+            let mut v = Vec::with_capacity(self.rows.len());
+            // Rows deeper than this are inside a closed folder.
+            let mut closed_below = usize::MAX;
+            for (i, r) in self.rows.iter().enumerate() {
+                if r.depth > closed_below {
+                    continue;
+                }
+                closed_below = usize::MAX;
+                v.push(i);
+                if r.is_dir && !self.is_open(r, roots) {
+                    closed_below = r.depth;
+                }
+            }
+            v
+        };
+        self.shown = shown;
         if self.hover_row.is_some_and(|at| !self.shown.contains(&at)) {
             self.hover_row = None;
         }
@@ -1261,6 +1551,8 @@ impl Listing {
         }
         if !self.search_query.is_empty() {
             self.rebuild_search_hits();
+        } else {
+            self.search_hits.clear();
         }
     }
 
@@ -1310,6 +1602,9 @@ impl Listing {
 
     /// The line after the entries, if any.
     fn footer(&self) -> Option<String> {
+        if self.filter_active() {
+            return self.shown.is_empty().then(|| "没有匹配的项目".to_string());
+        }
         let more = self.shared.more.load(Relaxed);
         let some = !self.rows.is_empty();
         match self.shared.phase.load(Relaxed) {
@@ -1363,9 +1658,13 @@ impl Document for Listing {
             return f;
         }
         self.catch_up();
+        let filter_active = self.filter_active();
         let footer = self.footer();
-        let show_all = self.can_show_all();
+        let show_all = !filter_active && self.can_show_all();
         self.show_all = None;
+        self.col_headers = None;
+        self.reset_filter_rect = None;
+        self.dir_size_btn = None;
         let pal = theme::palette();
         let ui = theme::ui_colors();
         let colors = theme::surround();
@@ -1383,7 +1682,7 @@ impl Document for Listing {
         let name_w = (size_x - gap - pad).max(0);
         let indent = vp.px(20);
         let has_dirs = self.rows.iter().any(|r| r.is_dir);
-        let arrow_w = if has_dirs { vp.px(16) } else { 0 };
+        let arrow_w = if has_dirs && !filter_active { vp.px(16) } else { 0 };
         let icon_w = vp.px(18);
         let icon_gap = vp.px(8);
         let dark = theme::is_dark();
@@ -1417,15 +1716,136 @@ impl Document for Listing {
         let text_lh = m.line_height(&style);
         let text_off = ((row_h - text_lh) / 2).max(0);
 
-        // A summary line and the column names above the rows, once there are rows.
+        // A summary line and the clickable sortable column names above the rows, once there are rows.
         if !self.rows.is_empty() && vp.scroll_y < top {
             let y = pad - vp.scroll_y;
-            f.text(Rect::new(pad, y + text_off, (vp.width - 2 * pad).max(0), text_lh), self.summary(), style.colored(colors.soft));
-            let y = y + row_h;
-            f.text(Rect::new(pad, y + text_off, name_w, text_lh), "名称", dim);
-            f.text(Rect::new(size_x, y + text_off, size_w, text_lh), "大小", TextStyle { align: Align::Right, ..dim });
-            f.text(Rect::new(date_x, y + text_off, date_w, text_lh), "修改时间", dim);
-            f.fill(Rect::new(pad, y + row_h + vp.px(2), (vp.width - 2 * pad).max(0), vp.px(1).max(1)), rule);
+            let mut summary_right = vp.width - pad;
+            if !super::page_stack::legacy_chrome()
+                && !vp.text_only
+                && self.folder_root.is_some()
+                && !self.on_network
+                && has_dirs
+                && vp.width >= vp.px(320)
+            {
+                let dir_btn = match &self.dir_sizes {
+                    None => Some(("计算目录大小", true)),
+                    Some(ds) if ds.running.load(Relaxed) => Some(("计算中\u{2026}", false)),
+                    Some(ds) if ds.done.load(Relaxed) && ds.capped.load(Relaxed) => Some(("已计算（部分）", false)),
+                    Some(_) => None,
+                };
+                if let Some((label, clickable)) = dir_btn {
+                    let pill_st = TextStyle {
+                        align: Align::Center,
+                        ..TextStyle::sized(vp.px(11)).colored(if clickable { ui.text } else { ui.text_muted })
+                    };
+                    let pill_lh = m.line_height(&pill_st);
+                    let pill_h = (pill_lh + vp.px(6)).max(vp.px(22)).min(row_h);
+                    let pill_w = m.text_width(label, &pill_st) + vp.px(16);
+                    let pill_x = (vp.width - pad - pill_w).max(pad);
+                    let pill = Rect::new(pill_x, y + (row_h - pill_h) / 2, pill_w, pill_h);
+                    let hot = clickable && self.hover_dir_size;
+                    let fill = if hot { ui.surface_hover } else { ui.surface };
+                    let border = if hot { ui.text_muted } else { ui.border_strong };
+                    ui_icons::rounded_box(
+                        &mut f,
+                        pill,
+                        (pill_h as f32) * 0.5,
+                        Some(fill),
+                        Some((border, stroke_w, Dash::Solid)),
+                    );
+                    f.text(Rect::new(pill.x, pill.y + (pill.h - pill_lh) / 2, pill.w, pill_lh), label, pill_st);
+                    if clickable {
+                        self.dir_size_btn = Some(pill);
+                    }
+                    summary_right = (pill.x - vp.px(10)).max(pad);
+                }
+            }
+            if filter_active {
+                let sum_text = format!("筛选结果：{} / {} 项", self.shown.len(), self.rows.len());
+                let sum_style = style.colored(colors.soft);
+                let sum_w = m.text_width(&sum_text, &sum_style);
+                let max_sum_w = (summary_right - pad).max(0);
+                f.text(Rect::new(pad, y + text_off, sum_w.min(max_sum_w), text_lh), sum_text, sum_style);
+                if !vp.text_only {
+                    let pill_st = TextStyle { align: Align::Center, ..TextStyle::sized(vp.px(11)).colored(ui.text) };
+                    let pill_lh = m.line_height(&pill_st);
+                    let pill_h = (pill_lh + vp.px(6)).max(vp.px(22)).min(row_h);
+                    let pill_w = m.text_width(SHOW_ALL, &pill_st) + vp.px(16);
+                    let pill_x = pad + sum_w + vp.px(10);
+                    if pill_x + pill_w <= summary_right {
+                        let pill = Rect::new(pill_x, y + (row_h - pill_h) / 2, pill_w, pill_h);
+                        let pill_fill = if self.hover_reset_filter { ui.surface_hover } else { ui.surface };
+                        let pill_border = if self.hover_reset_filter { ui.text_muted } else { ui.border_strong };
+                        ui_icons::rounded_box(
+                            &mut f,
+                            pill,
+                            (pill_h as f32) * 0.5,
+                            Some(pill_fill),
+                            Some((pill_border, stroke_w, Dash::Solid)),
+                        );
+                        f.text(Rect::new(pill.x, pill.y + (pill.h - pill_lh) / 2, pill.w, pill_lh), SHOW_ALL, pill_st);
+                        self.reset_filter_rect = Some(pill);
+                    }
+                }
+            } else {
+                f.text(Rect::new(pad, y + text_off, (summary_right - pad).max(0), text_lh), self.summary(), style.colored(colors.soft));
+            }
+            let hy = y + row_h;
+            let hdr_pill_h = (row_h - vp.px(6)).max(1);
+            let hdr_pill_y = hy + (row_h - hdr_pill_h) / 2;
+            let tri_half = vp.px(3).max(3);
+            let tri_w = tri_half * 2 + 2;
+            let tri_gap = vp.px(5);
+            let name_tw = m.text_width("名称", &dim);
+            let size_tw = m.text_width("大小", &dim);
+            let date_tw = m.text_width("修改时间", &dim);
+            let name_hdr_x = (pad - vp.px(6)).max(0);
+            let name_hdr_w = (name_tw + tri_gap + tri_w + vp.px(14)).min((size_x - vp.px(4) - name_hdr_x).max(0));
+            let name_rect = Rect::new(name_hdr_x, hdr_pill_y, name_hdr_w, hdr_pill_h);
+            let size_hdr_right = size_x + size_w + vp.px(6);
+            let size_hdr_x = (size_x - vp.px(6)).max(name_rect.right() + vp.px(2));
+            let size_rect = Rect::new(size_hdr_x, hdr_pill_y, (size_hdr_right - size_hdr_x).max(0), hdr_pill_h);
+            let date_hdr_x = (date_x - vp.px(6)).max(size_rect.right() + vp.px(2));
+            let date_hdr_w = (date_tw + tri_gap + tri_w + vp.px(14)).min((vp.width - (pad / 2) - date_hdr_x).max(0));
+            let date_rect = Rect::new(date_hdr_x, hdr_pill_y, date_hdr_w, hdr_pill_h);
+            self.col_headers = Some([name_rect, size_rect, date_rect]);
+
+            if !vp.text_only {
+                if let Some(hc) = self.hover_col {
+                    let hr = match hc {
+                        SortCol::Name => name_rect,
+                        SortCol::Size => size_rect,
+                        SortCol::Modified => date_rect,
+                    };
+                    ui_icons::rounded_box(&mut f, hr, vp.px(5) as f32, Some(ui.surface_hover), None);
+                }
+            }
+            let hdr_style = |col: SortCol| {
+                let color = if self.hover_col == Some(col) {
+                    ui.text
+                } else if self.sort_col == col {
+                    ui.text_2
+                } else {
+                    pal.soft
+                };
+                style.colored(color)
+            };
+            f.text(Rect::new(pad, hy + text_off, name_w, text_lh), "名称", hdr_style(SortCol::Name));
+            f.text(Rect::new(size_x, hy + text_off, size_w, text_lh), "大小", TextStyle { align: Align::Right, ..hdr_style(SortCol::Size) });
+            f.text(Rect::new(date_x, hy + text_off, date_w, text_lh), "修改时间", hdr_style(SortCol::Modified));
+            if !vp.text_only {
+                let tri_col = if self.hover_col == Some(self.sort_col) { ui.accent } else { ui.text_muted };
+                let tri_cy = hy + row_h / 2;
+                let tri_cx = match self.sort_col {
+                    SortCol::Name => pad + name_tw + tri_gap + tri_half,
+                    SortCol::Size => (size_x + size_w - size_tw - tri_gap - tri_half).max(size_rect.x + tri_half + 1),
+                    SortCol::Modified => date_x + date_tw + tri_gap + tri_half,
+                };
+                if tri_cx + tri_half < vp.width - vp.px(2) {
+                    sort_triangle(&mut f, tri_cx, tri_cy, tri_half, self.sort_asc, tri_col);
+                }
+            }
+            f.fill(Rect::new(pad, hy + row_h + vp.px(2), (vp.width - 2 * pad).max(0), vp.px(1).max(1)), rule);
         }
 
         let row_radius = vp.px(7) as f32;
@@ -1509,7 +1929,8 @@ impl Document for Listing {
                             f.fill(Rect::new(pad, y + row_h - div_h, (vp.width - 2 * pad).max(0), div_h), divider);
                         }
                     }
-                    let x = pad + r.depth.min(32) as i32 * indent;
+                    let depth = if filter_active { 0 } else { r.depth.min(32) };
+                    let x = pad + depth as i32 * indent;
                     if r.is_dir && arrow_w > 0 {
                         arrow(&mut f, x + arrow_w / 2, y + row_h / 2, vp.px(4), self.opens[at], ui.text_muted);
                     }
@@ -1562,6 +1983,15 @@ impl Document for Listing {
         }
         if self.show_all.is_none() {
             self.hover_show_all = false;
+        }
+        if self.reset_filter_rect.is_none() {
+            self.hover_reset_filter = false;
+        }
+        if self.dir_size_btn.is_none() {
+            self.hover_dir_size = false;
+        }
+        if self.col_headers.is_none() {
+            self.hover_col = None;
         }
         self.bar = None;
         if let (Some(text), true) = (bar_text, bar_h > 0) {
@@ -1628,6 +2058,20 @@ impl Document for Listing {
         if self.bar.is_some_and(|(_, _, bar)| inside(bar, x, y)) {
             return None;
         }
+        if self.reset_filter_rect.is_some_and(|r| inside(r, x, y)) {
+            self.search_filter_only = false;
+            self.hover_reset_filter = false;
+            self.shown();
+            return Some(vp.scrolled(vp.scroll_x, 0));
+        }
+        if self.dir_size_btn.is_some_and(|r| inside(r, x, y)) {
+            self.start_dir_sizes();
+            return Some(*vp);
+        }
+        if let Some(col) = self.hit_col_header(x, y) {
+            self.toggle_sort(col);
+            return Some(*vp);
+        }
         if self.show_all.is_some_and(|r| inside(r, x, y)) {
             self.show_all();
             return Some(*vp);
@@ -1684,7 +2128,11 @@ impl Document for Listing {
                 return inside(copy, x, y) || inside(clear, x, y);
             }
         }
-        if self.show_all.is_some_and(|r| inside(r, x, y)) {
+        if self.reset_filter_rect.is_some_and(|r| inside(r, x, y))
+            || self.dir_size_btn.is_some_and(|r| inside(r, x, y))
+            || self.hit_col_header(x, y).is_some()
+            || self.show_all.is_some_and(|r| inside(r, x, y))
+        {
             return true;
         }
         self.row_at(vp, m, y).is_some_and(|at| self.row_clickable(at))
@@ -1694,8 +2142,8 @@ impl Document for Listing {
         if let Some(inside_view) = &mut self.inside {
             return inside_view.doc.hover(vp, m, x, y);
         }
-        let (new_row, new_show_all, new_bar) = if x < 0 || y < 0 {
-            (None, false, None)
+        let (new_row, new_show_all, new_bar, new_col, new_reset_filter, new_dir_size) = if x < 0 || y < 0 {
+            (None, false, None, None, false, false)
         } else if let Some((copy, clear, _)) = self.bar.filter(|&(_, _, b)| inside(b, x, y)) {
             let state = self.copy.as_ref().map(|j| j.state());
             let busy = matches!(state, Some(CopyState::Unpacking(_) | CopyState::Waiting));
@@ -1708,17 +2156,31 @@ impl Document for Listing {
             } else {
                 None
             };
-            (None, false, which)
+            (None, false, which, None, false, false)
+        } else if self.reset_filter_rect.is_some_and(|r| inside(r, x, y)) {
+            (None, false, None, None, true, false)
+        } else if self.dir_size_btn.is_some_and(|r| inside(r, x, y)) {
+            (None, false, None, None, false, true)
+        } else if let Some(col) = self.hit_col_header(x, y) {
+            (None, false, None, Some(col), false, false)
         } else if self.show_all.is_some_and(|r| inside(r, x, y)) {
-            (None, true, None)
+            (None, true, None, None, false, false)
         } else {
             let row = self.row_at(vp, m, y).filter(|&at| self.row_clickable(at));
-            (row, false, None)
+            (row, false, None, None, false, false)
         };
-        let changed = self.hover_row != new_row || self.hover_show_all != new_show_all || self.hover_bar != new_bar;
+        let changed = self.hover_row != new_row
+            || self.hover_show_all != new_show_all
+            || self.hover_bar != new_bar
+            || self.hover_col != new_col
+            || self.hover_reset_filter != new_reset_filter
+            || self.hover_dir_size != new_dir_size;
         self.hover_row = new_row;
         self.hover_show_all = new_show_all;
         self.hover_bar = new_bar;
+        self.hover_col = new_col;
+        self.hover_reset_filter = new_reset_filter;
+        self.hover_dir_size = new_dir_size;
         changed
     }
 
@@ -1729,6 +2191,9 @@ impl Document for Listing {
         let next = if x < 0
             || y < 0
             || self.bar.is_some_and(|(_, _, bar)| inside(bar, x, y))
+            || self.reset_filter_rect.is_some_and(|r| inside(r, x, y))
+            || self.dir_size_btn.is_some_and(|r| inside(r, x, y))
+            || self.hit_col_header(x, y).is_some()
             || self.show_all.is_some_and(|r| inside(r, x, y))
         {
             None
@@ -1745,6 +2210,9 @@ impl Document for Listing {
         if x < 0
             || y < 0
             || self.bar.is_some_and(|(_, _, bar)| inside(bar, x, y))
+            || self.reset_filter_rect.is_some_and(|r| inside(r, x, y))
+            || self.dir_size_btn.is_some_and(|r| inside(r, x, y))
+            || self.hit_col_header(x, y).is_some()
             || self.show_all.is_some_and(|r| inside(r, x, y))
         {
             return false;
@@ -1974,6 +2442,50 @@ impl Document for Listing {
         self.inside.as_ref().is_some_and(|i| i.doc.force_text_available())
     }
 
+    fn force_hex_available(&self) -> bool {
+        self.inside.as_ref().is_some_and(|i| i.doc.force_hex_available())
+    }
+
+    fn html_rendered_mode(&self) -> Option<bool> {
+        self.inside.as_ref().and_then(|i| i.doc.html_rendered_mode())
+    }
+
+    fn toggle_html_mode(&mut self) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.doc.toggle_html_mode())
+    }
+
+    fn is_media(&self) -> bool {
+        self.inside.as_ref().is_some_and(|i| i.doc.is_media())
+    }
+
+    fn meta_badge(&self) -> Option<String> {
+        self.inside.as_ref().and_then(|i| i.doc.meta_badge())
+    }
+
+    fn actual_size_zoom(&self, vp: &Viewport) -> Option<f32> {
+        self.inside.as_ref().and_then(|i| i.doc.actual_size_zoom(vp))
+    }
+
+    fn exif_info(&mut self) -> Vec<(&'static str, String)> {
+        self.inside.as_mut().map_or_else(Vec::new, |i| i.doc.exif_info())
+    }
+
+    fn toggle_search_filter(&mut self) -> Option<bool> {
+        if let Some(i) = self.inside.as_mut() {
+            return i.doc.toggle_search_filter();
+        }
+        self.search_filter_only = !self.search_filter_only;
+        self.shown();
+        Some(self.search_filter_only)
+    }
+
+    fn search_filter_active(&self) -> bool {
+        if let Some(i) = self.inside.as_ref() {
+            return i.doc.search_filter_active();
+        }
+        self.search_filter_only
+    }
+
     fn search(&mut self, query: &str, vp: &Viewport, m: &dyn Measure) -> Vec<SearchHit> {
         if let Some(i) = self.inside.as_mut() {
             return i.doc.search(query, vp, m);
@@ -1981,14 +2493,23 @@ impl Document for Listing {
         self.catch_up();
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
+            let was_filtered = self.search_filter_only;
             self.search_query.clear();
             self.search_hits.clear();
             self.search_active = None;
+            self.search_filter_only = false;
+            if was_filtered {
+                self.shown();
+            }
             return Vec::new();
         }
         if needle != self.search_query {
             self.search_query = needle;
-            self.rebuild_search_hits();
+            if self.search_filter_only {
+                self.shown();
+            } else {
+                self.rebuild_search_hits();
+            }
         }
         let Layout { row_h, top, .. } = self.layout(vp, m);
         let mut out = Vec::with_capacity(self.search_hits.len());
@@ -2013,13 +2534,22 @@ impl Document for Listing {
         }
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
+            let was_filtered = self.search_filter_only;
             self.search_query.clear();
             self.search_hits.clear();
             self.search_active = None;
+            self.search_filter_only = false;
+            if was_filtered {
+                self.shown();
+            }
         } else {
             if needle != self.search_query {
                 self.search_query = needle;
-                self.rebuild_search_hits();
+                if self.search_filter_only {
+                    self.shown();
+                } else {
+                    self.rebuild_search_hits();
+                }
             }
             self.search_active = active;
         }
@@ -2090,10 +2620,36 @@ fn arrow(f: &mut Frame, cx: i32, cy: i32, s: i32, open: bool, color: Color) {
     f.shape(rect, Arc::new(Vector { segs, fill: None, pen: Some(pen) }));
 }
 
+/// A subtle filled triangle (`▲` when `asc`, `▼` when `!asc`) beside the active column header.
+fn sort_triangle(f: &mut Frame, cx: i32, cy: i32, half: i32, asc: bool, color: Color) {
+    let half = half.max(3);
+    let box_sz = half * 2 + 2;
+    let rect = Rect::new(cx - box_sz / 2, cy - box_sz / 2, box_sz, box_sz);
+    let m = box_sz as f32 * 0.5;
+    let w = (half as f32 * 0.95).max(2.5);
+    let h = (half as f32 * 0.65).max(2.0);
+    let segs = if asc {
+        vec![
+            Seg::Move(m, m - h),
+            Seg::Line(m + w, m + h),
+            Seg::Line(m - w, m + h),
+            Seg::Close,
+        ]
+    } else {
+        vec![
+            Seg::Move(m - w, m - h),
+            Seg::Line(m + w, m - h),
+            Seg::Line(m, m + h),
+            Seg::Close,
+        ]
+    };
+    f.shape(rect, Arc::new(Vector { segs, fill: Some(Brush::Solid(color)), pen: None }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::documents::{Brush, FixedMeasure, Item};
+    use crate::documents::{FixedMeasure, Item};
 
     #[test]
     fn device_names_get_a_prefix() {
@@ -2230,5 +2786,89 @@ mod tests {
         assert!(next.scroll_y > 0, "viewport must scroll down to reveal last row");
         let f = doc.view(&next, &FixedMeasure);
         assert!(f.texts().contains(&"item-39.txt"), "last row must be visible: {:?}", f.texts());
+    }
+
+    #[test]
+    fn column_header_sorting_keeps_folders_first_and_toggles_direction() {
+        let mut doc = sample_listing();
+        let vp = Viewport::new(700, 500);
+        let f0 = doc.view(&vp, &FixedMeasure);
+        let pos = |f: &Frame, name: &str| {
+            f.texts().iter().position(|&s| s == name).unwrap_or_else(|| panic!("missing {name} in {:?}", f.texts()))
+        };
+        assert!(pos(&f0, "docs") < pos(&f0, "alpha.txt"));
+        assert!(pos(&f0, "alpha.txt") < pos(&f0, "beta.txt"));
+
+        // Click "大小" header: largest first (beta 256 > alpha 64), folder "docs" stays above files.
+        let (sx, sy) = row_y(&f0, "大小");
+        assert!(doc.clickable_at(&vp, &FixedMeasure, sx, sy));
+        assert!(doc.hover(&vp, &FixedMeasure, sx, sy));
+        assert!(!doc.click_on_release_at(&vp, &FixedMeasure, sx, sy));
+        assert!(doc.click(&vp, &FixedMeasure, sx, sy).is_some());
+        let f1 = doc.view(&vp, &FixedMeasure);
+        assert!(pos(&f1, "docs") < pos(&f1, "beta.txt"), "folders always first: {:?}", f1.texts());
+        assert!(pos(&f1, "beta.txt") < pos(&f1, "alpha.txt"), "size desc: {:?}", f1.texts());
+
+        // Click "大小" again: toggles to ascending (alpha 64 < beta 256).
+        assert!(doc.click(&vp, &FixedMeasure, sx, sy).is_some());
+        let f2 = doc.view(&vp, &FixedMeasure);
+        assert!(pos(&f2, "docs") < pos(&f2, "alpha.txt"));
+        assert!(pos(&f2, "alpha.txt") < pos(&f2, "beta.txt"), "size asc: {:?}", f2.texts());
+
+        // Click "修改时间": newest first (beta May 3 > alpha May 2), then toggle to oldest first.
+        let (dx, dy) = row_y(&f2, "修改时间");
+        assert!(doc.click(&vp, &FixedMeasure, dx, dy).is_some());
+        let f3 = doc.view(&vp, &FixedMeasure);
+        assert!(pos(&f3, "docs") < pos(&f3, "beta.txt"));
+        assert!(pos(&f3, "beta.txt") < pos(&f3, "alpha.txt"), "modified desc: {:?}", f3.texts());
+        assert!(doc.click(&vp, &FixedMeasure, dx, dy).is_some());
+        let f4 = doc.view(&vp, &FixedMeasure);
+        assert!(pos(&f4, "alpha.txt") < pos(&f4, "beta.txt"), "modified asc: {:?}", f4.texts());
+
+        // Click "名称" twice: asc then desc, keeping folder above files.
+        let (nx, ny) = row_y(&f4, "名称");
+        assert!(doc.click(&vp, &FixedMeasure, nx, ny).is_some());
+        let f5 = doc.view(&vp, &FixedMeasure);
+        assert!(pos(&f5, "alpha.txt") < pos(&f5, "beta.txt"));
+        assert!(doc.click(&vp, &FixedMeasure, nx, ny).is_some());
+        let f6 = doc.view(&vp, &FixedMeasure);
+        assert!(pos(&f6, "docs") < pos(&f6, "beta.txt"));
+        assert!(pos(&f6, "beta.txt") < pos(&f6, "alpha.txt"));
+    }
+
+    #[test]
+    fn search_filter_only_filters_rows_and_resets_via_pill_or_empty_query() {
+        let mut doc = sample_listing();
+        let vp = Viewport::new(700, 500);
+        let _ = doc.view(&vp, &FixedMeasure);
+        assert!(!doc.search_filter_active());
+
+        let hits = doc.search("beta", &vp, &FixedMeasure);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(doc.toggle_search_filter(), Some(true));
+        assert!(doc.search_filter_active());
+
+        let ff = doc.view(&vp, &FixedMeasure);
+        let t = ff.texts();
+        assert!(t.contains(&"筛选结果：1 / 4 项"), "{t:?}");
+        assert!(t.contains(&"显示全部"), "{t:?}");
+        assert!(t.contains(&"beta.txt"), "{t:?}");
+        assert!(!t.contains(&"alpha.txt"), "{t:?}");
+
+        // Clicking the "显示全部" reset pill restores all rows.
+        let (rx, ry) = row_y(&ff, "显示全部");
+        assert!(doc.clickable_at(&vp, &FixedMeasure, rx, ry));
+        assert!(doc.click(&vp, &FixedMeasure, rx, ry).is_some());
+        assert!(!doc.search_filter_active());
+        let fr = doc.view(&vp, &FixedMeasure);
+        assert!(fr.texts().contains(&"alpha.txt"));
+
+        // Clearing search query automatically clears search_filter_only.
+        assert_eq!(doc.toggle_search_filter(), Some(true));
+        assert!(doc.search_filter_active());
+        doc.set_search_highlight("", None);
+        assert!(!doc.search_filter_active());
+        let fc = doc.view(&vp, &FixedMeasure);
+        assert!(fc.texts().contains(&"alpha.txt"));
     }
 }

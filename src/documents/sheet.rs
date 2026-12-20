@@ -31,7 +31,9 @@ use calamine::{
 use super::grid::{self, Axis, CellStyle, CondLook, GridCell, GridSource, Merge, Run, VAlign};
 use super::later::{Answer, Later};
 use super::show_all::{self, AllCost};
-use super::{theme, Align, Bitmap, Color, Document, Format, Frame, Host, Item, Measure, OpenContext, Rect, SearchHit, Selectable, Viewport};
+use super::{
+    theme, ui_icons, Align, Bitmap, Color, Dash, Document, Format, Frame, Host, Item, Measure, OpenContext, Rect, SearchHit, Selectable, TextStyle, Viewport,
+};
 use numfmt::NumFmt;
 use xlsx_formats::Xf;
 
@@ -60,6 +62,314 @@ fn luma(c: Color) -> f32 {
     (0.299 * c.r as f32 + 0.587 * c.g as f32 + 0.114 * c.b as f32) / 255.0
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CellPreview {
+    addr: String,
+    text: String,
+}
+
+/// Compact top formula/preview bar shown in modern QView chrome when a user clicks a single
+/// spreadsheet or CSV cell whose content is long or contains spaces/newlines.
+#[derive(Default)]
+pub(super) struct CellPreviewBar {
+    active: Option<CellPreview>,
+    /// Last drawn hit rects: whole bar, copy pill, close button.
+    rects: Option<(Rect, Rect, Rect)>,
+    /// Hovered button: `0` = none, `1` = copy pill, `2` = close `×`.
+    hover: u8,
+}
+
+fn in_rect(r: Rect, x: i32, y: i32) -> bool {
+    r.w > 0 && r.h > 0 && x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
+fn ellipsize_preview(text: &str, max_w: i32, style: &TextStyle, m: &dyn Measure) -> String {
+    let text = text.trim_end();
+    if max_w <= 0 {
+        return String::new();
+    }
+    if m.text_width(text, style) <= max_w {
+        return text.to_string();
+    }
+    let ell = "\u{2026}";
+    let ell_w = m.text_width(ell, style);
+    if ell_w >= max_w {
+        return ell.to_string();
+    }
+    let budget = max_w - ell_w;
+    let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())).collect();
+    let (mut lo, mut hi) = (0usize, bounds.len() - 1);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if m.text_width(&text[..bounds[mid]], style) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    format!("{}{ell}", text[..bounds[lo]].trim_end())
+}
+
+fn wrap_preview_lines(text: &str, max_w: i32, style: &TextStyle, m: &dyn Measure) -> Vec<String> {
+    let max_w = max_w.max(24);
+    let sample: &str = match text.char_indices().nth(600) {
+        Some((idx, _)) => &text[..idx],
+        None => text,
+    };
+    let sample_truncated = sample.len() < text.len();
+    let mut lines: Vec<String> = Vec::new();
+    let mut overflowed = sample_truncated;
+    for raw in sample.split('\n') {
+        let para = raw.trim_end_matches('\r');
+        if para.is_empty() {
+            continue;
+        }
+        for range in super::wrap::wrap(para, max_w, style, m) {
+            let seg = para[range].trim();
+            if seg.is_empty() {
+                continue;
+            }
+            if lines.len() < 2 {
+                lines.push(seg.to_string());
+            } else {
+                overflowed = true;
+                break;
+            }
+        }
+        if overflowed && lines.len() >= 2 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        let one = sample.replace(['\r', '\n'], " ");
+        let trimmed = one.trim();
+        if !trimmed.is_empty() {
+            lines.push(ellipsize_preview(trimmed, max_w, style, m));
+        }
+    } else if overflowed {
+        if let Some(last) = lines.last_mut() {
+            let ell_w = m.text_width("\u{2026}", style);
+            if m.text_width(last, style) + ell_w <= max_w {
+                last.push('\u{2026}');
+            } else {
+                *last = ellipsize_preview(last, max_w, style, m);
+            }
+        }
+    } else if let Some(last) = lines.last_mut() {
+        if m.text_width(last, style) > max_w {
+            *last = ellipsize_preview(last, max_w, style, m);
+        }
+    }
+    lines
+}
+
+impl CellPreviewBar {
+    pub(super) fn should_show(text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.contains([' ', '\t', '\n', '\r']) {
+            return true;
+        }
+        let units: usize = trimmed.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+        units > 18
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.active = None;
+        self.rects = None;
+        self.hover = 0;
+    }
+
+    pub(super) fn set_cell(&mut self, row: usize, col: usize, text: Option<String>) {
+        match text {
+            Some(t) if Self::should_show(&t) => {
+                self.active = Some(CellPreview {
+                    addr: format!("{}{}", grid::col_name(col), row + 1),
+                    text: t,
+                });
+            }
+            _ => self.clear(),
+        }
+    }
+
+    pub(super) fn sync_selection(&mut self, vp: &Viewport, rows: usize, cols: usize) {
+        if let Some(sel) = vp.cells {
+            if let Some((r0, c0, r1, c1)) = sel.range(rows, cols) {
+                if r0 != r1 || c0 != c1 {
+                    self.clear();
+                }
+            }
+        }
+    }
+
+    fn hit_button(&self, x: i32, y: i32) -> u8 {
+        let Some((_, copy, close)) = self.rects else {
+            return 0;
+        };
+        if in_rect(copy, x, y) {
+            1
+        } else if in_rect(close, x, y) {
+            2
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn clickable_at(&self, x: i32, y: i32) -> bool {
+        self.hit_button(x, y) != 0
+    }
+
+    pub(super) fn hover(&mut self, x: i32, y: i32) -> bool {
+        let next = if x < 0 || y < 0 { 0 } else { self.hit_button(x, y) };
+        std::mem::replace(&mut self.hover, next) != next
+    }
+
+    pub(super) fn handle_bar_click(&mut self, x: i32, y: i32, platform: &'static super::platform::Platform) -> bool {
+        let Some((bar, copy, close)) = self.rects else {
+            return false;
+        };
+        if !in_rect(bar, x, y) {
+            return false;
+        }
+        if in_rect(copy, x, y) {
+            if let Some(p) = &self.active {
+                (platform.copy_text)(&p.text);
+                (platform.trigger_action)("toast:已复制单元格内容");
+            }
+            return true;
+        }
+        if in_rect(close, x, y) {
+            self.clear();
+            return true;
+        }
+        true
+    }
+
+    pub(super) fn draw(&mut self, f: &mut Frame, vp: &Viewport, m: &dyn Measure, paper_bg: Color) {
+        if super::page_stack::legacy_chrome() || vp.text_only {
+            self.rects = None;
+            self.hover = 0;
+            return;
+        }
+        let Some(preview) = &self.active else {
+            self.rects = None;
+            self.hover = 0;
+            return;
+        };
+        if vp.width <= 0 || vp.height <= 0 {
+            self.rects = None;
+            return;
+        }
+        let u = vp.zoomed(1.0);
+        let ui = theme::ui_colors();
+        let pad_x = u.px(10);
+        let gap = u.px(8);
+        let stroke_w = u.px(1).max(1) as f32;
+
+        let addr_st = TextStyle { bold: true, align: Align::Center, ..TextStyle::sized(u.px(11)) }.colored(ui.accent);
+        let addr_lh = m.line_height(&addr_st);
+        let addr_w = (m.text_width(&preview.addr, &addr_st) + u.px(14)).max(u.px(34));
+        let addr_h = (addr_lh + u.px(4)).max(u.px(20));
+
+        let close_sz = u.px(22);
+        let btn_st = TextStyle { align: Align::Center, ..TextStyle::sized(u.px(11)) }.colored(ui.text);
+        let btn_lh = m.line_height(&btn_st);
+        let copy_w = m.text_width("复制", &btn_st) + u.px(16);
+        let copy_h = (btn_lh + u.px(6)).max(u.px(22));
+
+        let text_x = pad_x + addr_w + gap;
+        let close_x = (vp.width - pad_x - close_sz).max(0);
+        let copy_x = (close_x - u.px(6) - copy_w).max(0);
+        let text_w = (copy_x - gap - text_x).max(0);
+
+        let text_st = TextStyle::sized(u.px(12)).colored(ui.text);
+        let text_lh = m.line_height(&text_st);
+        let lines = if text_w > u.px(12) {
+            wrap_preview_lines(&preview.text, text_w, &text_st, m)
+        } else {
+            Vec::new()
+        };
+
+        let bar_h = if lines.len() >= 2 {
+            (2 * text_lh + u.px(12)).max(u.px(44))
+        } else {
+            u.px(30).max(addr_h + u.px(8))
+        }
+        .min(vp.height);
+
+        let bw = u.px(1).max(1);
+        f.fill(
+            Rect::new(0, bar_h, vp.width, u.px(2).max(1)),
+            crate::host_frame::mix(paper_bg, ui.paper_shadow, 0.55),
+        );
+        f.fill(Rect::new(0, 0, vp.width, bar_h), ui.bar_bg);
+        f.fill(Rect::new(0, bar_h - bw, vp.width, bw), ui.border);
+
+        let addr_rect = Rect::new(pad_x, (bar_h - addr_h) / 2, addr_w, addr_h);
+        ui_icons::rounded_box(
+            f,
+            addr_rect,
+            u.px(5) as f32,
+            Some(ui.accent_soft),
+            Some((crate::host_frame::mix(ui.border_strong, ui.accent, 0.35), stroke_w, Dash::Solid)),
+        );
+        f.text(
+            Rect::new(addr_rect.x, addr_rect.y + (addr_rect.h - addr_lh) / 2, addr_rect.w, addr_lh),
+            preview.addr.clone(),
+            addr_st,
+        );
+
+        if !lines.is_empty() && text_w > u.px(12) {
+            let line_gap = u.px(2);
+            let total_h = lines.len() as i32 * text_lh + (lines.len().saturating_sub(1) as i32) * line_gap;
+            let mut ty = ((bar_h - total_h) / 2).max(u.px(2));
+            for line in lines {
+                f.text(Rect::new(text_x, ty, text_w, text_lh), line, text_st);
+                ty += text_lh + line_gap;
+            }
+        }
+
+        let copy_rect = Rect::new(copy_x, (bar_h - copy_h) / 2, copy_w, copy_h);
+        let copy_hot = self.hover == 1;
+        ui_icons::rounded_box(
+            f,
+            copy_rect,
+            u.px(6) as f32,
+            Some(if copy_hot { ui.surface_hover } else { ui.surface }),
+            Some((if copy_hot { ui.text_muted } else { ui.border_strong }, stroke_w, Dash::Solid)),
+        );
+        f.text(
+            Rect::new(copy_rect.x, copy_rect.y + (copy_rect.h - btn_lh) / 2, copy_rect.w, btn_lh),
+            "复制",
+            btn_st,
+        );
+
+        let close_rect = Rect::new(close_x, (bar_h - close_sz) / 2, close_sz, close_sz);
+        let close_hot = self.hover == 2;
+        if close_hot {
+            ui_icons::rounded_box(f, close_rect, u.px(5) as f32, Some(ui.surface_hover), None);
+        }
+        let icon_pad = u.px(4);
+        let icon_rect = Rect::new(
+            close_rect.x + icon_pad,
+            close_rect.y + icon_pad,
+            (close_rect.w - 2 * icon_pad).max(8),
+            (close_rect.h - 2 * icon_pad).max(8),
+        );
+        ui_icons::draw(
+            f,
+            icon_rect,
+            ui_icons::UiIcon::Close,
+            if close_hot { ui.text } else { ui.text_muted },
+            stroke_w,
+        );
+
+        self.rects = Some((Rect::new(0, 0, vp.width, bar_h), copy_rect, close_rect));
+    }
+}
+
 pub struct SheetDocument {
     path: PathBuf,
     max_rows: usize,
@@ -81,6 +391,8 @@ pub struct SheetDocument {
     /// Shared 1x1 translucent highlight bitmaps for inactive / active cell matches.
     hl_match: Arc<Bitmap>,
     hl_active: Arc<Bitmap>,
+    /// Selected-cell full-content preview bar (modern chrome only).
+    preview_bar: CellPreviewBar,
 }
 
 /// Rows read before the first paint: a few screens, so a big sheet shows straight away.
@@ -368,6 +680,7 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
         search_active: None,
         hl_match: sheet_hl_bitmap(false),
         hl_active: sheet_hl_bitmap(true),
+        preview_bar: CellPreviewBar::default(),
     }))
 }
 
@@ -632,6 +945,7 @@ impl Book {
             search_active: None,
             hl_match: sheet_hl_bitmap(false),
             hl_active: sheet_hl_bitmap(true),
+            preview_bar: CellPreviewBar::default(),
         })
     }
 }
@@ -756,6 +1070,50 @@ fn default_datetime(dt: &ExcelDateTime) -> String {
 }
 
 impl SheetDocument {
+    fn cell_text_at(&self, mut row: usize, mut col: usize) -> Option<String> {
+        if let Some(mg) = self.cells.merges.iter().find(|m| m.contains(row, col)) {
+            row = mg.row as usize;
+            col = mg.col as usize;
+        }
+        self.cells
+            .rows
+            .get(row)
+            .and_then(|r| r.get(col))
+            .and_then(|o| o.as_ref())
+            .map(|ct| ct.text.clone())
+    }
+
+    fn handle_click(&mut self, vp: &Viewport, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
+        if self.preview_bar.handle_bar_click(x, y, self.bg.platform) {
+            return Some(*vp);
+        }
+        if super::tabs::click_overflow(x, y) {
+            return Some(*vp);
+        }
+        if !super::page_stack::legacy_chrome() && !ctrl {
+            if shift {
+                self.preview_bar.clear();
+            } else {
+                match grid::hit(&self.cells, vp, x, y) {
+                    (Some(r), Some(c)) => {
+                        if r >= self.cells.rows.len() && self.cells.rest.is_some() {
+                            self.cells.take_rest(true);
+                        }
+                        let (mut rr, mut cc) = (r, c);
+                        if let Some(mg) = self.cells.merges.iter().find(|m| m.contains(rr, cc)) {
+                            rr = mg.row as usize;
+                            cc = mg.col as usize;
+                        }
+                        let text = self.cell_text_at(rr, cc);
+                        self.preview_bar.set_cell(rr, cc, text);
+                    }
+                    _ => self.preview_bar.clear(),
+                }
+            }
+        }
+        None
+    }
+
     fn rebuild_search_hits(&mut self) {
         self.search_hits.clear();
         if self.search_query.is_empty() {
@@ -829,6 +1187,7 @@ impl Document for SheetDocument {
                 self.cells = cells;
                 self.active = index;
                 self.search_active = None;
+                self.preview_bar.clear();
                 self.rebuild_search_hits();
                 true
             }
@@ -837,11 +1196,19 @@ impl Document for SheetDocument {
     }
 
     fn clickable_at(&mut self, _vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32) -> bool {
-        super::tabs::hit_overflow(x, y).is_some()
+        self.preview_bar.clickable_at(x, y) || super::tabs::hit_overflow(x, y).is_some()
+    }
+
+    fn hover(&mut self, _vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.preview_bar.hover(x, y)
     }
 
     fn click(&mut self, vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
-        super::tabs::click_overflow(x, y).then_some(*vp)
+        self.handle_click(vp, x, y, false, false)
+    }
+
+    fn click_with(&mut self, vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
+        self.handle_click(vp, x, y, ctrl, shift)
     }
 
     fn search(&mut self, query: &str, vp: &Viewport, _measure: &dyn Measure) -> Vec<SearchHit> {
@@ -968,6 +1335,8 @@ impl Document for SheetDocument {
                 }
             }
         }
+        self.preview_bar.sync_selection(vp, self.cells.rows.len(), self.cells.cols);
+        self.preview_bar.draw(&mut f, vp, m, pal.paper);
         f
     }
 }

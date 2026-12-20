@@ -296,12 +296,17 @@ fn split_ai_segments(src: &str) -> Vec<Segment<'_>> {
         }
 
         // Fence-like multi-line display math (`$$\n...\n$$`) outside code fences and AI tags.
+        // Stop lookahead at any fenced code opening so an unclosed `$$` never pairs with a `$$`
+        // inside a code fence and total work stays strictly O(N).
         if active_ai.is_none() && line.trim() == "$$" {
             let mut scan = line_end;
             let mut found_close = None;
             while scan < src.len() {
                 let next_end = memchr::memchr(b'\n', &src.as_bytes()[scan..]).map_or(src.len(), |i| scan + i + 1);
                 let next_line = src[scan..next_end].trim_end_matches(['\r', '\n']);
+                if parse_fence_open(next_line).is_some() {
+                    break;
+                }
                 if next_line.trim() == "$$" {
                     found_close = Some((scan, next_end));
                     break;
@@ -1527,6 +1532,45 @@ $$not_math$$
             )),
             "inline math must render in italic serif"
         );
+    }
+
+    #[test]
+    fn unclosed_display_math_never_matches_dollar_inside_code_fence() {
+        let md = "\
+$$
+x = 1 + 2
+
+```text
+$$
+literal_inside_fence
+```
+
+After fence.
+";
+        let segs = split_ai_segments(md);
+        assert!(
+            !segs.iter().any(|s| matches!(s, Segment::DisplayMath(_))),
+            "unclosed $$ must not pair with $$ inside code fence: {segs:?}"
+        );
+        let pal = Palette::LIGHT;
+        let flowed = parse_with(md, &dummy_check(), &pal, true);
+        let code_raws: Vec<_> = flowed
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::CodeBox { raw, .. } => Some(raw.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(code_raws, vec!["$$\nliteral_inside_fence"]);
+
+        // Many unclosed `$$` separated by fences stay strictly O(N) without pairing across fences.
+        let mut many = String::new();
+        for _ in 0..200 {
+            many.push_str("$$\nplain\n```\n$$\n```\n");
+        }
+        let many_segs = split_ai_segments(&many);
+        assert!(!many_segs.iter().any(|s| matches!(s, Segment::DisplayMath(_))));
     }
 }
 

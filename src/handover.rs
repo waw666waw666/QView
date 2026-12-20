@@ -537,6 +537,12 @@ pub const OPEN_SETTINGS: usize = 0x7176_6f73; // "qvos"
 /// `pid|hwnd|anchor_hex|dir|path`.
 pub const NAVIGATE_SIBLING: usize = 0x7176_6e73; // "qvns"
 
+/// Helper -> Viewer: notify the Viewer that the current directory has no other sibling file to switch to.
+pub const SIBLING_EMPTY: usize = 0x7176_7365; // "qvse"
+
+/// Helper -> live Viewer: toggle media play/pause when `media_space_pause = true` and Explorer holds focus.
+pub const TOGGLE_MEDIA_PAUSE: usize = 0x7176_6d70; // "qvmp"
+
 /// What a [`NAVIGATE_SIBLING`] message asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiblingRequest {

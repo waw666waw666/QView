@@ -165,6 +165,25 @@ impl PageStack {
         self.sizes.get(i).copied()
     }
 
+    /// Swaps `(width, height)` on every page (e.g. for a 90° clockwise rotation) and rebuilds
+    /// cumulative vertical offsets and maxima.
+    pub fn swap_dimensions(&mut self) {
+        self.tops.clear();
+        let mut y = 0.0;
+        let mut max_w: f32 = 1.0;
+        let mut max_h: f32 = 1.0;
+        for (w, h) in &mut self.sizes {
+            std::mem::swap(w, h);
+            self.tops.push(y);
+            y += *h as f64;
+            max_w = max_w.max(*w);
+            max_h = max_h.max(*h);
+        }
+        self.tops.push(y);
+        self.max_width = max_w;
+        self.max_height = max_h;
+    }
+
     /// Top of page `i` in content pixels for `vp` (including top margins above it).
     pub fn page_top_y(&self, vp: &Viewport, i: usize) -> Option<f64> {
         if i >= self.len() {
@@ -417,6 +436,10 @@ impl<S: PageSource> PagedDocument<S> {
     pub fn stack(&self) -> &PageStack {
         &self.stack
     }
+
+    pub fn stack_mut(&mut self) -> &mut PageStack {
+        &mut self.stack
+    }
 }
 
 impl<S: PageSource> Document for PagedDocument<S> {
@@ -538,4 +561,30 @@ pub fn line_joins(lines: &[TextLine]) -> Vec<Wrapped> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_dimensions_rotates_all_pages_and_rebuilds_tops() {
+        let mut stack = PageStack::new([(600.0, 800.0), (400.0, 200.0)]);
+        assert_eq!(stack.page_size(0), Some((600.0, 800.0)));
+        assert_eq!(stack.page_size(1), Some((400.0, 200.0)));
+        let vp = Viewport::new(800, 1000);
+        let before = stack.layout(&vp);
+
+        stack.swap_dimensions();
+        assert_eq!(stack.page_size(0), Some((800.0, 600.0)));
+        assert_eq!(stack.page_size(1), Some((200.0, 400.0)));
+        let rotated = stack.layout(&vp);
+        assert!(rotated.visible[0].rect.w > rotated.visible[0].rect.h);
+        assert_ne!(rotated.extent, before.extent);
+
+        stack.swap_dimensions();
+        assert_eq!(stack.page_size(0), Some((600.0, 800.0)));
+        assert_eq!(stack.page_size(1), Some((400.0, 200.0)));
+        assert_eq!(stack.layout(&vp), before);
+    }
 }

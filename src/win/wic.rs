@@ -7,7 +7,7 @@ use std::{marker::PhantomData, os::windows::ffi::OsStrExt, path::Path};
 use qlite::documents::{file_access, FileBytes};
 
 use windows::{
-    core::{w, PCWSTR, PROPVARIANT},
+    core::{w, BSTR, PCWSTR, PROPVARIANT},
     Win32::{
         Foundation::GENERIC_READ,
         Graphics::Imaging::{
@@ -16,7 +16,10 @@ use windows::{
             WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
             WICDecodeMetadataCacheOnDemand, WICRect,
         },
-        System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
+        System::{
+            Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
+            Variant::{VT_I8, VT_LPSTR, VT_LPWSTR, VT_R4, VT_R8, VT_UI2, VT_UI4, VT_UI8, VT_VECTOR},
+        },
     },
 };
 
@@ -99,6 +102,12 @@ impl GifAnim {
             let frame = unsafe { self.decoder.GetFrame(idx as u32) }.map_err(unreadable)?;
             let (mut fw, mut fh) = (0u32, 0u32);
             unsafe { frame.GetSize(&mut fw, &mut fh) }.map_err(unreadable)?;
+            if (fw as u64).saturating_mul(fh as u64) > MAX_GIF_CANVAS_PIXELS
+                || fw > i32::MAX as u32
+                || fh > i32::MAX as u32
+            {
+                return Err(format!("GIF frame too large ({fw} x {fh})"));
+            }
             let reader = unsafe { frame.GetMetadataQueryReader() }.ok();
 
             let delay_cs = reader.as_ref().and_then(|r| prop_u16(r, w!("/grctlext/Delay"))).unwrap_or(10);
@@ -128,17 +137,26 @@ impl GifAnim {
                 self.prev_backup = None;
             }
 
-            if fw > 0 && fh > 0 && blit_w > 0 && blit_h > 0 {
-                let stride = fw.checked_mul(4).ok_or("GIF frame too wide")?;
-                let byte_len = (stride as usize).checked_mul(fh as usize).ok_or("GIF frame too large")?;
+            // Clip subframe CopyPixels to the logical canvas intersection so oversized or
+            // out-of-bounds subframes never allocate beyond the logical canvas.
+            let dst_x0 = left.clamp(0, cw);
+            let dst_y0 = top.clamp(0, ch);
+            let dst_x1 = left.saturating_add(blit_w).clamp(0, cw);
+            let dst_y1 = top.saturating_add(blit_h).clamp(0, ch);
+            let clip_w = dst_x1 - dst_x0;
+            let clip_h = dst_y1 - dst_y0;
+            if fw > 0 && fh > 0 && clip_w > 0 && clip_h > 0 {
+                let copy_rect = WICRect { X: dst_x0 - left, Y: dst_y0 - top, Width: clip_w, Height: clip_h };
+                let stride = (clip_w as u32).checked_mul(4).ok_or("GIF frame too wide")?;
+                let byte_len = (stride as usize).checked_mul(clip_h as usize).ok_or("GIF frame too large")?;
                 let mut buf = vec![0u8; byte_len];
                 unsafe {
                     let conv = factory.CreateFormatConverter().map_err(unreadable)?;
                     conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
                         .map_err(unreadable)?;
-                    conv.CopyPixels(std::ptr::null(), stride, &mut buf).map_err(unreadable)?;
+                    conv.CopyPixels(&copy_rect, stride, &mut buf).map_err(unreadable)?;
                 }
-                blend_pbgra_onto_canvas(&mut self.canvas, cw, ch, &buf, fw as usize, left, top, blit_w, blit_h);
+                blend_pbgra_onto_canvas(&mut self.canvas, cw, ch, &buf, clip_w as usize, dst_x0, dst_y0, clip_w, clip_h);
             }
 
             self.pending_disposal = match disposal {
@@ -658,5 +676,268 @@ impl Source for Image<'_> {
             let b = if alpha { self.decode_alpha(max, bg)? } else { self.decode(max, bg)? };
             Ok((b, 100))
         }
+    }
+
+    fn exif_fields(&mut self) -> Vec<(&'static str, String)> {
+        let Ok(reader) = (unsafe { self.frame.GetMetadataQueryReader() }) else {
+            return Vec::new();
+        };
+        let mut fields = Vec::with_capacity(7);
+        if let Some(make) = exif_prop(&reader, w!("/app1/ifd/{ushort=271}"), w!("/ifd/{ushort=271}")).and_then(|v| prop_string(&v)) {
+            fields.push(("相机厂商", make));
+        }
+        if let Some(model) = exif_prop(&reader, w!("/app1/ifd/{ushort=272}"), w!("/ifd/{ushort=272}")).and_then(|v| prop_string(&v)) {
+            fields.push(("相机型号", model));
+        }
+        if let Some(dt) =
+            exif_prop(&reader, w!("/app1/ifd/exif/{ushort=36867}"), w!("/ifd/exif/{ushort=36867}")).and_then(|v| prop_string(&v))
+        {
+            fields.push(("拍摄时间", format_exif_datetime(&dt)));
+        }
+        if let Some(mm) =
+            exif_prop(&reader, w!("/app1/ifd/exif/{ushort=37386}"), w!("/ifd/exif/{ushort=37386}")).and_then(|v| prop_f64(&v))
+        {
+            if let Some(s) = format_focal_length(mm) {
+                fields.push(("焦距", s));
+            }
+        }
+        if let Some(fnum) =
+            exif_prop(&reader, w!("/app1/ifd/exif/{ushort=33437}"), w!("/ifd/exif/{ushort=33437}")).and_then(|v| prop_f64(&v))
+        {
+            if let Some(s) = format_aperture(fnum) {
+                fields.push(("光圈", s));
+            }
+        }
+        if let Some(secs) =
+            exif_prop(&reader, w!("/app1/ifd/exif/{ushort=33434}"), w!("/ifd/exif/{ushort=33434}")).and_then(|v| prop_f64(&v))
+        {
+            if let Some(s) = format_shutter(secs) {
+                fields.push(("快门", s));
+            }
+        }
+        if let Some(iso) =
+            exif_prop(&reader, w!("/app1/ifd/exif/{ushort=34855}"), w!("/ifd/exif/{ushort=34855}")).and_then(|v| prop_u32(&v))
+        {
+            if iso > 0 {
+                fields.push(("ISO", format!("ISO {iso}")));
+            }
+        }
+        fields
+    }
+}
+
+fn exif_prop(reader: &IWICMetadataQueryReader, primary: PCWSTR, fallback: PCWSTR) -> Option<PROPVARIANT> {
+    for path in [primary, fallback] {
+        let mut v = PROPVARIANT::default();
+        if unsafe { reader.GetMetadataByName(path, &mut v) }.is_ok() && !v.is_empty() {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn prop_string(v: &PROPVARIANT) -> Option<String> {
+    unsafe {
+        let raw = v.as_raw();
+        let vt = raw.Anonymous.Anonymous.vt;
+        if vt == VT_LPSTR.0 {
+            let ptr = raw.Anonymous.Anonymous.Anonymous.pszVal;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 4096 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len));
+            let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if vt == VT_LPWSTR.0 {
+            let ptr = raw.Anonymous.Anonymous.Anonymous.pwszVal;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 4096 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+    }
+    let s = BSTR::try_from(v).ok()?.to_string();
+    let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Decodes an unsigned EXIF RATIONAL from a WIC `PROPVARIANT` as `(numerator, denominator)`.
+/// WIC stores EXIF RATIONAL in `VT_UI8` (low 32 bits = numerator, high 32 bits = denominator)
+/// and SRATIONAL in `VT_I8`.
+fn prop_rational(v: &PROPVARIANT) -> Option<(u32, u32)> {
+    unsafe {
+        let raw = v.as_raw();
+        let vt = raw.Anonymous.Anonymous.vt;
+        if vt == VT_UI8.0 {
+            let bits = raw.Anonymous.Anonymous.Anonymous.uhVal;
+            let num = (bits & 0xFFFF_FFFF) as u32;
+            let den = (bits >> 32) as u32;
+            return (den > 0).then_some((num, den));
+        }
+        if vt == VT_I8.0 {
+            let bits = raw.Anonymous.Anonymous.Anonymous.hVal as u64;
+            let num = (bits & 0xFFFF_FFFF) as u32 as i32;
+            let den = (bits >> 32) as u32 as i32;
+            if num >= 0 && den > 0 {
+                return Some((num as u32, den as u32));
+            }
+            if num < 0 && den < 0 {
+                return Some((num.unsigned_abs(), den.unsigned_abs()));
+            }
+            return None;
+        }
+        if vt == VT_UI2.0 {
+            return Some((raw.Anonymous.Anonymous.Anonymous.uiVal as u32, 1));
+        }
+        if vt == VT_UI4.0 {
+            return Some((raw.Anonymous.Anonymous.Anonymous.ulVal, 1));
+        }
+    }
+    None
+}
+
+fn prop_f64(v: &PROPVARIANT) -> Option<f64> {
+    if let Some((num, den)) = prop_rational(v) {
+        return (den > 0).then_some(num as f64 / den as f64);
+    }
+    unsafe {
+        let raw = v.as_raw();
+        let vt = raw.Anonymous.Anonymous.vt;
+        if vt == VT_R4.0 {
+            let f = raw.Anonymous.Anonymous.Anonymous.fltVal as f64;
+            return f.is_finite().then_some(f);
+        }
+        if vt == VT_R8.0 {
+            let f = raw.Anonymous.Anonymous.Anonymous.dblVal;
+            return f.is_finite().then_some(f);
+        }
+    }
+    None
+}
+
+fn prop_u32(v: &PROPVARIANT) -> Option<u32> {
+    unsafe {
+        let raw = v.as_raw();
+        let vt = raw.Anonymous.Anonymous.vt;
+        if vt == VT_UI2.0 {
+            return Some(raw.Anonymous.Anonymous.Anonymous.uiVal as u32);
+        }
+        if vt == VT_UI4.0 {
+            return Some(raw.Anonymous.Anonymous.Anonymous.ulVal);
+        }
+        if vt == (VT_VECTOR.0 | VT_UI2.0) {
+            let vec = raw.Anonymous.Anonymous.Anonymous.caui;
+            if vec.cElems > 0 && !vec.pElems.is_null() {
+                return Some(*vec.pElems as u32);
+            }
+        }
+        if vt == (VT_VECTOR.0 | VT_UI4.0) {
+            let vec = raw.Anonymous.Anonymous.Anonymous.caul;
+            if vec.cElems > 0 && !vec.pElems.is_null() {
+                return Some(*vec.pElems);
+            }
+        }
+    }
+    u32::try_from(v).ok().or_else(|| u16::try_from(v).ok().map(u32::from))
+}
+
+fn format_exif_datetime(raw: &str) -> String {
+    let b = raw.as_bytes();
+    if b.len() >= 10
+        && b[4] == b':'
+        && b[7] == b':'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return format!("{}-{}-{}", &raw[0..4], &raw[5..7], &raw[8..]);
+    }
+    raw.to_string()
+}
+
+fn format_focal_length(mm: f64) -> Option<String> {
+    if !mm.is_finite() || mm <= 0.0 {
+        return None;
+    }
+    if (mm - mm.round()).abs() < 0.05 {
+        Some(format!("{} mm", mm.round() as u32))
+    } else {
+        Some(format!("{mm:.1} mm"))
+    }
+}
+
+fn format_aperture(fnum: f64) -> Option<String> {
+    if !fnum.is_finite() || fnum <= 0.0 {
+        return None;
+    }
+    if (fnum - fnum.round()).abs() < 0.05 {
+        Some(format!("f/{}", fnum.round() as u32))
+    } else {
+        Some(format!("f/{fnum:.1}"))
+    }
+}
+
+fn format_shutter(secs: f64) -> Option<String> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    if secs >= 1.0 {
+        if (secs - secs.round()).abs() < 0.05 {
+            Some(format!("{} s", secs.round() as u32))
+        } else {
+            Some(format!("{secs:.1} s"))
+        }
+    } else if secs >= 0.3 {
+        Some(format!("{secs:.1} s"))
+    } else {
+        let inv = (1.0 / secs).round().max(1.0) as u64;
+        Some(format!("1/{inv} s"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exif_propvariant_decoders_and_formatters() {
+        // VT_UI8 EXIF RATIONAL: low32 = numerator, high32 = denominator.
+        let focal_pv = PROPVARIANT::from(((10u64) << 32) | 500u64);
+        assert_eq!(prop_rational(&focal_pv), Some((500, 10)));
+        assert_eq!(format_focal_length(prop_f64(&focal_pv).unwrap()).as_deref(), Some("50 mm"));
+
+        let fnum_pv = PROPVARIANT::from(((10u64) << 32) | 18u64);
+        assert_eq!(format_aperture(prop_f64(&fnum_pv).unwrap()).as_deref(), Some("f/1.8"));
+
+        let fast_shutter = PROPVARIANT::from(((250u64) << 32) | 1u64);
+        assert_eq!(format_shutter(prop_f64(&fast_shutter).unwrap()).as_deref(), Some("1/250 s"));
+
+        let slow_shutter = PROPVARIANT::from(((2u64) << 32) | 1u64);
+        assert_eq!(format_shutter(prop_f64(&slow_shutter).unwrap()).as_deref(), Some("0.5 s"));
+
+        // Zero denominator rational must return None cleanly.
+        let bad_rat = PROPVARIANT::from(100u64);
+        assert_eq!(prop_rational(&bad_rat), None);
+        assert_eq!(prop_f64(&bad_rat), None);
+
+        // ISO via VT_UI2 and VT_UI4.
+        assert_eq!(prop_u32(&PROPVARIANT::from(400u16)), Some(400));
+        assert_eq!(prop_u32(&PROPVARIANT::from(6400u32)), Some(6400));
+
+        // Strings and EXIF date normalization.
+        assert_eq!(prop_string(&PROPVARIANT::from("  SONY  ")).as_deref(), Some("SONY"));
+        assert_eq!(format_exif_datetime("2025:08:19 14:32:10"), "2025-08-19 14:32:10");
+        assert_eq!(format_exif_datetime("2025-08-19"), "2025-08-19");
     }
 }

@@ -284,6 +284,8 @@ impl MfEngine {
         });
         let topology: IMFTopology = out(|p| (mf.create_topology)(p))?;
         let (mut audio, mut video) = (false, false);
+        let (mut sample_rate_hz, mut channels, mut bitrate_bps) = (None, None, None);
+        let mut video_size = None;
         for i in 0..pd.GetStreamDescriptorCount()? {
             let mut selected = BOOL(0);
             let mut sd = None;
@@ -294,6 +296,16 @@ impl MfEngine {
             // One audio and one video stream; the rest are left out.
             let sink: IMFActivate = if major == MFMediaType_Audio && !audio && selected.as_bool() {
                 audio = true;
+                if let Ok(t) = handler.GetCurrentMediaType() {
+                    sample_rate_hz = t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).ok().filter(|&v| v > 0);
+                    channels = t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).ok().filter(|&v| v > 0);
+                    bitrate_bps = t
+                        .GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND)
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .map(|b| b.saturating_mul(8))
+                        .or_else(|| t.GetUINT32(&MF_MT_AVG_BITRATE).ok().filter(|&v| v > 0));
+                }
                 out(|p| (mf.audio_renderer)(p))?
             } else if major == MFMediaType_Video && !video && selected.as_bool() {
                 video = true;
@@ -310,6 +322,7 @@ impl MfEngine {
                 rgb.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
                 rgb.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
                 if let Some((w, h)) = native.as_ref().and_then(|t| display_size(t)) {
+                    video_size = Some((w, h));
                     rgb.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
                     rgb.SetUINT32(&MF_MT_DEFAULT_STRIDE, (w * 4) as u32)?;
                     shared.state.lock().unwrap().shape = Some(Shape { width: w, height: h, stride: w * 4 });
@@ -362,7 +375,14 @@ impl MfEngine {
             let _ = tx.send(());
         });
 
-        let info = MediaInfo { duration, ..tags(mf, source) };
+        let info = MediaInfo {
+            duration,
+            sample_rate_hz,
+            channels,
+            bitrate_bps,
+            video_size,
+            ..tags(mf, source)
+        };
         let rate: Option<IMFRateControl> = service(mf, &session, &MF_RATE_CONTROL_SERVICE).ok();
         let rate_support: Option<IMFRateSupport> = service(mf, &session, &MF_RATE_CONTROL_SERVICE).ok();
         // Speed 0 shows one frame and holds it: how a paused video shows where it is.
@@ -482,7 +502,13 @@ unsafe fn tags(mf: &Mf, source: &IMFMediaSource) -> MediaInfo {
         let s = s.trim();
         (!s.is_empty()).then(|| s.to_string())
     };
-    MediaInfo { duration: None, title: get(&PKEY_TITLE), artist: get(&PKEY_MUSIC_ARTIST), album: get(&PKEY_MUSIC_ALBUM) }
+    MediaInfo {
+        duration: None,
+        title: get(&PKEY_TITLE),
+        artist: get(&PKEY_MUSIC_ARTIST),
+        album: get(&PKEY_MUSIC_ALBUM),
+        ..MediaInfo::default()
+    }
 }
 
 impl Engine for MfEngine {

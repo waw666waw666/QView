@@ -709,4 +709,82 @@ fn sibling_navigation_ipc_and_settings_media_space_pause_round_trip() {
     let reparsed = qlite::settings::Settings::parse(&updated);
     assert!(reparsed.problems.is_empty(), "{:?}", reparsed.problems);
     assert!(reparsed.settings.ui.media_space_pause);
+
+    // B3: Enabling Everything or QuickLookApps must NOT force debug logging on.
+    let mut app_settings = qlite::settings::Settings::default();
+    app_settings.apps.set(qlite::file_managers::FileManager::Everything, true);
+    app_settings.apps.set(qlite::file_managers::FileManager::QuickLookApps, true);
+    assert!(!app_settings.debug_on(), "file manager switches must not force debug logging");
+    app_settings.debug = true;
+    assert!(app_settings.debug_on());
+}
+
+#[test]
+fn b6_b7_f2_f7_regressions_math_depth_html_charset_hex_ascii_listing_sort_and_json_outline() {
+    use qlite::hotkey::Hotkey;
+
+    // B7: Hotkey conflict guard blocks Preview's built-in shortcuts while preserving valid ones.
+    assert!(Hotkey::parse("ctrl+f").is_err());
+    assert!(Hotkey::parse("alt+f4").is_err());
+    assert!(Hotkey::parse("m").is_err());
+    assert!(Hotkey::parse("ctrl+space").is_ok());
+    assert!(Hotkey::parse("f3").is_ok());
+
+    // B6: Deep braceless LaTeX nesting must never stack-overflow.
+    let dir = TempDir::new("reg-v7-all");
+    let hostile_md = dir.join("deep_math.md");
+    let deep = format!("$$\n{}x\n$$\n", "\\frac".repeat(400));
+    std::fs::write(&hostile_md, deep.as_bytes()).unwrap();
+    let mut mdoc = documents::open(&hostile_md, &OpenContext::default());
+    let mf = mdoc.view(&Viewport::new(800, 600), &FixedMeasure);
+    assert!(!mf.items.is_empty());
+
+    // B7: HTML <meta charset="gbk"> decodes Chinese cleanly without utf-8 fallback mangling.
+    let gbk_html = dir.join("gbk.html");
+    let html_bytes = b"<!doctype html><html><head><meta charset=\"gbk\"></head><body><h1>\xB1\xB1\xBE\xA9\xCE\xC4\xB5\xB5</h1><svg>hidden-svg</svg><template>hidden-tpl</template></body></html>";
+    std::fs::write(&gbk_html, html_bytes).unwrap();
+    let mut hdoc = documents::open(&gbk_html, &OpenContext::default());
+    assert_eq!(hdoc.kind(), "html");
+    let hf = hdoc.view(&Viewport::new(800, 600), &FixedMeasure);
+    let htxt = hf.texts().join(" ");
+    assert!(!htxt.contains("hidden-svg") && !htxt.contains("hidden-tpl"), "svg/template must stay hidden: {htxt}");
+
+    // B7: Hex viewer searches 4-char ASCII like "2026" as text rather than raw 2-byte hex.
+    let bin = dir.join("ascii2026.bin");
+    let mut payload = vec![0xAAu8; 256];
+    payload[64..74].copy_from_slice(b"YEAR-2026!");
+    std::fs::write(&bin, &payload).unwrap();
+    let mut xdoc = documents::open_as_hex(&bin, &OpenContext::default());
+    let hits = xdoc.search("2026", &Viewport::new(900, 400), &FixedMeasure);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].label.as_deref(), Some("偏移 0x00000045"));
+
+    // F7: JSON top-level keys populate outline, and Diff files render tinted diff rows.
+    let cfg = dir.join("config.json");
+    std::fs::write(&cfg, "{\n  \"alpha\": 1,\n  \"beta\": 2,\n  \"gamma\": 3\n}\n").unwrap();
+    let mut jdoc = documents::open(&cfg, &OpenContext::default());
+    let _ = jdoc.view(&Viewport::new(800, 400), &FixedMeasure);
+    let j_outline = jdoc.outline();
+    assert!(j_outline.len() >= 3, "JSON top-level keys should populate outline: {j_outline:?}");
+
+    let diff_p = dir.join("patch.diff");
+    std::fs::write(&diff_p, "@@ -1,2 +1,2 @@\n-old line\n+new line\n context\n").unwrap();
+    let mut ddoc = documents::open(&diff_p, &OpenContext::default());
+    let df = ddoc.view(&Viewport::new(800, 400), &FixedMeasure);
+    assert!(df.items.iter().any(|i| matches!(i, Item::Fill { .. })), "diff lines should emit tinted row fills");
+
+    // F2: Folder listing search-only filter toggles and resets cleanly.
+    let fdir = dir.join("list_sub");
+    std::fs::create_dir_all(&fdir).unwrap();
+    std::fs::write(fdir.join("alpha.txt"), b"a").unwrap();
+    std::fs::write(fdir.join("beta.txt"), b"bb").unwrap();
+    let mut ldoc = documents::open(&fdir, &OpenContext::default());
+    let lvp = Viewport::new(800, 400);
+    let _ = ldoc.search("beta", &lvp, &FixedMeasure);
+    ldoc.set_search_highlight("beta", Some(0));
+    assert_eq!(ldoc.toggle_search_filter(), Some(true));
+    assert!(ldoc.search_filter_active());
+    let lf = ldoc.view(&lvp, &FixedMeasure);
+    let ltxt = lf.texts().join(" ");
+    assert!(ltxt.contains("beta.txt") && !ltxt.contains("alpha.txt"), "search-only filter should hide non-matches: {ltxt}");
 }

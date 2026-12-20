@@ -33,7 +33,7 @@ use qlite::{
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{BOOL, COLORREF, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE},
             Gdi::{
@@ -46,6 +46,7 @@ use windows::{
         System::{
             ApplicationInstallationAndServicing::{ActivateActCtx, CreateActCtxW, ACTCTXW},
             LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+            Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ},
         },
         UI::{
             Controls::{INITCOMMONCONTROLSEX, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES},
@@ -313,15 +314,118 @@ const TYPE_GROUPS: &[TypeGroup] = &[
     TypeGroup { title: "电子书与笔记", hint: ".epub .ipynb", keys: &["epub", "ipynb"] },
     TypeGroup {
         title: "开发与系统卡片",
-        hint: ".db .eml .exe .ttf",
-        keys: &["sqlite", "mail", "font", "program", "certificate", "ics", "vcf", "torrent"],
+        hint: ".db .eml .exe .其他",
+        keys: &["sqlite", "mail", "font", "program", "certificate", "ics", "vcf", "torrent", "other"],
     },
 ];
 
-fn type_group_on(types: TypeSet, idx: usize) -> bool {
-    TYPE_GROUPS
-        .get(idx)
-        .is_some_and(|g| g.keys.iter().any(|&k| types.is_on(k)))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupState {
+    AllOn,
+    Partial,
+    AllOff,
+}
+
+fn type_group_state(types: TypeSet, idx: usize) -> GroupState {
+    let Some(g) = TYPE_GROUPS.get(idx) else {
+        return GroupState::AllOff;
+    };
+    let on_count = g.keys.iter().filter(|&&k| types.is_on(k)).count();
+    if on_count == g.keys.len() {
+        GroupState::AllOn
+    } else if on_count == 0 {
+        GroupState::AllOff
+    } else {
+        GroupState::Partial
+    }
+}
+
+const THIRD_PARTY_MANAGERS: [(FileManager, &str, &str); 4] = [
+    (FileManager::Everything, "everything", "Everything"),
+    (FileManager::QuickLookApps, "quicklook_apps", "Files / DOpus / TC (QuickLook 管道)"),
+    (FileManager::FilePilot, "filepilot", "File Pilot"),
+    (FileManager::OneCommander, "onecommander", "One Commander"),
+];
+
+const THIRD_PARTY_CHIP_WIDTHS: [f32; 4] = [132.0, 282.0, 128.0, 160.0];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OfficeAvailability {
+    word: bool,
+    powerpoint: bool,
+}
+
+impl OfficeAvailability {
+    fn badge(self) -> (&'static str, bool) {
+        match (self.word, self.powerpoint) {
+            (true, true) => ("Word + PPT 已就绪", true),
+            (true, false) => ("Word 已就绪", true),
+            (false, true) => ("PowerPoint 已就绪", true),
+            (false, false) => ("未检测到 Office（仅用原生极速渲染）", false),
+        }
+    }
+}
+
+fn hkcr_key_exists(subkey: PCWSTR) -> bool {
+    let mut hkey = HKEY::default();
+    let ok = unsafe { RegOpenKeyExW(HKEY_CLASSES_ROOT, subkey, 0, KEY_READ, &mut hkey) == ERROR_SUCCESS };
+    if ok {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    ok
+}
+
+fn detect_office_availability() -> OfficeAvailability {
+    OfficeAvailability {
+        word: hkcr_key_exists(w!("Word.Application\\CLSID")),
+        powerpoint: hkcr_key_exists(w!("PowerPoint.Application\\CLSID")),
+    }
+}
+
+fn key_locked(locked: &[(&str, &str)], section: &str, key: &str) -> bool {
+    locked.iter().any(|&(s, k)| s == section && k == key)
+}
+
+fn ui_is_dirty(draft: &UiSettings, committed: &UiSettings, locked: &[(&str, &str)]) -> bool {
+    (!key_locked(locked, "ui", "scheme") && draft.scheme != committed.scheme)
+        || (!key_locked(locked, "ui", "accent") && draft.accent != committed.accent)
+        || (!key_locked(locked, "ui", "toolbar_pos") && draft.toolbar_pos != committed.toolbar_pos)
+        || (!key_locked(locked, "ui", "toc_side") && draft.toc_side != committed.toc_side)
+        || (!key_locked(locked, "ui", "settings_pos") && draft.settings_pos != committed.settings_pos)
+        || (!key_locked(locked, "ui", "win_size") && draft.win_size != committed.win_size)
+        || (!key_locked(locked, "ui", "custom_width") && draft.custom_width != committed.custom_width)
+        || (!key_locked(locked, "ui", "custom_height") && draft.custom_height != committed.custom_height)
+        || (!key_locked(locked, "ui", "remember_window_size")
+            && draft.remember_window_size != committed.remember_window_size)
+        || (!key_locked(locked, "ui", "show_labels") && draft.show_labels != committed.show_labels)
+        || (!key_locked(locked, "ui", "img_auto_hide_bar")
+            && draft.img_auto_hide_bar != committed.img_auto_hide_bar)
+        || (!key_locked(locked, "ui", "toc_visible") && draft.toc_visible != committed.toc_visible)
+        || (!key_locked(locked, "ui", "toc_width") && draft.toc_width != committed.toc_width)
+        || (!key_locked(locked, "ui", "md_filter_ai") && draft.md_filter_ai != committed.md_filter_ai)
+        || (!key_locked(locked, "ui", "docx_exact_mode") && draft.docx_exact_mode != committed.docx_exact_mode)
+        || (!key_locked(locked, "ui", "media_space_pause")
+            && draft.media_space_pause != committed.media_space_pause)
+        || (!key_locked(locked, "ui", "toolbar_outer") && draft.toolbar_outer != committed.toolbar_outer)
+        || (!key_locked(locked, "ui", "toolbar_overflow")
+            && draft.toolbar_overflow != committed.toolbar_overflow)
+}
+
+fn settings_is_dirty(draft: &Settings, committed: &Settings, locked: &[(&str, &str)]) -> bool {
+    let types_dirty = SWITCHES.iter().any(|sw| {
+        !key_locked(locked, "types", sw.name) && draft.types.is_on(sw.name) != committed.types.is_on(sw.name)
+    });
+    let apps_dirty = THIRD_PARTY_MANAGERS.iter().any(|&(fm, key, _)| {
+        !key_locked(locked, "apps", key) && draft.apps.on(fm) != committed.apps.on(fm)
+    });
+    ui_is_dirty(&draft.ui, &committed.ui, locked)
+        || (!key_locked(locked, "view", "theme") && draft.theme != committed.theme)
+        || (!key_locked(locked, "media", "autoplay") && draft.autoplay != committed.autoplay)
+        || (!key_locked(locked, "keys", "preview") && draft.preview_key != committed.preview_key)
+        || types_dirty
+        || apps_dirty
 }
 
 fn compact_hotkey_label(hk: Hotkey) -> String {
@@ -420,6 +524,7 @@ enum HoverTarget {
     HeightInc,
     RememberWinSize,
     PreviewRow(usize),
+    FileManagerChip(usize),
     OpenConfigFile,
     ClearWordCache,
     HotkeyPreset(usize),
@@ -595,6 +700,7 @@ struct Customizer {
     geom: LayoutGeom,
     toast: Option<Toast>,
     word_cache: WordCacheStats,
+    office: OfficeAvailability,
     confirm_close: bool,
     editing: Option<(EditingField, String)>,
     editing_select_all: bool,
@@ -603,6 +709,7 @@ struct Customizer {
     capturing_hotkey: bool,
     hotkey_error: Option<String>,
     suppress_next_syschar: bool,
+    suppress_next_syskeyup: bool,
     timer_on: bool,
     tracking_mouse: bool,
 }
@@ -616,29 +723,103 @@ impl Customizer {
         UiColors::for_scheme(self.draft.ui.scheme, self.draft.ui.accent)
     }
 
+    fn is_locked(&self, section: &str, key: &str) -> bool {
+        key_locked(&self.locked, section, key)
+    }
+
+    fn type_group_all_locked(&self, idx: usize) -> bool {
+        TYPE_GROUPS
+            .get(idx)
+            .is_some_and(|g| g.keys.iter().all(|&k| self.is_locked("types", k)))
+    }
+
+    fn type_group_any_locked(&self, idx: usize) -> bool {
+        TYPE_GROUPS
+            .get(idx)
+            .is_some_and(|g| g.keys.iter().any(|&k| self.is_locked("types", k)))
+    }
+
+    fn has_any_unlocked_off_type(&self) -> bool {
+        TYPE_GROUPS.iter().any(|g| {
+            g.keys
+                .iter()
+                .any(|&k| !self.is_locked("types", k) && !self.draft.types.is_on(k))
+        })
+    }
+
+    fn all_type_groups_on(&self) -> bool {
+        (0..TYPE_GROUPS.len()).all(|i| type_group_state(self.draft.types, i) == GroupState::AllOn)
+    }
+
+    fn can_enable_all_types(&self) -> bool {
+        !self.all_type_groups_on() && self.has_any_unlocked_off_type()
+    }
+
+    fn preview_row_locked(&self, idx: usize) -> bool {
+        match idx {
+            0 => self.is_locked("ui", "docx_exact_mode"),
+            1 => self.is_locked("ui", "toc_visible"),
+            2 => self.is_locked("ui", "md_filter_ai"),
+            3 => self.is_locked("ui", "img_auto_hide_bar"),
+            4 => self.is_locked("media", "autoplay"),
+            _ => false,
+        }
+    }
+
+    fn is_target_locked(&self, target: HoverTarget) -> bool {
+        match target {
+            HoverTarget::ToggleLabels => self.is_locked("ui", "show_labels"),
+            HoverTarget::DockPreset(_) | HoverTarget::ToolbarGrip => self.is_locked("ui", "toolbar_pos"),
+            HoverTarget::TocGrip => self.is_locked("ui", "toc_side"),
+            HoverTarget::SettingsGear => self.is_locked("ui", "settings_pos"),
+            HoverTarget::Button(..) => {
+                self.is_locked("ui", "toolbar_outer") || self.is_locked("ui", "toolbar_overflow")
+            }
+            HoverTarget::SchemeCard(_) => self.is_locked("ui", "scheme"),
+            HoverTarget::AccentChip(_) => self.is_locked("ui", "accent"),
+            HoverTarget::WinSizeSeg(_) => self.is_locked("ui", "win_size"),
+            HoverTarget::WidthSlider
+            | HoverTarget::WidthDec
+            | HoverTarget::WidthPill
+            | HoverTarget::WidthInc => self.is_locked("ui", "win_size") || self.is_locked("ui", "custom_width"),
+            HoverTarget::HeightSlider
+            | HoverTarget::HeightDec
+            | HoverTarget::HeightPill
+            | HoverTarget::HeightInc => self.is_locked("ui", "win_size") || self.is_locked("ui", "custom_height"),
+            HoverTarget::RememberWinSize => self.is_locked("ui", "remember_window_size"),
+            HoverTarget::PreviewRow(idx) => self.preview_row_locked(idx),
+            HoverTarget::FileManagerChip(idx) => THIRD_PARTY_MANAGERS
+                .get(idx)
+                .is_some_and(|&(_, key, _)| self.is_locked("apps", key)),
+            HoverTarget::HotkeyPreset(_) | HoverTarget::HotkeyCapture => self.is_locked("keys", "preview"),
+            HoverTarget::MediaSpacePause => self.is_locked("ui", "media_space_pause"),
+            HoverTarget::TypeGroup(idx) => self.type_group_all_locked(idx),
+            _ => false,
+        }
+    }
+
     fn editing_has_change(&self) -> bool {
         let Some((field, buf)) = &self.editing else { return false };
         let Ok(val) = buf.parse::<i32>() else { return false };
         let (cur_w, cur_h) = self.committed.ui.effective_dimensions();
         match field {
-            EditingField::Width => val.clamp(WIN_W_MIN, WIN_W_MAX) != cur_w,
-            EditingField::Height => val.clamp(WIN_H_MIN, WIN_H_MAX) != cur_h,
+            EditingField::Width => {
+                !self.is_locked("ui", "win_size")
+                    && !self.is_locked("ui", "custom_width")
+                    && val.clamp(WIN_W_MIN, WIN_W_MAX) != cur_w
+            }
+            EditingField::Height => {
+                !self.is_locked("ui", "win_size")
+                    && !self.is_locked("ui", "custom_height")
+                    && val.clamp(WIN_H_MIN, WIN_H_MAX) != cur_h
+            }
         }
     }
 
     fn is_dirty(&self) -> bool {
-        self.draft.ui != self.committed.ui
-            || self.draft.theme != self.committed.theme
-            || self.draft.autoplay != self.committed.autoplay
-            || self.draft.preview_key != self.committed.preview_key
-            || self.draft.types != self.committed.types
-            || self.draft.apps.on(FileManager::Everything) != self.committed.apps.on(FileManager::Everything)
+        settings_is_dirty(&self.draft, &self.committed, &self.locked)
             || self.autostart_draft != self.autostart_committed
             || self.editing_has_change()
-    }
-
-    fn all_type_groups_on(&self) -> bool {
-        (0..TYPE_GROUPS.len()).all(|i| type_group_on(self.draft.types, i))
     }
 
     fn cancel_hotkey_capture(&mut self) {
@@ -666,6 +847,13 @@ impl Customizer {
     }
 
     fn start_editing(&mut self, field: EditingField) {
+        let locked = match field {
+            EditingField::Width => self.is_locked("ui", "win_size") || self.is_locked("ui", "custom_width"),
+            EditingField::Height => self.is_locked("ui", "win_size") || self.is_locked("ui", "custom_height"),
+        };
+        if locked {
+            return;
+        }
         if let Some(active) = self.editing.as_ref().map(|(f, _)| *f) {
             if active == field {
                 self.editing_select_all = false;
@@ -753,6 +941,7 @@ impl Customizer {
             }
             if mods.alt {
                 self.suppress_next_syschar = true;
+                self.suppress_next_syskeyup = true;
             }
             match Hotkey::from_press(vk, mods) {
                 Ok(hk) => {
@@ -944,8 +1133,13 @@ impl Customizer {
     }
 
     fn apply_scheme_live(&mut self, scheme: Scheme) {
+        if self.is_locked("ui", "scheme") {
+            return;
+        }
         self.draft.ui.scheme = scheme;
-        self.draft.theme = if scheme.is_dark() { Choice::Dark } else { Choice::Light };
+        if !self.is_locked("view", "theme") {
+            self.draft.theme = if scheme.is_dark() { Choice::Dark } else { Choice::Light };
+        }
         theme::title_bar(self.hwnd, scheme.is_dark());
         self.invalidate();
     }
@@ -982,14 +1176,84 @@ impl Customizer {
         self.cancel_editing();
         self.cancel_hotkey_capture();
         self.hotkey_error = None;
-        self.draft.ui = UiSettings::default();
-        normalize_toolbar(&mut self.draft.ui);
-        self.draft.theme = Choice::Light;
-        self.draft.autoplay = true;
-        self.draft.preview_key = Hotkey::default();
-        self.draft.types = TypeSet::default();
-        self.draft.apps.set(FileManager::Everything, false);
-        theme::title_bar(self.hwnd, false);
+        let def_ui = UiSettings::default();
+        if !self.is_locked("ui", "scheme") {
+            self.draft.ui.scheme = def_ui.scheme;
+        }
+        if !self.is_locked("ui", "accent") {
+            self.draft.ui.accent = def_ui.accent;
+        }
+        if !self.is_locked("ui", "toolbar_pos") {
+            self.draft.ui.toolbar_pos = def_ui.toolbar_pos;
+        }
+        if !self.is_locked("ui", "toc_side") {
+            self.draft.ui.toc_side = def_ui.toc_side;
+        }
+        if !self.is_locked("ui", "settings_pos") {
+            self.draft.ui.settings_pos = def_ui.settings_pos;
+        }
+        if !self.is_locked("ui", "win_size") {
+            self.draft.ui.win_size = def_ui.win_size;
+        }
+        if !self.is_locked("ui", "custom_width") {
+            self.draft.ui.custom_width = def_ui.custom_width;
+        }
+        if !self.is_locked("ui", "custom_height") {
+            self.draft.ui.custom_height = def_ui.custom_height;
+        }
+        if !self.is_locked("ui", "remember_window_size") {
+            self.draft.ui.remember_window_size = def_ui.remember_window_size;
+        }
+        if !self.is_locked("ui", "show_labels") {
+            self.draft.ui.show_labels = def_ui.show_labels;
+        }
+        if !self.is_locked("ui", "img_auto_hide_bar") {
+            self.draft.ui.img_auto_hide_bar = def_ui.img_auto_hide_bar;
+        }
+        if !self.is_locked("ui", "toc_visible") {
+            self.draft.ui.toc_visible = def_ui.toc_visible;
+        }
+        if !self.is_locked("ui", "toc_width") {
+            self.draft.ui.toc_width = def_ui.toc_width;
+        }
+        if !self.is_locked("ui", "md_filter_ai") {
+            self.draft.ui.md_filter_ai = def_ui.md_filter_ai;
+        }
+        if !self.is_locked("ui", "docx_exact_mode") {
+            self.draft.ui.docx_exact_mode = def_ui.docx_exact_mode;
+        }
+        if !self.is_locked("ui", "media_space_pause") {
+            self.draft.ui.media_space_pause = def_ui.media_space_pause;
+        }
+        if !self.is_locked("ui", "toolbar_outer") && !self.is_locked("ui", "toolbar_overflow") {
+            self.draft.ui.toolbar_outer = def_ui.toolbar_outer;
+            self.draft.ui.toolbar_overflow = def_ui.toolbar_overflow;
+            normalize_toolbar(&mut self.draft.ui);
+        }
+        if !self.is_locked("view", "theme") {
+            self.draft.theme = if self.draft.ui.scheme.is_dark() {
+                Choice::Dark
+            } else {
+                Choice::Light
+            };
+        }
+        if !self.is_locked("media", "autoplay") {
+            self.draft.autoplay = true;
+        }
+        if !self.is_locked("keys", "preview") {
+            self.draft.preview_key = Hotkey::default();
+        }
+        for sw in SWITCHES {
+            if !self.is_locked("types", sw.name) {
+                self.draft.types.set(sw.name, true);
+            }
+        }
+        for &(fm, key, _) in &THIRD_PARTY_MANAGERS {
+            if !self.is_locked("apps", key) {
+                self.draft.apps.set(fm, false);
+            }
+        }
+        theme::title_bar(self.hwnd, self.draft.ui.scheme.is_dark());
         self.relayout(true);
         self.show_toast("已恢复推荐默认配置（点击右下角「保存并生效」后应用）");
         self.invalidate();
@@ -1000,12 +1264,14 @@ impl Customizer {
     fn prepare_save(&mut self, close_after: bool) -> WinAction {
         self.commit_editing();
         self.cancel_hotkey_capture();
-        normalize_toolbar(&mut self.draft.ui);
+        if !self.is_locked("ui", "toolbar_outer") && !self.is_locked("ui", "toolbar_overflow") {
+            normalize_toolbar(&mut self.draft.ui);
+        }
         self.draft.ui.custom_width = self.draft.ui.custom_width.clamp(WIN_W_MIN, WIN_W_MAX);
         self.draft.ui.custom_height = self.draft.ui.custom_height.clamp(WIN_H_MIN, WIN_H_MAX);
 
-        let scheme_changed = self.draft.ui.scheme != self.committed.ui.scheme;
-        if scheme_changed {
+        let scheme_changed = !self.is_locked("ui", "scheme") && self.draft.ui.scheme != self.committed.ui.scheme;
+        if scheme_changed && !self.is_locked("view", "theme") {
             self.draft.theme = if self.draft.ui.scheme.is_dark() {
                 Choice::Dark
             } else {
@@ -1013,15 +1279,19 @@ impl Customizer {
             };
         }
 
-        let size_changed = self.draft.ui.win_size != self.committed.ui.win_size
-            || self.draft.ui.custom_width != self.committed.ui.custom_width
-            || self.draft.ui.custom_height != self.committed.ui.custom_height;
+        let size_changed = (!self.is_locked("ui", "win_size")
+            && self.draft.ui.win_size != self.committed.ui.win_size)
+            || (!self.is_locked("ui", "custom_width")
+                && self.draft.ui.custom_width != self.committed.ui.custom_width)
+            || (!self.is_locked("ui", "custom_height")
+                && self.draft.ui.custom_height != self.committed.ui.custom_height);
 
         let mut edits = Vec::new();
-        if self.draft.ui != self.committed.ui {
+        if ui_is_dirty(&self.draft.ui, &self.committed.ui, &self.locked) {
             edits.extend(settings::ui_edits(&self.draft.ui));
         }
-        if self.draft.ui.media_space_pause != self.committed.ui.media_space_pause
+        if !self.is_locked("ui", "media_space_pause")
+            && self.draft.ui.media_space_pause != self.committed.ui.media_space_pause
             && !edits
                 .iter()
                 .any(|e| matches!(e, Edit::Set { section: "ui", key: "media_space_pause", .. }))
@@ -1032,7 +1302,7 @@ impl Customizer {
                 value: self.draft.ui.media_space_pause.to_string(),
             });
         }
-        if scheme_changed || self.draft.theme != self.committed.theme {
+        if !self.is_locked("view", "theme") && (scheme_changed || self.draft.theme != self.committed.theme) {
             edits.push(Edit::Set {
                 section: "view",
                 key: "theme",
@@ -1044,7 +1314,7 @@ impl Customizer {
         if size_changed {
             edits.push(Edit::ForgetWindow);
         }
-        if self.draft.preview_key != self.committed.preview_key {
+        if !self.is_locked("keys", "preview") && self.draft.preview_key != self.committed.preview_key {
             edits.push(Edit::Set {
                 section: "keys",
                 key: "preview",
@@ -1053,7 +1323,7 @@ impl Customizer {
         }
         for sw in SWITCHES {
             let now = self.draft.types.is_on(sw.name);
-            if now != self.committed.types.is_on(sw.name) {
+            if !self.is_locked("types", sw.name) && now != self.committed.types.is_on(sw.name) {
                 edits.push(Edit::Set {
                     section: "types",
                     key: sw.name,
@@ -1061,14 +1331,17 @@ impl Customizer {
                 });
             }
         }
-        if self.draft.apps.on(FileManager::Everything) != self.committed.apps.on(FileManager::Everything) {
-            edits.push(Edit::Set {
-                section: "apps",
-                key: "everything",
-                value: self.draft.apps.on(FileManager::Everything).to_string(),
-            });
+        for &(fm, key, _) in &THIRD_PARTY_MANAGERS {
+            let now = self.draft.apps.on(fm);
+            if !self.is_locked("apps", key) && now != self.committed.apps.on(fm) {
+                edits.push(Edit::Set {
+                    section: "apps",
+                    key,
+                    value: now.to_string(),
+                });
+            }
         }
-        if self.draft.autoplay != self.committed.autoplay {
+        if !self.is_locked("media", "autoplay") && self.draft.autoplay != self.committed.autoplay {
             edits.push(Edit::Set {
                 section: "media",
                 key: "autoplay",
@@ -1235,16 +1508,36 @@ fn slider_value_from_x(x: f32, track: RectF, min: i32, max: i32, step: i32) -> i
     (min + steps * step).clamp(min, max)
 }
 
+fn tab3_card1_rect() -> RectF {
+    RectF::new(190.0, 92.0, 768.0, 332.0)
+}
+
 fn tab3_row_rect(idx: usize) -> RectF {
-    RectF::new(190.0, 92.0 + idx as f32 * 58.0, 768.0, 58.0)
+    RectF::new(190.0, 96.0 + idx as f32 * 54.0, 768.0, 54.0)
+}
+
+fn tab3_fm_card_rect() -> RectF {
+    RectF::new(190.0, 434.0, 768.0, 82.0)
+}
+
+fn tab3_fm_chip_rect(idx: usize) -> RectF {
+    let mut x = 208.0;
+    for &w in THIRD_PARTY_CHIP_WIDTHS.iter().take(idx) {
+        x += w + 10.0;
+    }
+    RectF::new(x, 470.0, THIRD_PARTY_CHIP_WIDTHS[idx], 34.0)
+}
+
+fn tab3_mgmt_card_rect() -> RectF {
+    RectF::new(190.0, 526.0, 768.0, 88.0)
 }
 
 fn tab3_open_file_btn_rect() -> RectF {
-    RectF::new(958.0 - 122.0, 520.5, 106.0, 30.0)
+    RectF::new(958.0 - 122.0, 534.0, 106.0, 28.0)
 }
 
 fn tab3_clear_cache_btn_rect() -> RectF {
-    RectF::new(958.0 - 122.0, 571.5, 106.0, 30.0)
+    RectF::new(958.0 - 122.0, 578.0, 106.0, 28.0)
 }
 
 fn tab4_card1_rect() -> RectF {
@@ -1620,6 +1913,7 @@ fn draw_step_btn(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_slider(
     frame: &mut Frame,
     track: RectF,
@@ -1629,11 +1923,22 @@ fn draw_slider(
     max: i32,
     hot: bool,
     dragging: bool,
+    disabled: bool,
     ui: &UiColors,
 ) {
     let cy = track.cy();
     let thumb_x = slider_thumb_x(val, track, min, max);
-    draw_rbox(frame, track, scale, track.h * 0.5, Some(ui.border_strong), None);
+    let track_bg = if disabled {
+        mix(ui.surface, ui.border_strong, 0.45)
+    } else {
+        ui.border_strong
+    };
+    let fill_col = if disabled {
+        mix(ui.surface, ui.accent, 0.35)
+    } else {
+        ui.accent
+    };
+    draw_rbox(frame, track, scale, track.h * 0.5, Some(track_bg), None);
     let filled_w = thumb_x - track.x;
     if filled_w >= 2.0 {
         draw_rbox(
@@ -1641,23 +1946,24 @@ fn draw_slider(
             RectF::new(track.x, track.y, filled_w, track.h),
             scale,
             track.h * 0.5,
-            Some(ui.accent),
+            Some(fill_col),
             None,
         );
     }
-    if hot || dragging {
+    if !disabled && (hot || dragging) {
         let halo_r = if dragging { 11.5 } else { 10.0 };
         let halo_col = mix(ui.bar_bg, ui.accent, if dragging { 0.22 } else { 0.14 });
         draw_circle(frame, thumb_x, cy, halo_r, scale, halo_col);
     }
-    let r = if dragging { 7.5 } else { 7.0 };
+    let r = if !disabled && dragging { 7.5 } else { 7.0 };
+    let thumb_bg = if disabled { ui.surface } else { ui.win_bg };
     draw_rbox(
         frame,
         RectF::new(thumb_x - r, cy - r, r * 2.0, r * 2.0),
         scale,
         r,
-        Some(ui.win_bg),
-        Some((ui.accent, 2.2, Dash::Solid)),
+        Some(thumb_bg),
+        Some((fill_col, 2.2, Dash::Solid)),
     );
 }
 
@@ -1679,20 +1985,82 @@ fn draw_circle(frame: &mut Frame, cx: f32, cy: f32, radius: f32, scale: f32, fil
     draw_rbox(frame, r, scale, radius, Some(fill), None);
 }
 
-fn draw_toggle(frame: &mut Frame, r: RectF, scale: f32, on: bool, ui: &UiColors) {
-    let track_fill = if on { ui.accent } else { ui.border_strong };
-    draw_rbox(frame, r, scale, r.h * 0.5, Some(track_fill), None);
+fn draw_toggle_state(
+    frame: &mut Frame,
+    r: RectF,
+    scale: f32,
+    state: GroupState,
+    locked: bool,
+    ui: &UiColors,
+) {
+    let off_track = if locked {
+        mix(ui.surface, ui.border_strong, 0.45)
+    } else {
+        ui.border_strong
+    };
+    let on_track = if locked {
+        mix(ui.surface, ui.accent, 0.35)
+    } else {
+        ui.accent
+    };
+    match state {
+        GroupState::AllOn => {
+            draw_rbox(frame, r, scale, r.h * 0.5, Some(on_track), None);
+        }
+        GroupState::AllOff => {
+            draw_rbox(frame, r, scale, r.h * 0.5, Some(off_track), None);
+        }
+        GroupState::Partial => {
+            draw_rbox(frame, r, scale, r.h * 0.5, Some(off_track), None);
+            let half_w = (r.w * 0.56).max(r.h);
+            draw_rbox(
+                frame,
+                RectF::new(r.x, r.y, half_w, r.h),
+                scale,
+                r.h * 0.5,
+                Some(on_track),
+                None,
+            );
+        }
+    }
     let knob_d = r.h - 4.0;
-    let knob_x = if on { r.right() - knob_d - 2.0 } else { r.x + 2.0 };
-    let knob_color = if on { ui.accent_fg } else { Color::WHITE };
+    let knob_x = match state {
+        GroupState::AllOn => r.right() - knob_d - 2.0,
+        GroupState::Partial => r.cx() - knob_d * 0.5,
+        GroupState::AllOff => r.x + 2.0,
+    };
+    let knob_color = if locked {
+        mix(ui.win_bg, ui.border_strong, 0.38)
+    } else if state == GroupState::AllOff {
+        Color::WHITE
+    } else {
+        ui.accent_fg
+    };
+    let knob_border = if state == GroupState::Partial {
+        Some((on_track, 1.1, Dash::Solid))
+    } else {
+        None
+    };
     draw_rbox(
         frame,
         RectF::new(knob_x, r.y + 2.0, knob_d, knob_d),
         scale,
         knob_d * 0.5,
         Some(knob_color),
-        None,
+        knob_border,
     );
+}
+
+fn draw_lock_badge(frame: &mut Frame, r: RectF, scale: f32, text: &str, ui: &UiColors) {
+    draw_rbox(
+        frame,
+        r,
+        scale,
+        r.h * 0.5,
+        Some(ui.surface),
+        Some((ui.border_strong, 1.0, Dash::Solid)),
+    );
+    draw_text(frame, r, scale, text, 9.6, ui.text_muted, false, Align::Center);
 }
 
 fn draw_mini_dock_icon(frame: &mut Frame, r: RectF, scale: f32, pos: ToolbarPos, active: bool, ui: &UiColors) {
@@ -2115,18 +2483,39 @@ impl Customizer {
     }
 
     fn paint_tab_layout(&self, frame: &mut Frame, ui: &UiColors, sc: f32, now: Instant) {
+        let labels_locked = self.is_locked("ui", "show_labels");
+        let dock_locked = self.is_locked("ui", "toolbar_pos");
+        let toc_locked = self.is_locked("ui", "toc_side");
+        let gear_locked = self.is_locked("ui", "settings_pos");
+        let btns_locked = self.is_locked("ui", "toolbar_outer") || self.is_locked("ui", "toolbar_overflow");
+        let any_layout_locked = labels_locked || dock_locked || toc_locked || gear_locked || btns_locked;
+
         // Header row (y: 54..84, aligned with Tab 2 & Tab 3).
         draw_text(frame, RectF::new(190.0, 54.0, 120.0, 30.0), sc, "自定义布局", 15.0, ui.text, true, Align::Left);
-        draw_text(
-            frame,
-            RectF::new(280.0, 56.0, 460.0, 28.0),
-            sc,
-            "拖拽图标实时挤压排序或进出「更多」菜单，拖拽握把切换停靠区",
-            11.5,
-            ui.text_muted,
-            false,
-            Align::Left,
-        );
+        if any_layout_locked {
+            draw_lock_badge(frame, RectF::new(278.0, 60.0, 64.0, 17.0), sc, "管理员锁定", ui);
+            draw_text(
+                frame,
+                RectF::new(348.0, 56.0, 400.0, 28.0),
+                sc,
+                "拖拽图标实时挤压排序或进出「更多」菜单，拖拽握把切换停靠区",
+                11.5,
+                ui.text_muted,
+                false,
+                Align::Left,
+            );
+        } else {
+            draw_text(
+                frame,
+                RectF::new(280.0, 56.0, 460.0, 28.0),
+                sc,
+                "拖拽图标实时挤压排序或进出「更多」菜单，拖拽握把切换停靠区",
+                11.5,
+                ui.text_muted,
+                false,
+                Align::Left,
+            );
+        }
 
         // Outer count pill (`外显 X/6`).
         let count_pill = RectF::new(756.0, 58.0, 72.0, 24.0);
@@ -2145,7 +2534,7 @@ impl Customizer {
 
         // Inline `图标带文字` toggle switch.
         let sw_hit = tab1_labels_switch_rect();
-        if self.hover == Some(HoverTarget::ToggleLabels) {
+        if !labels_locked && self.hover == Some(HoverTarget::ToggleLabels) {
             draw_rbox(frame, sw_hit.inflate(2.0), sc, 6.0, Some(ui.surface_hover), None);
         }
         draw_text(
@@ -2154,15 +2543,16 @@ impl Customizer {
             sc,
             "图标带文字",
             12.0,
-            ui.text_2,
+            if labels_locked { ui.text_muted } else { ui.text_2 },
             false,
             Align::Left,
         );
-        draw_toggle(
+        draw_toggle_state(
             frame,
             RectF::new(sw_hit.right() - 38.0, sw_hit.y + 2.0, 36.0, 20.0),
             sc,
-            self.draft.ui.show_labels,
+            if self.draft.ui.show_labels { GroupState::AllOn } else { GroupState::AllOff },
+            labels_locked,
             ui,
         );
 
@@ -2176,29 +2566,46 @@ impl Customizer {
         for (i, (pos, label)) in docks.into_iter().enumerate() {
             let r = tab1_dock_preset_rect(i);
             let active = self.draft.ui.toolbar_pos == pos;
-            let hovered = self.hover == Some(HoverTarget::DockPreset(pos));
-            let fill = if active {
+            let hovered = !dock_locked && self.hover == Some(HoverTarget::DockPreset(pos));
+            let fill = if dock_locked {
+                ui.surface
+            } else if active {
                 ui.accent_soft
             } else if hovered {
                 ui.surface_hover
             } else {
                 ui.bar_bg
             };
-            let border = if active {
+            let border = if dock_locked {
+                (if active { ui.border_strong } else { ui.border }, 1.0, Dash::Solid)
+            } else if active {
                 (ui.accent, 1.5, Dash::Solid)
             } else {
                 (ui.border_strong, 1.0, Dash::Solid)
             };
             draw_rbox(frame, r, sc, 8.0, Some(fill), Some(border));
-            draw_mini_dock_icon(frame, RectF::new(r.x + 48.0, r.cy() - 7.5, 22.0, 15.0), sc, pos, active, ui);
+            draw_mini_dock_icon(
+                frame,
+                RectF::new(r.x + 48.0, r.cy() - 7.5, 22.0, 15.0),
+                sc,
+                pos,
+                active && !dock_locked,
+                ui,
+            );
             draw_text(
                 frame,
                 RectF::new(r.x + 78.0, r.y, r.w - 86.0, r.h),
                 sc,
                 label,
                 12.5,
-                if active { ui.text } else { ui.text_2 },
-                active,
+                if dock_locked {
+                    ui.text_muted
+                } else if active {
+                    ui.text
+                } else {
+                    ui.text_2
+                },
+                active && !dock_locked,
                 Align::Left,
             );
         }
@@ -2265,14 +2672,24 @@ impl Customizer {
         frame.fill(RectF::new(div_x, toc.y, 1.0, toc.h - 1.0).to_px(sc), ui.border);
 
         // Draggable Outline Sidebar Header (`⋮⋮ 大纲栏（可拖）`).
-        let toc_hot = self.hover == Some(HoverTarget::TocGrip);
+        let toc_hot = !toc_locked && self.hover == Some(HoverTarget::TocGrip);
         draw_rbox(
             frame,
             g.toc_grip,
             sc,
             6.0,
             Some(if toc_hot { ui.surface_hover } else { ui.surface }),
-            Some((if toc_hot { ui.accent } else { ui.border_strong }, 1.0, Dash::Dash)),
+            Some((
+                if toc_hot {
+                    ui.accent
+                } else if toc_locked {
+                    ui.border
+                } else {
+                    ui.border_strong
+                },
+                1.0,
+                Dash::Dash,
+            )),
         );
         ui_icons::draw(
             frame,
@@ -2285,9 +2702,9 @@ impl Customizer {
             frame,
             RectF::new(g.toc_grip.x + 20.0, g.toc_grip.y, g.toc_grip.w - 22.0, g.toc_grip.h),
             sc,
-            "大纲栏（可拖）",
+            if toc_locked { "大纲栏（已锁定）" } else { "大纲栏（可拖）" },
             11.0,
-            ui.text_2,
+            if toc_locked { ui.text_muted } else { ui.text_2 },
             false,
             Align::Left,
         );
@@ -2358,7 +2775,7 @@ impl Customizer {
         draw_rbox(frame, tb, sc, 9.0, Some(ui.popover_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
 
         // Toolbar Grab Handle (`⋮⋮`).
-        let grip_hot = self.hover == Some(HoverTarget::ToolbarGrip);
+        let grip_hot = !dock_locked && self.hover == Some(HoverTarget::ToolbarGrip);
         if grip_hot {
             draw_rbox(frame, g.toolbar_grip, sc, 5.0, Some(ui.surface_hover), None);
         }
@@ -2416,8 +2833,8 @@ impl Customizer {
                 draw_rbox(frame, slot, sc, 6.0, Some(ui.accent_soft), Some((ui.accent, 1.4, Dash::Dash)));
             } else {
                 let r = self.button_rect_visual(id, now).unwrap_or(slot);
-                let hot = self.hover == Some(HoverTarget::Button(Zone::Outer, id));
-                self.paint_toolbar_button(frame, r, id, Zone::Outer, hot, false, ui, sc);
+                let hot = !btns_locked && self.hover == Some(HoverTarget::Button(Zone::Outer, id));
+                self.paint_toolbar_button(frame, r, id, Zone::Outer, hot, false, btns_locked, ui, sc);
             }
         }
         for &(id, slot) in &g.overflow_slots {
@@ -2425,27 +2842,49 @@ impl Customizer {
                 draw_rbox(frame, slot, sc, 6.0, Some(ui.accent_soft), Some((ui.accent, 1.4, Dash::Dash)));
             } else {
                 let r = self.button_rect_visual(id, now).unwrap_or(slot);
-                let hot = self.hover == Some(HoverTarget::Button(Zone::Overflow, id));
-                self.paint_toolbar_button(frame, r, id, Zone::Overflow, hot, false, ui, sc);
+                let hot = !btns_locked && self.hover == Some(HoverTarget::Button(Zone::Overflow, id));
+                self.paint_toolbar_button(frame, r, id, Zone::Overflow, hot, false, btns_locked, ui, sc);
             }
         }
 
         // Draggable dashed Settings Gear button.
-        let gear_hot = self.hover == Some(HoverTarget::SettingsGear);
+        let gear_hot = !gear_locked && self.hover == Some(HoverTarget::SettingsGear);
         let gear_dragging = matches!(self.drag, Some(DragState::SettingsRegion { .. }));
         draw_rbox(
             frame,
             g.settings_btn,
             sc,
             8.0,
-            Some(if gear_hot || gear_dragging { ui.accent_soft } else { ui.win_bg }),
-            Some((if gear_hot || gear_dragging { ui.accent } else { ui.border_strong }, 1.4, Dash::Dash)),
+            Some(if gear_locked {
+                ui.surface
+            } else if gear_hot || gear_dragging {
+                ui.accent_soft
+            } else {
+                ui.win_bg
+            }),
+            Some((
+                if gear_locked {
+                    ui.border
+                } else if gear_hot || gear_dragging {
+                    ui.accent
+                } else {
+                    ui.border_strong
+                },
+                1.4,
+                Dash::Dash,
+            )),
         );
         ui_icons::draw(
             frame,
             RectF::new(g.settings_btn.cx() - 7.5, g.settings_btn.cy() - 7.5, 15.0, 15.0).to_px(sc),
             UiIcon::Gear,
-            if gear_hot || gear_dragging { ui.accent } else { ui.text_2 },
+            if gear_locked {
+                ui.text_muted
+            } else if gear_hot || gear_dragging {
+                ui.accent
+            } else {
+                ui.text_2
+            },
             1.35 * sc,
         );
 
@@ -2489,7 +2928,7 @@ impl Customizer {
                     Some(ui.paper_shadow),
                     None,
                 );
-                self.paint_toolbar_button(frame, ghost, id, zone, true, true, ui, sc);
+                self.paint_toolbar_button(frame, ghost, id, zone, true, true, false, ui, sc);
             }
             _ => {}
         }
@@ -2501,11 +2940,21 @@ impl Customizer {
                     let anchor = self
                         .button_rect_visual(id, now)
                         .or_else(|| self.button_target_rect(id).map(|(_, r)| r));
-                    anchor.map(|r| (r, button_meta(id).1))
+                    let text = if btns_locked {
+                        "管理员锁定 · 无法调整工具栏按钮"
+                    } else {
+                        button_meta(id).1
+                    };
+                    anchor.map(|r| (r, text))
                 }
-                Some(HoverTarget::SettingsGear) => {
-                    Some((g.settings_btn, "设置入口 · 拖拽调整停靠角落"))
-                }
+                Some(HoverTarget::SettingsGear) => Some((
+                    g.settings_btn,
+                    if gear_locked {
+                        "设置入口 · 管理员锁定"
+                    } else {
+                        "设置入口 · 拖拽调整停靠角落"
+                    },
+                )),
                 _ => None,
             };
             if let Some((anchor, tip_text)) = tip_info {
@@ -2549,12 +2998,15 @@ impl Customizer {
         zone: Zone,
         hovered: bool,
         ghost: bool,
+        locked: bool,
         ui: &UiColors,
         sc: f32,
     ) {
         let (label, _, icon) = button_meta(id);
         let fill = if ghost {
             ui.popover_bg
+        } else if locked {
+            ui.surface
         } else if hovered {
             ui.surface_hover
         } else {
@@ -2562,7 +3014,7 @@ impl Customizer {
         };
         let border = if ghost {
             Some((ui.accent, 1.5, Dash::Solid))
-        } else if hovered {
+        } else if !locked && hovered {
             Some((ui.border_strong, 1.0, Dash::Solid))
         } else {
             None
@@ -2570,7 +3022,13 @@ impl Customizer {
         draw_rbox(frame, r, sc, 6.0, Some(fill), border);
 
         let show_text = zone == Zone::Overflow || self.draft.ui.show_labels;
-        let icon_color = if ghost { ui.accent } else { ui.text };
+        let icon_color = if ghost {
+            ui.accent
+        } else if locked {
+            ui.text_muted
+        } else {
+            ui.text
+        };
         if show_text {
             let icon_x = if zone == Zone::Overflow { r.x + 7.0 } else { r.x + 5.5 };
             let text_x = if zone == Zone::Overflow { r.x + 25.0 } else { r.x + 22.0 };
@@ -2586,7 +3044,7 @@ impl Customizer {
                 sc,
                 label,
                 11.0,
-                ui.text,
+                if locked { ui.text_muted } else { ui.text },
                 ghost,
                 Align::Left,
             );
@@ -2652,21 +3110,33 @@ impl Customizer {
         );
 
         // Section 1: 5 native scheme preview cards (y: 92..246, cards 118..244).
-        draw_text(frame, RectF::new(190.0, 92.0, 300.0, 20.0), sc, "界面配色方案", 12.5, ui.text, true, Align::Left);
+        let scheme_locked = self.is_locked("ui", "scheme");
+        let accent_locked = self.is_locked("ui", "accent");
+        let winsize_locked = self.is_locked("ui", "win_size");
+        let width_locked = winsize_locked || self.is_locked("ui", "custom_width");
+        let height_locked = winsize_locked || self.is_locked("ui", "custom_height");
+        let remember_locked = self.is_locked("ui", "remember_window_size");
+
+        draw_text(frame, RectF::new(190.0, 92.0, 96.0, 20.0), sc, "界面配色方案", 12.5, ui.text, true, Align::Left);
+        if scheme_locked {
+            draw_lock_badge(frame, RectF::new(284.0, 93.5, 64.0, 17.0), sc, "管理员锁定", ui);
+        }
         for (i, scheme) in Scheme::ALL.into_iter().enumerate() {
             let r = tab2_scheme_card_rect(i);
             let active = self.draft.ui.scheme == scheme;
-            let hovered = self.hover == Some(HoverTarget::SchemeCard(scheme));
+            let hovered = !scheme_locked && self.hover == Some(HoverTarget::SchemeCard(scheme));
             let pal = UiColors::for_scheme(scheme, self.draft.ui.accent);
 
-            let card_border = if active {
+            let card_border = if scheme_locked {
+                (if active { ui.border_strong } else { ui.border }, if active { 1.5 } else { 1.0 }, Dash::Solid)
+            } else if active {
                 (ui.accent, 2.0, Dash::Solid)
             } else if hovered {
                 (ui.text_muted, 1.2, Dash::Solid)
             } else {
                 (ui.border_strong, 1.0, Dash::Solid)
             };
-            draw_rbox(frame, r, sc, 10.0, Some(ui.bar_bg), Some(card_border));
+            draw_rbox(frame, r, sc, 10.0, Some(if scheme_locked { ui.surface } else { ui.bar_bg }), Some(card_border));
 
             // Mini QView window thumbnail inside card.
             let thumb = RectF::new(r.x + 8.0, r.y + 8.0, r.w - 16.0, 78.0);
@@ -2694,7 +3164,8 @@ impl Customizer {
             // Check badge if selected.
             if active {
                 let cb = RectF::new(r.right() - 23.0, r.y + 12.0, 16.0, 16.0);
-                draw_rbox(frame, cb, sc, 8.0, Some(ui.accent), None);
+                let cb_bg = if scheme_locked { mix(ui.surface, ui.accent, 0.4) } else { ui.accent };
+                draw_rbox(frame, cb, sc, 8.0, Some(cb_bg), None);
                 draw_checkmark(frame, cb, sc, ui.accent_fg);
             }
 
@@ -2705,8 +3176,8 @@ impl Customizer {
                 sc,
                 scheme.label(),
                 12.5,
-                ui.text,
-                active,
+                if scheme_locked { ui.text_muted } else { ui.text },
+                active && !scheme_locked,
                 Align::Left,
             );
             draw_text(
@@ -2724,7 +3195,7 @@ impl Customizer {
         // Section 2: 4 restrained accent chips (y: 262..338, chips 288..336).
         draw_text(
             frame,
-            RectF::new(190.0, 262.0, 420.0, 20.0),
+            RectF::new(190.0, 262.0, 300.0, 20.0),
             sc,
             "界面强调色（用于开关、选中轮廓与导航高亮）",
             12.5,
@@ -2732,6 +3203,9 @@ impl Customizer {
             true,
             Align::Left,
         );
+        if accent_locked {
+            draw_lock_badge(frame, RectF::new(492.0, 263.5, 64.0, 17.0), sc, "管理员锁定", ui);
+        }
         let accents = [
             (Accent::Ink, "纯墨（默认）"),
             (Accent::Slate, "石板蓝"),
@@ -2741,21 +3215,29 @@ impl Customizer {
         for (i, (acc, label)) in accents.into_iter().enumerate() {
             let r = tab2_accent_chip_rect(i);
             let active = self.draft.ui.accent == acc;
-            let hovered = self.hover == Some(HoverTarget::AccentChip(acc));
-            let fill = if active {
+            let hovered = !accent_locked && self.hover == Some(HoverTarget::AccentChip(acc));
+            let fill = if accent_locked {
+                ui.surface
+            } else if active {
                 ui.accent_soft
             } else if hovered {
                 ui.surface_hover
             } else {
                 ui.bar_bg
             };
-            let border = if active {
+            let border = if accent_locked {
+                (if active { ui.border_strong } else { ui.border }, 1.0, Dash::Solid)
+            } else if active {
                 (ui.accent, 1.8, Dash::Solid)
             } else {
                 (ui.border_strong, 1.0, Dash::Solid)
             };
             draw_rbox(frame, r, sc, 9.0, Some(fill), Some(border));
-            let swatch = acc.color(ui.dark);
+            let swatch = if accent_locked {
+                mix(ui.surface, acc.color(ui.dark), 0.45)
+            } else {
+                acc.color(ui.dark)
+            };
             draw_circle(frame, r.x + 24.0, r.cy(), 8.5, sc, swatch);
             if active {
                 draw_checkmark(frame, RectF::new(r.x + 17.0, r.cy() - 7.0, 14.0, 14.0), sc, ui.accent_fg);
@@ -2766,8 +3248,8 @@ impl Customizer {
                 sc,
                 label,
                 12.5,
-                ui.text,
-                active,
+                if accent_locked { ui.text_muted } else { ui.text },
+                active && !accent_locked,
                 Align::Left,
             );
         }
@@ -2775,7 +3257,7 @@ impl Customizer {
         // Section 3: Default preview window size presets + custom sliders + real-monitor ratio preview (y: 354..612).
         draw_text(
             frame,
-            RectF::new(190.0, 354.0, 140.0, 20.0),
+            RectF::new(190.0, 354.0, 120.0, 20.0),
             sc,
             "默认预览窗口尺寸",
             12.5,
@@ -2783,16 +3265,30 @@ impl Customizer {
             true,
             Align::Left,
         );
-        draw_text(
-            frame,
-            RectF::new(314.0, 355.0, 644.0, 18.0),
-            sc,
-            "支持预设切换、滑块微调或点击数值精准输入，右侧实时呈现当前屏幕占比",
-            11.0,
-            ui.text_muted,
-            false,
-            Align::Left,
-        );
+        if winsize_locked || width_locked || height_locked {
+            draw_lock_badge(frame, RectF::new(308.0, 355.5, 64.0, 17.0), sc, "管理员锁定", ui);
+            draw_text(
+                frame,
+                RectF::new(380.0, 355.0, 578.0, 18.0),
+                sc,
+                "支持预设切换、滑块微调或点击数值精准输入，右侧实时呈现当前屏幕占比",
+                11.0,
+                ui.text_muted,
+                false,
+                Align::Left,
+            );
+        } else {
+            draw_text(
+                frame,
+                RectF::new(314.0, 355.0, 644.0, 18.0),
+                sc,
+                "支持预设切换、滑块微调或点击数值精准输入，右侧实时呈现当前屏幕占比",
+                11.0,
+                ui.text_muted,
+                false,
+                Align::Left,
+            );
+        }
 
         let card = tab2_winsize_card_rect();
         draw_rbox(frame, card, sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
@@ -2814,9 +3310,10 @@ impl Customizer {
         for (i, (ws, title, sub)) in sizes.into_iter().enumerate() {
             let r = tab2_winsize_seg_rect(i);
             let active = self.draft.ui.win_size == ws;
-            let hovered = self.hover == Some(HoverTarget::WinSizeSeg(ws));
+            let hovered = !winsize_locked && self.hover == Some(HoverTarget::WinSizeSeg(ws));
             if active {
-                draw_rbox(frame, r, sc, 7.0, Some(ui.win_bg), Some((ui.accent, 1.6, Dash::Solid)));
+                let bcol = if winsize_locked { ui.border_strong } else { ui.accent };
+                draw_rbox(frame, r, sc, 7.0, Some(if winsize_locked { ui.surface } else { ui.win_bg }), Some((bcol, 1.6, Dash::Solid)));
             } else if hovered {
                 draw_rbox(frame, r, sc, 7.0, Some(ui.surface_hover), None);
             }
@@ -2826,8 +3323,14 @@ impl Customizer {
                 sc,
                 title,
                 13.0,
-                if active { ui.accent } else { ui.text },
-                true,
+                if winsize_locked {
+                    ui.text_muted
+                } else if active {
+                    ui.accent
+                } else {
+                    ui.text
+                },
+                !winsize_locked,
                 Align::Center,
             );
             draw_text(
@@ -2836,7 +3339,7 @@ impl Customizer {
                 sc,
                 sub,
                 10.5,
-                if active && ws == WinSize::Custom { ui.text_2 } else { ui.text_muted },
+                if !winsize_locked && active && ws == WinSize::Custom { ui.text_2 } else { ui.text_muted },
                 false,
                 Align::Center,
             );
@@ -2847,7 +3350,16 @@ impl Customizer {
 
         // Bottom-left: Width slider, Height slider, and Remember-size switch.
         // Row 1: Width (y: 468..500).
-        draw_text(frame, RectF::new(204.0, 468.0, 64.0, 32.0), sc, "默认宽度", 12.5, ui.text, false, Align::Left);
+        draw_text(
+            frame,
+            RectF::new(204.0, 468.0, 64.0, 32.0),
+            sc,
+            "默认宽度",
+            12.5,
+            if width_locked { ui.text_muted } else { ui.text },
+            false,
+            Align::Left,
+        );
         draw_slider(
             frame,
             tab2_width_track_rect(),
@@ -2855,8 +3367,9 @@ impl Customizer {
             cur_w,
             WIN_W_MIN,
             WIN_W_MAX,
-            self.hover == Some(HoverTarget::WidthSlider),
-            matches!(self.drag, Some(DragState::WidthSlider)),
+            !width_locked && self.hover == Some(HoverTarget::WidthSlider),
+            !width_locked && matches!(self.drag, Some(DragState::WidthSlider)),
+            width_locked,
             ui,
         );
         draw_step_btn(
@@ -2864,8 +3377,8 @@ impl Customizer {
             tab2_width_dec_rect(),
             sc,
             false,
-            self.hover == Some(HoverTarget::WidthDec),
-            cur_w <= WIN_W_MIN,
+            !width_locked && self.hover == Some(HoverTarget::WidthDec),
+            width_locked || cur_w <= WIN_W_MIN,
             ui,
         );
         self.paint_dim_pill(
@@ -2873,7 +3386,8 @@ impl Customizer {
             tab2_width_pill_rect(),
             EditingField::Width,
             cur_w,
-            self.hover == Some(HoverTarget::WidthPill),
+            !width_locked && self.hover == Some(HoverTarget::WidthPill),
+            width_locked,
             ui,
             sc,
         );
@@ -2882,13 +3396,22 @@ impl Customizer {
             tab2_width_inc_rect(),
             sc,
             true,
-            self.hover == Some(HoverTarget::WidthInc),
-            cur_w >= WIN_W_MAX,
+            !width_locked && self.hover == Some(HoverTarget::WidthInc),
+            width_locked || cur_w >= WIN_W_MAX,
             ui,
         );
 
         // Row 2: Height (y: 510..542).
-        draw_text(frame, RectF::new(204.0, 510.0, 64.0, 32.0), sc, "默认高度", 12.5, ui.text, false, Align::Left);
+        draw_text(
+            frame,
+            RectF::new(204.0, 510.0, 64.0, 32.0),
+            sc,
+            "默认高度",
+            12.5,
+            if height_locked { ui.text_muted } else { ui.text },
+            false,
+            Align::Left,
+        );
         draw_slider(
             frame,
             tab2_height_track_rect(),
@@ -2896,8 +3419,9 @@ impl Customizer {
             cur_h,
             WIN_H_MIN,
             WIN_H_MAX,
-            self.hover == Some(HoverTarget::HeightSlider),
-            matches!(self.drag, Some(DragState::HeightSlider)),
+            !height_locked && self.hover == Some(HoverTarget::HeightSlider),
+            !height_locked && matches!(self.drag, Some(DragState::HeightSlider)),
+            height_locked,
             ui,
         );
         draw_step_btn(
@@ -2905,8 +3429,8 @@ impl Customizer {
             tab2_height_dec_rect(),
             sc,
             false,
-            self.hover == Some(HoverTarget::HeightDec),
-            cur_h <= WIN_H_MIN,
+            !height_locked && self.hover == Some(HoverTarget::HeightDec),
+            height_locked || cur_h <= WIN_H_MIN,
             ui,
         );
         self.paint_dim_pill(
@@ -2914,7 +3438,8 @@ impl Customizer {
             tab2_height_pill_rect(),
             EditingField::Height,
             cur_h,
-            self.hover == Some(HoverTarget::HeightPill),
+            !height_locked && self.hover == Some(HoverTarget::HeightPill),
+            height_locked,
             ui,
             sc,
         );
@@ -2923,24 +3448,24 @@ impl Customizer {
             tab2_height_inc_rect(),
             sc,
             true,
-            self.hover == Some(HoverTarget::HeightInc),
-            cur_h >= WIN_H_MAX,
+            !height_locked && self.hover == Some(HoverTarget::HeightInc),
+            height_locked || cur_h >= WIN_H_MAX,
             ui,
         );
 
         // Row 3: Remember window size & position toggle (y: 556..600).
         frame.fill(RectF::new(204.0, 551.0, 492.0, 1.0).to_px(sc), ui.border);
         let rem_row = tab2_remember_row_rect();
-        if self.hover == Some(HoverTarget::RememberWinSize) {
+        if !remember_locked && self.hover == Some(HoverTarget::RememberWinSize) {
             draw_rbox(frame, rem_row, sc, 7.0, Some(ui.surface_hover), None);
         }
         draw_text(
             frame,
-            RectF::new(206.0, 559.0, 438.0, 20.0),
+            RectF::new(206.0, 559.0, 376.0, 20.0),
             sc,
             "记忆上次手动拖拽的窗口尺寸与位置",
             12.2,
-            ui.text,
+            if remember_locked { ui.text_muted } else { ui.text },
             false,
             Align::Left,
         );
@@ -2954,11 +3479,15 @@ impl Customizer {
             false,
             Align::Left,
         );
-        draw_toggle(
+        if remember_locked {
+            draw_lock_badge(frame, RectF::new(584.0, 570.5, 64.0, 17.0), sc, "管理员锁定", ui);
+        }
+        draw_toggle_state(
             frame,
             RectF::new(654.0, 568.0, 40.0, 22.0),
             sc,
-            self.draft.ui.remember_window_size,
+            if self.draft.ui.remember_window_size { GroupState::AllOn } else { GroupState::AllOff },
+            remember_locked,
             ui,
         );
 
@@ -3077,14 +3606,18 @@ impl Customizer {
         field: EditingField,
         val: i32,
         hovered: bool,
+        locked: bool,
         ui: &UiColors,
         sc: f32,
     ) {
-        let active_buf = self
-            .editing
-            .as_ref()
-            .filter(|(f, _)| *f == field)
-            .map(|(_, buf)| buf.as_str());
+        let active_buf = if locked {
+            None
+        } else {
+            self.editing
+                .as_ref()
+                .filter(|(f, _)| *f == field)
+                .map(|(_, buf)| buf.as_str())
+        };
         if let Some(buf) = active_buf {
             let fill = mix(ui.win_bg, ui.accent, if ui.dark { 0.08 } else { 0.03 });
             draw_rbox(frame, pill, sc, 6.0, Some(fill), Some((ui.accent, 1.8, Dash::Solid)));
@@ -3115,13 +3648,23 @@ impl Customizer {
                 frame.fill(caret.to_px(sc), ui.accent);
             }
         } else {
-            let border = if hovered {
+            let fill = if locked { ui.surface } else { ui.win_bg };
+            let border = if !locked && hovered {
                 (ui.accent, 1.2, Dash::Solid)
             } else {
                 (ui.border, 1.0, Dash::Solid)
             };
-            draw_rbox(frame, pill, sc, 6.0, Some(ui.win_bg), Some(border));
-            draw_mono_text(frame, pill, sc, &format!("{val} px"), 12.0, ui.text, true, Align::Center);
+            draw_rbox(frame, pill, sc, 6.0, Some(fill), Some(border));
+            draw_mono_text(
+                frame,
+                pill,
+                sc,
+                &format!("{val} px"),
+                12.0,
+                if locked { ui.text_muted } else { ui.text },
+                !locked,
+                Align::Center,
+            );
         }
     }
 
@@ -3130,23 +3673,23 @@ impl Customizer {
         draw_text(frame, RectF::new(190.0, 54.0, 200.0, 30.0), sc, "预览与格式", 15.0, ui.text, true, Align::Left);
         draw_text(
             frame,
-            RectF::new(280.0, 56.0, 660.0, 28.0),
+            RectF::new(280.0, 56.0, 678.0, 28.0),
             sc,
-            "配置文档渲染引擎、大纲与启动行为，以及本地缓存与配置文件",
+            "配置 Office 引擎、阅读与启动习惯、第三方文件管理器兼容，以及本地缓存",
             11.5,
             ui.text_muted,
             false,
             Align::Left,
         );
 
-        // Card 1: Document rendering, interaction & autostart toggles (y: 92..498, 7 rows × 58px = 406px).
-        let card = RectF::new(190.0, 92.0, 768.0, 58.0 * 7.0);
+        // Card 1: Document rendering, interaction & autostart toggles (y: 92..424, 6 rows × 54px + 8px pad).
+        let card = tab3_card1_rect();
         draw_rbox(frame, card, sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
 
-        let rows: [(&str, &str, bool); 7] = [
+        let rows: [(&str, &str, bool); 6] = [
             (
-                "DOCX 精确打印页热身引擎",
-                "后台调用纯净无插件 Word 渲染原版打印页并本地缓存，兼顾秒开与零走样",
+                "Office 精确打印页引擎（Word / PPTX）",
+                "后台调用纯净无插件 Office 渲染原版打印页并本地缓存，兼顾秒开与零走样",
                 self.draft.ui.docx_exact_mode,
             ),
             (
@@ -3155,7 +3698,7 @@ impl Customizer {
                 self.draft.ui.toc_visible,
             ),
             (
-                "Markdown 默认折叠 AI 思考链（<think>）",
+                "Markdown 默认折叠 AI 思考链 (<think>)",
                 "自动收起大模型导出文本中的思考过程与状态变量块，正文阅读更清爽",
                 self.draft.ui.md_filter_ai,
             ),
@@ -3170,11 +3713,6 @@ impl Customizer {
                 self.draft.autoplay,
             ),
             (
-                "兼容 Everything 搜索结果空格预览",
-                "在 Everything 搜索结果列表中选中文件按空格直接预览，方向键实时跟随",
-                self.draft.apps.on(FileManager::Everything),
-            ),
-            (
                 "开机自动启动 QView",
                 "登录 Windows 时自动在后台驻留托盘，随时按空格极速预览",
                 self.autostart_draft,
@@ -3183,45 +3721,215 @@ impl Customizer {
 
         for (i, (title, desc, on)) in rows.into_iter().enumerate() {
             let r = tab3_row_rect(i);
-            if self.hover == Some(HoverTarget::PreviewRow(i)) {
-                let inner = RectF::new(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0);
+            let locked = self.preview_row_locked(i);
+            if !locked && self.hover == Some(HoverTarget::PreviewRow(i)) {
+                let inner = RectF::new(r.x + 4.0, r.y + 2.0, r.w - 8.0, r.h - 4.0);
                 draw_rbox(frame, inner, sc, 7.0, Some(ui.surface_hover), None);
             }
             if i > 0 {
                 frame.fill(RectF::new(r.x + 16.0, r.y, r.w - 32.0, 1.0).to_px(sc), ui.border);
             }
+            let text_w = if locked { r.w - 170.0 } else { r.w - 110.0 };
             draw_text(
                 frame,
-                RectF::new(r.x + 20.0, r.y + 8.0, r.w - 110.0, 21.0),
+                RectF::new(r.x + 20.0, r.y + 7.0, text_w, 20.0),
                 sc,
                 title,
-                12.8,
-                ui.text,
-                true,
+                12.6,
+                if locked { ui.text_muted } else { ui.text },
+                !locked,
                 Align::Left,
             );
+            if i == 0 {
+                let title_style = TextStyle {
+                    size: (12.6 * sc).round().max(10.0) as i32,
+                    family: Family::Sans,
+                    bold: !locked,
+                    color: ui.text,
+                    align: Align::Left,
+                    ..TextStyle::default()
+                };
+                let title_w = self.gdi.text_width(title, &title_style) as f32 / sc;
+                let (badge_text, available) = self.office.badge();
+                let badge_style = TextStyle {
+                    size: (10.2 * sc).round().max(10.0) as i32,
+                    family: Family::Sans,
+                    bold: false,
+                    color: ui.text,
+                    align: Align::Center,
+                    ..TextStyle::default()
+                };
+                let badge_text_w = self.gdi.text_width(badge_text, &badge_style) as f32 / sc;
+                let badge_x = r.x + 20.0 + title_w + 8.0;
+                let max_right = if locked { r.right() - 142.0 } else { r.right() - 74.0 };
+                let avail_w = (max_right - badge_x).max(0.0);
+                if avail_w >= 48.0 {
+                    let badge_w = (badge_text_w + 14.0).min(avail_w);
+                    let badge_r = RectF::new(badge_x, r.y + 8.0, badge_w, 18.0);
+                    let (fg, bg, border_col) = if available {
+                        let pine = Accent::Pine.color(ui.dark);
+                        (
+                            pine,
+                            mix(ui.bar_bg, pine, if ui.dark { 0.18 } else { 0.11 }),
+                            mix(ui.border, pine, if ui.dark { 0.36 } else { 0.28 }),
+                        )
+                    } else {
+                        (ui.text_muted, ui.surface, ui.border_strong)
+                    };
+                    draw_rbox(frame, badge_r, sc, 9.0, Some(bg), Some((border_col, 1.0, Dash::Solid)));
+                    draw_text(frame, badge_r, sc, badge_text, 10.2, fg, false, Align::Center);
+                }
+            }
             draw_text(
                 frame,
-                RectF::new(r.x + 20.0, r.y + 31.0, r.w - 110.0, 19.0),
+                RectF::new(r.x + 20.0, r.y + 29.0, text_w, 18.0),
                 sc,
                 desc,
-                11.2,
+                11.0,
                 ui.text_muted,
                 false,
                 Align::Left,
             );
-            draw_toggle(frame, RectF::new(r.right() - 62.0, r.cy() - 11.0, 42.0, 22.0), sc, on, ui);
+            if locked {
+                draw_lock_badge(
+                    frame,
+                    RectF::new(r.right() - 134.0, r.cy() - 8.5, 64.0, 17.0),
+                    sc,
+                    "管理员锁定",
+                    ui,
+                );
+            }
+            draw_toggle_state(
+                frame,
+                RectF::new(r.right() - 62.0, r.cy() - 11.0, 42.0, 22.0),
+                sc,
+                if on { GroupState::AllOn } else { GroupState::AllOff },
+                locked,
+                ui,
+            );
         }
 
-        // Card 2: Config file & local cache management (y: 510..612, height 102px = 2 × 51px).
-        let mgmt = RectF::new(190.0, 510.0, 768.0, 102.0);
-        draw_rbox(frame, mgmt, sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
-        frame.fill(RectF::new(mgmt.x + 16.0, 561.0, mgmt.w - 32.0, 1.0).to_px(sc), ui.border);
+        // Card 2: Third-party file manager compatibility (y: 434..516, height 82px).
+        let fm_card = tab3_fm_card_rect();
+        draw_rbox(frame, fm_card, sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
+        let any_app_locked = THIRD_PARTY_MANAGERS
+            .iter()
+            .any(|&(_, key, _)| self.is_locked("apps", key));
+        draw_text(
+            frame,
+            RectF::new(208.0, 443.0, 160.0, 20.0),
+            sc,
+            "第三方文件管理器兼容",
+            12.6,
+            ui.text,
+            true,
+            Align::Left,
+        );
+        draw_text(
+            frame,
+            RectF::new(348.0, 444.0, if any_app_locked { 520.0 } else { 592.0 }, 18.0),
+            sc,
+            "开启后支持在下列文件管理器中按空格极速预览（保存后即时生效）",
+            10.8,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+        if any_app_locked {
+            draw_lock_badge(frame, RectF::new(876.0, 444.5, 64.0, 17.0), sc, "管理员锁定", ui);
+        }
 
-        // Row 1 (y: 510..561): Config file path + Open button.
+        for (i, &(fm, key, label)) in THIRD_PARTY_MANAGERS.iter().enumerate() {
+            let r = tab3_fm_chip_rect(i);
+            let on = self.draft.apps.on(fm);
+            let locked = self.is_locked("apps", key);
+            let hovered = !locked && self.hover == Some(HoverTarget::FileManagerChip(i));
+            let fill = if locked {
+                ui.surface
+            } else if on {
+                if hovered {
+                    mix(ui.accent_soft, ui.accent, 0.08)
+                } else {
+                    ui.accent_soft
+                }
+            } else if hovered {
+                ui.surface_hover
+            } else {
+                ui.win_bg
+            };
+            let border = if locked {
+                (if on { ui.border_strong } else { ui.border }, 1.0, Dash::Solid)
+            } else if on {
+                (ui.accent, 1.5, Dash::Solid)
+            } else if hovered {
+                (ui.text_muted, 1.0, Dash::Solid)
+            } else {
+                (ui.border_strong, 1.0, Dash::Solid)
+            };
+            let fg = if locked {
+                ui.text_muted
+            } else if on || hovered {
+                ui.text
+            } else {
+                ui.text_2
+            };
+            draw_rbox(frame, r, sc, 17.0, Some(fill), Some(border));
+
+            let ind = RectF::new(r.x + 10.0, r.cy() - 7.5, 15.0, 15.0);
+            if on {
+                let dot_bg = if locked {
+                    mix(ui.surface, ui.accent, 0.35)
+                } else {
+                    ui.accent
+                };
+                let check_fg = if locked {
+                    mix(ui.win_bg, ui.border_strong, 0.38)
+                } else {
+                    ui.accent_fg
+                };
+                draw_rbox(frame, ind, sc, 7.5, Some(dot_bg), None);
+                draw_checkmark(frame, ind, sc, check_fg);
+            } else {
+                let ring_col = if locked {
+                    ui.border
+                } else if hovered {
+                    ui.text_muted
+                } else {
+                    ui.border_strong
+                };
+                draw_rbox(
+                    frame,
+                    ind,
+                    sc,
+                    7.5,
+                    Some(if locked { ui.surface } else { ui.win_bg }),
+                    Some((ring_col, 1.2, Dash::Solid)),
+                );
+                if hovered {
+                    draw_circle(frame, ind.cx(), ind.cy(), 2.4, sc, ui.text_muted);
+                }
+            }
+            draw_text(
+                frame,
+                RectF::new(r.x + 30.0, r.y, r.w - 38.0, r.h),
+                sc,
+                label,
+                11.6,
+                fg,
+                on && !locked,
+                Align::Left,
+            );
+        }
+
+        // Card 3: Config file & local cache management (y: 526..614, height 88px = 2 × 44px).
+        let mgmt = tab3_mgmt_card_rect();
+        draw_rbox(frame, mgmt, sc, 10.0, Some(ui.bar_bg), Some((ui.border_strong, 1.0, Dash::Solid)));
+        frame.fill(RectF::new(mgmt.x + 16.0, 570.0, mgmt.w - 32.0, 1.0).to_px(sc), ui.border);
+
+        // Row 1 (y: 526..570): Config file path + Open button.
         ui_icons::draw(
             frame,
-            RectF::new(mgmt.x + 18.0, 535.5 - 7.5, 15.0, 15.0).to_px(sc),
+            RectF::new(mgmt.x + 18.0, 548.0 - 7.5, 15.0, 15.0).to_px(sc),
             UiIcon::DocMode,
             ui.text_muted,
             1.25 * sc,
@@ -3233,10 +3941,10 @@ impl Customizer {
             .unwrap_or_else(|| "配置文件：使用内置默认配置".to_string());
         draw_text(
             frame,
-            RectF::new(mgmt.x + 40.0, 510.0, mgmt.w - 178.0, 51.0),
+            RectF::new(mgmt.x + 40.0, 526.0, mgmt.w - 178.0, 44.0),
             sc,
             &path_str,
-            11.8,
+            11.6,
             ui.text_2,
             false,
             Align::Left,
@@ -3256,35 +3964,35 @@ impl Customizer {
             open_btn,
             sc,
             "打开配置文件",
-            11.5,
+            11.4,
             if open_hot { ui.text } else { ui.text_2 },
             false,
             Align::Center,
         );
 
-        // Row 2 (y: 561..612): Word exact-page cache stats + Clear button.
+        // Row 2 (y: 570..614): Office exact-page cache stats + Clear button.
         ui_icons::draw(
             frame,
-            RectF::new(mgmt.x + 18.0, 586.5 - 7.5, 15.0, 15.0).to_px(sc),
+            RectF::new(mgmt.x + 18.0, 592.0 - 7.5, 15.0, 15.0).to_px(sc),
             UiIcon::Clean,
             ui.text_muted,
             1.25 * sc,
         );
         let cache_str = if self.word_cache.count == 0 {
-            "Word 精确页缓存：暂无缓存文件".to_string()
+            "Office 精确页缓存：暂无缓存文件".to_string()
         } else {
             format!(
-                "Word 精确页缓存：{} 个文件，共 {}（上限 200 MB）",
+                "Office 精确页缓存：{} 个文件，共 {}（上限 200 MB）",
                 self.word_cache.count,
                 format_bytes(self.word_cache.bytes),
             )
         };
         draw_text(
             frame,
-            RectF::new(mgmt.x + 40.0, 561.0, mgmt.w - 178.0, 51.0),
+            RectF::new(mgmt.x + 40.0, 570.0, mgmt.w - 178.0, 44.0),
             sc,
             &cache_str,
-            11.8,
+            11.6,
             ui.text_2,
             false,
             Align::Left,
@@ -3304,7 +4012,7 @@ impl Customizer {
             clear_btn,
             sc,
             "清理缓存",
-            11.5,
+            11.4,
             if clear_hot {
                 ui.text
             } else if self.word_cache.count == 0 {
@@ -3318,6 +4026,10 @@ impl Customizer {
     }
 
     fn paint_tab_hotkeys_formats(&self, frame: &mut Frame, ui: &UiColors, sc: f32) {
+        let keys_locked = self.is_locked("keys", "preview");
+        let media_space_locked = self.is_locked("ui", "media_space_pause");
+        let all_types_locked = (0..TYPE_GROUPS.len()).all(|i| self.type_group_all_locked(i));
+
         // Header (y: 54..84).
         draw_text(frame, RectF::new(190.0, 54.0, 120.0, 30.0), sc, "热键与格式", 15.0, ui.text, true, Align::Left);
         draw_text(
@@ -3338,16 +4050,22 @@ impl Customizer {
         // Row 1 header + live status / capture guidance / validation hint.
         draw_text(
             frame,
-            RectF::new(210.0, 104.0, 160.0, 20.0),
+            RectF::new(210.0, 104.0, 140.0, 20.0),
             sc,
             "唤醒与关闭预览热键",
             12.8,
-            ui.text,
-            true,
+            if keys_locked { ui.text_muted } else { ui.text },
+            !keys_locked,
             Align::Left,
         );
-        let hint_r = RectF::new(360.0, 104.0, 578.0, 20.0);
-        if let Some(err) = &self.hotkey_error {
+        if keys_locked {
+            draw_lock_badge(frame, RectF::new(344.0, 105.5, 64.0, 17.0), sc, "管理员锁定", ui);
+        }
+        let hint_r = RectF::new(416.0, 104.0, 522.0, 20.0);
+        if keys_locked {
+            let cur_lbl = format!("当前设定：{}", compact_hotkey_label(self.draft.preview_key));
+            draw_text(frame, hint_r, sc, &cur_lbl, 11.2, ui.text_muted, false, Align::Right);
+        } else if let Some(err) = &self.hotkey_error {
             let err_col = if ui.dark { Color::hex(0xF87171) } else { Color::hex(0xC62828) };
             draw_text(frame, hint_r, sc, err, 11.2, err_col, false, Align::Right);
         } else if self.capturing_hotkey {
@@ -3375,22 +4093,28 @@ impl Customizer {
                 matched_preset = true;
             }
             let active = !self.capturing_hotkey && is_current;
-            let hovered = self.hover == Some(HoverTarget::HotkeyPreset(i));
-            let fill = if active {
+            let hovered = !keys_locked && self.hover == Some(HoverTarget::HotkeyPreset(i));
+            let fill = if keys_locked {
+                ui.surface
+            } else if active {
                 ui.accent_soft
             } else if hovered {
                 ui.surface_hover
             } else {
                 ui.win_bg
             };
-            let border = if active {
+            let border = if keys_locked {
+                (if active { ui.border_strong } else { ui.border }, 1.0, Dash::Solid)
+            } else if active {
                 (ui.accent, 1.6, Dash::Solid)
             } else if hovered {
                 (ui.text_muted, 1.0, Dash::Solid)
             } else {
                 (ui.border_strong, 1.0, Dash::Solid)
             };
-            let fg = if active {
+            let fg = if keys_locked {
+                ui.text_muted
+            } else if active {
                 ui.accent
             } else if hovered {
                 ui.text
@@ -3398,12 +4122,12 @@ impl Customizer {
                 ui.text_2
             };
             draw_rbox(frame, r, sc, 8.0, Some(fill), Some(border));
-            draw_text(frame, r, sc, label, 12.0, fg, active, Align::Center);
+            draw_text(frame, r, sc, label, 12.0, fg, active && !keys_locked, Align::Center);
         }
 
         let cap_r = tab4_hotkey_capture_rect();
-        let cap_hot = self.hover == Some(HoverTarget::HotkeyCapture);
-        if self.capturing_hotkey {
+        let cap_hot = !keys_locked && self.hover == Some(HoverTarget::HotkeyCapture);
+        if !keys_locked && self.capturing_hotkey {
             let fill = mix(ui.win_bg, ui.accent, if ui.dark { 0.18 } else { 0.09 });
             draw_rbox(frame, cap_r, sc, 8.0, Some(fill), Some((ui.accent, 1.8, Dash::Solid)));
             draw_text(
@@ -3418,16 +4142,48 @@ impl Customizer {
             );
         } else if !matched_preset {
             let custom_lbl = format!("自定义: {}", compact_hotkey_label(self.draft.preview_key));
-            let fill = if cap_hot {
+            let fill = if keys_locked {
+                ui.surface
+            } else if cap_hot {
                 mix(ui.accent_soft, ui.accent, 0.08)
             } else {
                 ui.accent_soft
             };
-            draw_rbox(frame, cap_r, sc, 8.0, Some(fill), Some((ui.accent, 1.6, Dash::Solid)));
-            draw_text(frame, cap_r, sc, &custom_lbl, 11.8, ui.accent, true, Align::Center);
+            let border = if keys_locked {
+                (ui.border_strong, 1.0, Dash::Solid)
+            } else {
+                (ui.accent, 1.6, Dash::Solid)
+            };
+            draw_rbox(frame, cap_r, sc, 8.0, Some(fill), Some(border));
+            draw_text(
+                frame,
+                cap_r,
+                sc,
+                &custom_lbl,
+                11.8,
+                if keys_locked { ui.text_muted } else { ui.accent },
+                !keys_locked,
+                Align::Center,
+            );
         } else {
-            let fill = if cap_hot { ui.surface_hover } else { ui.win_bg };
-            let border = (if cap_hot { ui.accent } else { ui.border_strong }, 1.1, Dash::Dash);
+            let fill = if keys_locked {
+                ui.surface
+            } else if cap_hot {
+                ui.surface_hover
+            } else {
+                ui.win_bg
+            };
+            let border = (
+                if keys_locked {
+                    ui.border
+                } else if cap_hot {
+                    ui.accent
+                } else {
+                    ui.border_strong
+                },
+                1.1,
+                Dash::Dash,
+            );
             draw_rbox(frame, cap_r, sc, 8.0, Some(fill), Some(border));
             draw_text(
                 frame,
@@ -3435,7 +4191,13 @@ impl Customizer {
                 sc,
                 "自定义按键",
                 12.0,
-                if cap_hot { ui.text } else { ui.text_2 },
+                if keys_locked {
+                    ui.text_muted
+                } else if cap_hot {
+                    ui.text
+                } else {
+                    ui.text_2
+                },
                 false,
                 Align::Center,
             );
@@ -3444,22 +4206,23 @@ impl Customizer {
         // Divider + Row 2: Video Space-to-pause toggle (y: 182..244).
         frame.fill(RectF::new(206.0, 182.0, 736.0, 1.0).to_px(sc), ui.border);
         let row2 = tab4_media_space_row_rect();
-        if self.hover == Some(HoverTarget::MediaSpacePause) {
+        if !media_space_locked && self.hover == Some(HoverTarget::MediaSpacePause) {
             draw_rbox(frame, row2, sc, 7.0, Some(ui.surface_hover), None);
         }
+        let row2_text_w = if media_space_locked { 606.0 } else { 668.0 };
         draw_text(
             frame,
-            RectF::new(210.0, 193.0, 650.0, 20.0),
+            RectF::new(210.0, 193.0, row2_text_w, 20.0),
             sc,
             "视频播放时按空格暂停/继续",
             12.8,
-            ui.text,
-            true,
+            if media_space_locked { ui.text_muted } else { ui.text },
+            !media_space_locked,
             Align::Left,
         );
         draw_text(
             frame,
-            RectF::new(210.0, 215.0, 668.0, 19.0),
+            RectF::new(210.0, 215.0, row2_text_w, 19.0),
             sc,
             "开启后看视频按空格切换暂停，按 Esc 关闭窗口；关闭则保持全格式空格关窗",
             11.2,
@@ -3467,11 +4230,19 @@ impl Customizer {
             false,
             Align::Left,
         );
-        draw_toggle(
+        if media_space_locked {
+            draw_lock_badge(frame, RectF::new(824.0, 205.0, 64.0, 17.0), sc, "管理员锁定", ui);
+        }
+        draw_toggle_state(
             frame,
             RectF::new(896.0, 202.5, 42.0, 22.0),
             sc,
-            self.draft.ui.media_space_pause,
+            if self.draft.ui.media_space_pause {
+                GroupState::AllOn
+            } else {
+                GroupState::AllOff
+            },
+            media_space_locked,
             ui,
         );
 
@@ -3491,7 +4262,7 @@ impl Customizer {
         );
         draw_text(
             frame,
-            RectF::new(298.0, 267.0, 514.0, 24.0),
+            RectF::new(298.0, 267.0, if all_types_locked { 442.0 } else { 514.0 }, 24.0),
             sc,
             "关闭后按空格不再拦截该类文件，Markdown / SVG 关闭后按纯文本查看",
             11.0,
@@ -3499,11 +4270,14 @@ impl Customizer {
             false,
             Align::Left,
         );
+        if all_types_locked {
+            draw_lock_badge(frame, RectF::new(744.0, 270.5, 64.0, 17.0), sc, "管理员锁定", ui);
+        }
 
         let enabled_count = (0..TYPE_GROUPS.len())
-            .filter(|&i| type_group_on(self.draft.types, i))
+            .filter(|&i| type_group_state(self.draft.types, i) == GroupState::AllOn)
             .count();
-        let all_on = enabled_count == TYPE_GROUPS.len();
+        let can_enable_all = self.can_enable_all_types();
         draw_text(
             frame,
             RectF::new(812.0, 267.0, 48.0, 24.0),
@@ -3516,22 +4290,22 @@ impl Customizer {
         );
 
         let all_r = tab4_enable_all_rect();
-        let all_hot = !all_on && self.hover == Some(HoverTarget::EnableAllTypes);
-        let all_fill = if all_on {
+        let all_hot = can_enable_all && self.hover == Some(HoverTarget::EnableAllTypes);
+        let all_fill = if !can_enable_all {
             ui.surface
         } else if all_hot {
             ui.accent_soft
         } else {
             ui.win_bg
         };
-        let all_border = if all_on {
+        let all_border = if !can_enable_all {
             (ui.border, 1.0, Dash::Solid)
         } else if all_hot {
             (ui.accent, 1.1, Dash::Solid)
         } else {
             (ui.border_strong, 1.0, Dash::Solid)
         };
-        let all_fg = if all_on {
+        let all_fg = if !can_enable_all {
             ui.text_muted
         } else if all_hot {
             ui.accent
@@ -3545,36 +4319,53 @@ impl Customizer {
 
         for (i, group) in TYPE_GROUPS.iter().enumerate() {
             let cell = tab4_type_group_rect(i);
-            let on = type_group_on(self.draft.types, i);
-            let hovered = self.hover == Some(HoverTarget::TypeGroup(i));
-            let fill = if hovered {
+            let state = type_group_state(self.draft.types, i);
+            let all_locked = self.type_group_all_locked(i);
+            let any_locked = self.type_group_any_locked(i);
+            let hovered = !all_locked && self.hover == Some(HoverTarget::TypeGroup(i));
+            let active_look = state != GroupState::AllOff;
+
+            let fill = if all_locked {
+                ui.surface
+            } else if hovered {
                 ui.surface_hover
-            } else if on {
+            } else if active_look {
                 ui.win_bg
             } else {
                 ui.surface
             };
-            let border = if hovered {
-                (if on { ui.accent } else { ui.text_muted }, 1.1, Dash::Solid)
-            } else if on {
+            let border = if all_locked {
+                (ui.border, 1.0, Dash::Solid)
+            } else if hovered {
+                (if active_look { ui.accent } else { ui.text_muted }, 1.15, Dash::Solid)
+            } else if state == GroupState::Partial {
+                (mix(ui.border_strong, ui.accent, 0.55), 1.15, Dash::Solid)
+            } else if state == GroupState::AllOn {
                 (ui.border_strong, 1.0, Dash::Solid)
             } else {
                 (ui.border, 1.0, Dash::Solid)
             };
             draw_rbox(frame, cell, sc, 8.0, Some(fill), Some(border));
+
+            let has_bottom_badge = all_locked || any_locked || state == GroupState::Partial;
+            let hint_w = if all_locked || any_locked {
+                cell.w - 90.0
+            } else {
+                cell.w - 66.0
+            };
             draw_text(
                 frame,
                 RectF::new(cell.x + 12.0, cell.y + 11.0, cell.w - 66.0, 20.0),
                 sc,
                 group.title,
                 12.4,
-                if on { ui.text } else { ui.text_muted },
-                on,
+                if all_locked || !active_look { ui.text_muted } else { ui.text },
+                !all_locked && active_look,
                 Align::Left,
             );
             draw_text(
                 frame,
-                RectF::new(cell.x + 12.0, cell.y + 34.0, cell.w - 66.0, 18.0),
+                RectF::new(cell.x + 12.0, cell.y + 34.0, hint_w, 18.0),
                 sc,
                 group.hint,
                 10.8,
@@ -3582,13 +4373,52 @@ impl Customizer {
                 false,
                 Align::Left,
             );
-            draw_toggle(
+
+            let toggle_y = if has_bottom_badge {
+                cell.y + 12.0
+            } else {
+                cell.cy() - 10.0
+            };
+            draw_toggle_state(
                 frame,
-                RectF::new(cell.right() - 48.0, cell.cy() - 10.0, 36.0, 20.0),
+                RectF::new(cell.right() - 48.0, toggle_y, 36.0, 20.0),
                 sc,
-                on,
+                state,
+                all_locked,
                 ui,
             );
+
+            if all_locked {
+                draw_lock_badge(
+                    frame,
+                    RectF::new(cell.right() - 74.0, cell.y + 38.0, 64.0, 16.0),
+                    sc,
+                    "管理员锁定",
+                    ui,
+                );
+            } else if state == GroupState::Partial {
+                let badge_w = if any_locked { 58.0 } else { 36.0 };
+                let badge_x = cell.right() - 12.0 - badge_w;
+                let badge_r = RectF::new(badge_x, cell.y + 38.0, badge_w, 16.0);
+                let badge_lbl = if any_locked { "部分·锁定" } else { "部分" };
+                draw_rbox(
+                    frame,
+                    badge_r,
+                    sc,
+                    8.0,
+                    Some(ui.accent_soft),
+                    Some((mix(ui.border, ui.accent, 0.35), 1.0, Dash::Solid)),
+                );
+                draw_text(frame, badge_r, sc, badge_lbl, 9.6, ui.accent, true, Align::Center);
+            } else if any_locked {
+                draw_lock_badge(
+                    frame,
+                    RectF::new(cell.right() - 68.0, cell.y + 38.0, 56.0, 16.0),
+                    sc,
+                    "部分锁定",
+                    ui,
+                );
+            }
         }
     }
 }
@@ -3718,7 +4548,12 @@ impl Customizer {
                 if tab3_clear_cache_btn_rect().contains(x, y) {
                     return Some(HoverTarget::ClearWordCache);
                 }
-                for i in 0..7 {
+                for i in 0..THIRD_PARTY_MANAGERS.len() {
+                    if tab3_fm_chip_rect(i).contains(x, y) {
+                        return Some(HoverTarget::FileManagerChip(i));
+                    }
+                }
+                for i in 0..6 {
                     if tab3_row_rect(i).contains(x, y) {
                         return Some(HoverTarget::PreviewRow(i));
                     }
@@ -3776,6 +4611,11 @@ impl Customizer {
             self.capturing_hotkey = false;
             self.hotkey_error = None;
             self.invalidate();
+        }
+
+        // Administrator-locked controls are visually muted and ignore all clicks/drags.
+        if hit.is_some_and(|target| self.is_target_locked(target)) {
+            return WinAction::None;
         }
 
         match hit {
@@ -3870,15 +4710,23 @@ impl Customizer {
                 match ws {
                     WinSize::Custom => {
                         let (ew, eh) = self.draft.ui.effective_dimensions();
-                        self.draft.ui.custom_width = ew;
-                        self.draft.ui.custom_height = eh;
+                        if !self.is_locked("ui", "custom_width") {
+                            self.draft.ui.custom_width = ew;
+                        }
+                        if !self.is_locked("ui", "custom_height") {
+                            self.draft.ui.custom_height = eh;
+                        }
                         self.draft.ui.win_size = WinSize::Custom;
                     }
                     preset => {
                         let (pw, ph) = preset.dimensions();
                         self.draft.ui.win_size = preset;
-                        self.draft.ui.custom_width = pw;
-                        self.draft.ui.custom_height = ph;
+                        if !self.is_locked("ui", "custom_width") {
+                            self.draft.ui.custom_width = pw;
+                        }
+                        if !self.is_locked("ui", "custom_height") {
+                            self.draft.ui.custom_height = ph;
+                        }
                     }
                 }
                 self.invalidate();
@@ -3939,10 +4787,6 @@ impl Customizer {
                     3 => self.draft.ui.img_auto_hide_bar = !self.draft.ui.img_auto_hide_bar,
                     4 => self.draft.autoplay = !self.draft.autoplay,
                     5 => {
-                        let next = !self.draft.apps.on(FileManager::Everything);
-                        self.draft.apps.set(FileManager::Everything, next);
-                    }
-                    6 => {
                         if super::package::packaged() {
                             return WinAction::OpenStartupSettings;
                         }
@@ -3951,6 +4795,14 @@ impl Customizer {
                     _ => {}
                 }
                 self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::FileManagerChip(idx)) => {
+                if let Some(&(fm, _, _)) = THIRD_PARTY_MANAGERS.get(idx) {
+                    let next = !self.draft.apps.on(fm);
+                    self.draft.apps.set(fm, next);
+                    self.invalidate();
+                }
                 WinAction::None
             }
             Some(HoverTarget::OpenConfigFile) => match &self.path {
@@ -3962,15 +4814,15 @@ impl Customizer {
                 let (removed, failed) = clear_word_cache();
                 self.word_cache = scan_word_cache();
                 if removed > 0 && failed == 0 {
-                    self.show_toast("已清理 Word 精确页缓存");
+                    self.show_toast("已清理 Office 精确页缓存");
                 } else if removed > 0 && failed > 0 {
                     self.show_toast(format!("已清理 {removed} 个缓存文件，另有 {failed} 个正在使用中"));
                 } else if failed > 0 {
                     self.show_toast("缓存文件正在预览中，请关闭对应预览窗后再清理");
                 } else if before == 0 {
-                    self.show_toast("当前暂无 Word 精确页缓存");
+                    self.show_toast("当前暂无 Office 精确页缓存");
                 } else {
-                    self.show_toast("已清理 Word 精确页缓存");
+                    self.show_toast("已清理 Office 精确页缓存");
                 }
                 self.invalidate();
                 WinAction::None
@@ -3996,10 +4848,12 @@ impl Customizer {
                 WinAction::None
             }
             Some(HoverTarget::EnableAllTypes) => {
-                if !self.all_type_groups_on() {
+                if self.can_enable_all_types() {
                     for g in TYPE_GROUPS {
                         for &k in g.keys {
-                            self.draft.types.set(k, true);
+                            if !self.is_locked("types", k) {
+                                self.draft.types.set(k, true);
+                            }
                         }
                     }
                     self.invalidate();
@@ -4008,9 +4862,17 @@ impl Customizer {
             }
             Some(HoverTarget::TypeGroup(idx)) => {
                 if let Some(group) = TYPE_GROUPS.get(idx) {
-                    let next = !type_group_on(self.draft.types, idx);
+                    // Clicking Partial or AllOff enables all unlocked keys; clicking AllOn disables them.
+                    let all_unlocked_on = group
+                        .keys
+                        .iter()
+                        .filter(|&&k| !self.is_locked("types", k))
+                        .all(|&k| self.draft.types.is_on(k));
+                    let next = !all_unlocked_on;
                     for &k in group.keys {
-                        self.draft.types.set(k, next);
+                        if !self.is_locked("types", k) {
+                            self.draft.types.set(k, next);
+                        }
                     }
                     self.invalidate();
                 }
@@ -4256,6 +5118,9 @@ impl Customizer {
                 }
                 Some(_) => cursor::closed_hand(),
                 None => match self.hover {
+                    Some(target) if self.is_target_locked(target) => {
+                        LoadCursorW(None, IDC_ARROW).unwrap_or_default()
+                    }
                     Some(HoverTarget::Button(..) | HoverTarget::ToolbarGrip | HoverTarget::TocGrip | HoverTarget::SettingsGear) => {
                         cursor::open_hand()
                     }
@@ -4265,7 +5130,7 @@ impl Customizer {
                     Some(HoverTarget::Save) if !self.is_dirty() => {
                         LoadCursorW(None, IDC_ARROW).unwrap_or_default()
                     }
-                    Some(HoverTarget::EnableAllTypes) if self.all_type_groups_on() => {
+                    Some(HoverTarget::EnableAllTypes) if !self.can_enable_all_types() => {
                         LoadCursorW(None, IDC_ARROW).unwrap_or_default()
                     }
                     Some(_) => LoadCursorW(None, IDC_HAND).unwrap_or_default(),
@@ -4419,6 +5284,7 @@ pub fn run(_updated_from: Option<&str>) {
             geom: LayoutGeom::default(),
             toast: None,
             word_cache: scan_word_cache(),
+            office: detect_office_availability(),
             confirm_close: false,
             editing: None,
             editing_select_all: false,
@@ -4427,6 +5293,7 @@ pub fn run(_updated_from: Option<&str>) {
             capturing_hotkey: false,
             hotkey_error: None,
             suppress_next_syschar: false,
+            suppress_next_syskeyup: false,
             timer_on: false,
             tracking_mouse: false,
         };
@@ -4612,6 +5479,8 @@ extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             WM_KILLFOCUS => {
                 with_app(|a| {
+                    a.suppress_next_syschar = false;
+                    a.suppress_next_syskeyup = false;
                     if a.capturing_hotkey {
                         a.capturing_hotkey = false;
                         a.hotkey_error = None;
@@ -4636,9 +5505,34 @@ extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 execute_win_action(hwnd, action);
                 LRESULT(0)
             }
-            WM_SYSKEYUP => {
-                with_app(|a| a.suppress_next_syschar = false);
+            WM_KEYUP => {
+                let vk = wparam.0 as u16;
+                if matches!(VIRTUAL_KEY(vk), VK_MENU | VK_LMENU | VK_RMENU) {
+                    with_app(|a| a.suppress_next_syskeyup = false);
+                }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_SYSKEYUP => {
+                let vk = wparam.0 as u16;
+                let swallow = with_app(|a| {
+                    a.suppress_next_syschar = false;
+                    if a.capturing_hotkey {
+                        true
+                    } else if a.suppress_next_syskeyup {
+                        if matches!(VIRTUAL_KEY(vk), VK_MENU | VK_LMENU | VK_RMENU) {
+                            a.suppress_next_syskeyup = false;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if swallow {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
             }
             WM_SYSCHAR => {
                 let swallow = with_app(|a| {
@@ -5017,5 +5911,139 @@ extern "system" fn admin_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_groups_cover_all_32_switches_without_duplicates() {
+        let mut seen: Vec<&str> = Vec::new();
+        for g in TYPE_GROUPS {
+            for &k in g.keys {
+                assert!(
+                    !seen.contains(&k),
+                    "duplicate switch key in TYPE_GROUPS: {k}"
+                );
+                assert!(
+                    SWITCHES.iter().any(|sw| sw.name == k),
+                    "unknown switch key in TYPE_GROUPS: {k}"
+                );
+                seen.push(k);
+            }
+        }
+        for sw in SWITCHES {
+            assert!(
+                seen.contains(&sw.name),
+                "SWITCHES key missing from TYPE_GROUPS: {}",
+                sw.name
+            );
+        }
+        assert_eq!(seen.len(), SWITCHES.len());
+        assert!(TYPE_GROUPS[11].keys.contains(&"other"));
+    }
+
+    #[test]
+    fn type_group_state_distinguishes_all_on_partial_and_all_off() {
+        let all_on = TypeSet::default();
+        for i in 0..TYPE_GROUPS.len() {
+            assert_eq!(type_group_state(all_on, i), GroupState::AllOn);
+        }
+
+        let no_svg = all_on.without("svg");
+        assert_eq!(type_group_state(no_svg, 6), GroupState::Partial);
+        assert!(
+            !(0..TYPE_GROUPS.len()).all(|i| type_group_state(no_svg, i) == GroupState::AllOn)
+        );
+
+        let no_other = all_on.without("other");
+        assert_eq!(type_group_state(no_other, 11), GroupState::Partial);
+
+        let mut no_images = all_on;
+        for &k in TYPE_GROUPS[6].keys {
+            no_images.set(k, false);
+        }
+        assert_eq!(type_group_state(no_images, 6), GroupState::AllOff);
+    }
+
+    #[test]
+    fn settings_is_dirty_ignores_locked_keys_and_tracks_all_four_apps() {
+        let committed = Settings::default();
+        let mut draft = committed.clone();
+        draft.autoplay = false;
+        draft.types.set("other", false);
+        draft.apps.set(FileManager::FilePilot, true);
+        draft.ui.docx_exact_mode = false;
+
+        let all_locked = [
+            ("media", "autoplay"),
+            ("types", "other"),
+            ("apps", "filepilot"),
+            ("ui", "docx_exact_mode"),
+        ];
+        assert!(!settings_is_dirty(&draft, &committed, &all_locked));
+
+        // Any single unlocked change makes draft dirty.
+        for &(fm, key, _) in &THIRD_PARTY_MANAGERS {
+            assert_eq!(FileManager::from_setting(key), Some(fm));
+            let mut app_draft = committed.clone();
+            app_draft.apps.set(fm, true);
+            assert!(settings_is_dirty(&app_draft, &committed, &[]));
+            assert!(!settings_is_dirty(&app_draft, &committed, &[("apps", key)]));
+        }
+    }
+
+    #[test]
+    fn office_availability_badges_cover_all_four_states() {
+        assert_eq!(
+            OfficeAvailability { word: true, powerpoint: true }.badge(),
+            ("Word + PPT 已就绪", true)
+        );
+        assert_eq!(
+            OfficeAvailability { word: true, powerpoint: false }.badge(),
+            ("Word 已就绪", true)
+        );
+        assert_eq!(
+            OfficeAvailability { word: false, powerpoint: true }.badge(),
+            ("PowerPoint 已就绪", true)
+        );
+        assert_eq!(
+            OfficeAvailability { word: false, powerpoint: false }.badge(),
+            ("未检测到 Office（仅用原生极速渲染）", false)
+        );
+    }
+
+    #[test]
+    fn tab3_geometry_fits_zero_scroll_viewport_without_overlap() {
+        let c1 = tab3_card1_rect();
+        let c2 = tab3_fm_card_rect();
+        let c3 = tab3_mgmt_card_rect();
+        let footer_y = LOGICAL_H - FOOTER_H;
+
+        assert_eq!((c1.y, c1.bottom()), (92.0, 424.0));
+        assert_eq!((c2.y, c2.bottom()), (434.0, 516.0));
+        assert_eq!((c3.y, c3.bottom()), (526.0, 614.0));
+        assert!(c1.bottom() < c2.y);
+        assert!(c2.bottom() < c3.y);
+        assert!(c3.bottom() <= footer_y - 16.0);
+
+        for i in 0..6 {
+            let r = tab3_row_rect(i);
+            assert!(r.y >= c1.y && r.bottom() <= c1.bottom());
+        }
+        let mut prev_right = c2.x;
+        for i in 0..THIRD_PARTY_MANAGERS.len() {
+            let chip = tab3_fm_chip_rect(i);
+            assert!(chip.x > prev_right);
+            assert!(chip.y >= c2.y && chip.bottom() <= c2.bottom());
+            assert!(chip.right() <= c2.right() - 18.0 + 0.01);
+            prev_right = chip.right();
+        }
+        let open_btn = tab3_open_file_btn_rect();
+        let clear_btn = tab3_clear_cache_btn_rect();
+        assert!(open_btn.y >= c3.y && open_btn.bottom() < clear_btn.y);
+        assert!(clear_btn.bottom() <= c3.bottom());
     }
 }

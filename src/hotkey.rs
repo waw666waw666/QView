@@ -139,7 +139,10 @@ impl Hotkey {
     fn free(self) -> Result<Hotkey, String> {
         match map_entry(self.vk, self.mods) {
             Some(e) if e.action != Action::PreviewKey => Err(format!("{} already {} in the Preview", self.label(), e.does)),
-            _ => Ok(self),
+            _ => match extra_viewer_conflict(self.vk, self.mods) {
+                Some(does) => Err(format!("{} already {} in the Preview", self.label(), does)),
+                None => Ok(self),
+            },
         }
     }
 
@@ -254,6 +257,35 @@ fn map_entry(vk: u16, held: Modifiers) -> Option<&'static Entry> {
                 Held::AnyButAlt => !held.alt,
             }
     })
+}
+
+/// Additional Preview shortcuts handled outside [`KEYS`] (search, mode toggles, Hex, help, system close)
+/// so the Settings hotkey picker never lets a user shadow them.
+fn extra_viewer_conflict(code: u16, held: Modifiers) -> Option<&'static str> {
+    let none = !held.any();
+    let ctrl = held.ctrl && !held.shift && !held.alt && !held.win;
+    let ctrl_shift = held.ctrl && held.shift && !held.alt && !held.win;
+    let alt = held.alt && !held.ctrl && !held.shift && !held.win;
+    match code {
+        0x46 if ctrl => Some("opens search"),                 // Ctrl+F
+        0x4C if ctrl => Some("reveals the file"),             // Ctrl+L
+        0x48 if ctrl_shift => Some("toggles Hex view"),       // Ctrl+Shift+H
+        0x4C if ctrl_shift => Some("toggles the outline"),    // Ctrl+Shift+L
+        vk::TAB if held.ctrl && !held.alt && !held.win => Some("switches tabs"),
+        0x5A if alt => Some("toggles line wrap"),             // Alt+Z
+        0x73 if alt => Some("closes the window"),             // Alt+F4
+        vk::F1 if none => Some("opens the shortcut sheet"),   // F1
+        0x4D if none => Some("switches preview mode or mute"),// M
+        0x43 if none => Some("toggles AI filter"),            // C
+        0x52 if none => Some("rotates the page or image"),    // R
+        0x42 if none => Some("toggles transparency grid"),    // B
+        0x54 if none => Some("toggles the theme"),            // T
+        0x4B if none => Some("toggles media playback"),       // K
+        0x53 if none => Some("cycles playback speed"),        // S
+        0x49 if none => Some("shows image info"),             // I
+        0x31 if none => Some("toggles 1:1 actual size"),      // 1
+        _ => None,
+    }
 }
 
 /// The key names the settings file takes. Esc, the arrows, Home/End/Page keys, Delete and

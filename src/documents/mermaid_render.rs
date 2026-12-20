@@ -23,6 +23,14 @@ use super::{
     Align, Brush, Color, Dash, Family, Item, Measure, Pen, Rect, Seg, TextStyle, Vector,
 };
 
+/// Safety caps preventing CPU/RAM DoS on giant or adversarial Mermaid blocks.
+const MAX_FLOW_NODES: usize = 120;
+const MAX_FLOW_EDGES: usize = 300;
+const MAX_SEQ_ACTORS: usize = 24;
+const MAX_SEQ_MESSAGES: usize = 200;
+const MAX_SEQ_EVENTS: usize = 400;
+const MAX_PIE_SLICES: usize = 32;
+
 // ---------------------------------------------------------------------------------------------
 // Diagram type detection & dispatch
 
@@ -177,43 +185,56 @@ fn clean_label(raw: &str) -> String {
         .replace("&gt;", ">")
 }
 
+fn fit_prefix_chars(s: &str, max_w: i32, style: &TextStyle, m: &dyn Measure) -> usize {
+    if s.is_empty() || max_w <= 0 {
+        return 0;
+    }
+    if m.text_width(s, style) <= max_w {
+        return s.len();
+    }
+    let ends: Vec<usize> = s.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+    let (mut lo, mut hi) = (0usize, ends.len());
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if m.text_width(&s[..ends[mid - 1]], style) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        ends[0]
+    } else {
+        ends[lo - 1]
+    }
+}
+
 fn wrap_label(text: &str, max_w: i32, style: &TextStyle, m: &dyn Measure) -> Vec<String> {
     let max_w = max_w.max(24);
     let mut lines = Vec::new();
     for para in text.split('\n') {
-        let trimmed = para.trim();
-        if trimmed.is_empty() {
+        let mut rest = para.trim();
+        if rest.is_empty() {
             continue;
         }
-        if m.text_width(trimmed, style) <= max_w {
-            lines.push(trimmed.to_string());
-            continue;
-        }
-        let mut cur = String::new();
-        for ch in trimmed.chars() {
-            let mut next = cur.clone();
-            next.push(ch);
-            if !cur.is_empty() && m.text_width(&next, style) > max_w {
-                if let Some(sp) = cur.rfind(' ') {
-                    if sp > 0 && cur[..sp].chars().count() >= 2 {
-                        let left = cur[..sp].trim_end().to_string();
-                        let carry = cur[sp + 1..].to_string();
-                        lines.push(left);
-                        cur = carry;
-                        cur.push(ch);
-                        continue;
+        while !rest.is_empty() {
+            if m.text_width(rest, style) <= max_w {
+                lines.push(rest.to_string());
+                break;
+            }
+            let mut cut = fit_prefix_chars(rest, max_w, style, m);
+            if cut < rest.len() {
+                if let Some(sp) = rest[..cut].rfind(' ') {
+                    if sp > 0 && rest[..sp].chars().count() >= 2 {
+                        cut = sp;
                     }
                 }
-                lines.push(std::mem::take(&mut cur));
-                if ch != ' ' {
-                    cur.push(ch);
-                }
-            } else {
-                cur = next;
             }
-        }
-        if !cur.trim().is_empty() {
-            lines.push(cur.trim().to_string());
+            let piece = rest[..cut].trim_end();
+            if !piece.is_empty() {
+                lines.push(piece.to_string());
+            }
+            rest = rest[cut..].trim_start();
         }
     }
     if lines.is_empty() {
@@ -401,7 +422,7 @@ impl FlowGraph {
         label: Option<String>,
         shape: Option<NodeShape>,
         active_sg: Option<usize>,
-    ) -> usize {
+    ) -> Option<usize> {
         if let Some(&idx) = self.index.get(id) {
             if let Some(sh) = shape {
                 self.nodes[idx].shape = sh;
@@ -419,7 +440,10 @@ impl FlowGraph {
                     }
                 }
             }
-            return idx;
+            return Some(idx);
+        }
+        if self.nodes.len() >= MAX_FLOW_NODES {
+            return None;
         }
         let idx = self.nodes.len();
         let sh = shape.unwrap_or(NodeShape::Rect);
@@ -433,10 +457,16 @@ impl FlowGraph {
         if let Some(sg) = active_sg {
             self.subgraphs[sg].members.push(idx);
         }
-        idx
+        Some(idx)
     }
 
-    fn new_state_dot(&mut self, is_end: bool, active_sg: Option<usize>) -> usize {
+    fn push_edge(&mut self, edge: FlowEdge) {
+        if self.edges.len() < MAX_FLOW_EDGES {
+            self.edges.push(edge);
+        }
+    }
+
+    fn new_state_dot(&mut self, is_end: bool, active_sg: Option<usize>) -> Option<usize> {
         self.state_dot_seq += 1;
         let id = format!("__dot_{}", self.state_dot_seq);
         let shape = if is_end { NodeShape::EndDot } else { NodeShape::StartDot };
@@ -594,17 +624,21 @@ fn parse_state_stmt(s: &str, graph: &mut FlowGraph, sg_stack: &mut Vec<usize>, a
             None => (rhs_all, None),
         };
         if !lhs.is_empty() && !rhs.is_empty() {
-            let from = if lhs == "[*]" {
+            let Some(from) = (if lhs == "[*]" {
                 graph.new_state_dot(false, active_sg)
             } else {
                 graph.ensure_node(lhs, None, Some(NodeShape::Rounded), active_sg)
+            }) else {
+                return;
             };
-            let to = if rhs == "[*]" {
+            let Some(to) = (if rhs == "[*]" {
                 graph.new_state_dot(true, active_sg)
             } else {
                 graph.ensure_node(rhs, None, Some(NodeShape::Rounded), active_sg)
+            }) else {
+                return;
             };
-            graph.edges.push(FlowEdge {
+            graph.push_edge(FlowEdge {
                 from,
                 to,
                 label,
@@ -641,7 +675,10 @@ fn parse_flow_stmt(stmt: &str, graph: &mut FlowGraph, active_sg: Option<usize>) 
         };
         for &src in &sources {
             for &dst in &targets {
-                graph.edges.push(FlowEdge {
+                if graph.edges.len() >= MAX_FLOW_EDGES {
+                    break;
+                }
+                graph.push_edge(FlowEdge {
                     from: src,
                     to: dst,
                     label: edge_spec.label.clone(),
@@ -750,7 +787,7 @@ fn parse_node_ref<'a>(
         rest = &after_cls[cls_end..];
     }
 
-    let node_idx = graph.ensure_node(id, label, shape, active_sg);
+    let node_idx = graph.ensure_node(id, label, shape, active_sg)?;
     Some((node_idx, rest))
 }
 
@@ -931,23 +968,25 @@ fn assign_layers(n: usize, edges: &[FlowEdge], back: &[bool]) -> Vec<Vec<usize>>
         }
     }
     let mut slot = vec![0usize; n];
+    let mut bary = vec![0.0f32; n];
     for _ in 0..2 {
         for l in 0..layers.len() {
             for (pos, &u) in layers[l].iter().enumerate() {
                 slot[u] = pos;
             }
             if l + 1 < layers.len() {
-                layers[l + 1].sort_by(|&a, &b| {
-                    let avg = |u: usize| -> f32 {
-                        let ps: Vec<usize> = preds[u].iter().copied().filter(|&p| layer[p] == l).collect();
-                        if ps.is_empty() {
-                            slot[u] as f32
-                        } else {
-                            ps.iter().map(|&p| slot[p] as f32).sum::<f32>() / ps.len() as f32
+                for &u in &layers[l + 1] {
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0usize;
+                    for &p in &preds[u] {
+                        if layer[p] == l {
+                            sum += slot[p] as f32;
+                            cnt += 1;
                         }
-                    };
-                    avg(a).total_cmp(&avg(b)).then_with(|| a.cmp(&b))
-                });
+                    }
+                    bary[u] = if cnt == 0 { slot[u] as f32 } else { sum / cnt as f32 };
+                }
+                layers[l + 1].sort_by(|&a, &b| bary[a].total_cmp(&bary[b]).then_with(|| a.cmp(&b)));
             }
         }
         for l in (0..layers.len()).rev() {
@@ -955,17 +994,18 @@ fn assign_layers(n: usize, edges: &[FlowEdge], back: &[bool]) -> Vec<Vec<usize>>
                 slot[u] = pos;
             }
             if l > 0 {
-                layers[l - 1].sort_by(|&a, &b| {
-                    let avg = |u: usize| -> f32 {
-                        let ss: Vec<usize> = succs[u].iter().copied().filter(|&s| layer[s] == l).collect();
-                        if ss.is_empty() {
-                            slot[u] as f32
-                        } else {
-                            ss.iter().map(|&s| slot[s] as f32).sum::<f32>() / ss.len() as f32
+                for &u in &layers[l - 1] {
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0usize;
+                    for &s in &succs[u] {
+                        if layer[s] == l {
+                            sum += slot[s] as f32;
+                            cnt += 1;
                         }
-                    };
-                    avg(a).total_cmp(&avg(b)).then_with(|| a.cmp(&b))
-                });
+                    }
+                    bary[u] = if cnt == 0 { slot[u] as f32 } else { sum / cnt as f32 };
+                }
+                layers[l - 1].sort_by(|&a, &b| bary[a].total_cmp(&bary[b]).then_with(|| a.cmp(&b)));
             }
         }
     }
@@ -985,19 +1025,19 @@ fn layout_flowchart_pass(
     m: &dyn Measure,
 ) -> (Vec<PlacedNode>, TextStyle, i32, i32) {
     let horizontal = matches!(graph.dir, Dir::LR | Dir::RL);
-    let font_px = (12.0 * s).round().max(9.0) as i32;
+    let font_px = (12.0 * s).round().max(6.0) as i32;
     let style = TextStyle { size: font_px, family: Family::Sans, align: Align::Center, ..TextStyle::default() };
     let lh = m.line_height(&style).max(font_px);
-    let max_label_w = ((if horizontal { 126.0 } else { 164.0 }) * s).round().max(60.0) as i32;
-    let pad_x = (14.0 * s).round().max(8.0) as i32;
-    let pad_y = (8.0 * s).round().max(5.0) as i32;
-    let min_w = (68.0 * s).round().max(42.0) as i32;
-    let min_h = (32.0 * s).round().max(24.0) as i32;
+    let max_label_w = ((if horizontal { 126.0 } else { 164.0 }) * s).round().max(42.0) as i32;
+    let pad_x = (14.0 * s).round().max(4.0) as i32;
+    let pad_y = (8.0 * s).round().max(3.0) as i32;
+    let min_w = (68.0 * s).round().max(26.0) as i32;
+    let min_h = (32.0 * s).round().max(18.0) as i32;
 
     let mut sizes: Vec<(i32, i32, Vec<String>)> = Vec::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
         if matches!(node.shape, NodeShape::StartDot | NodeShape::EndDot) {
-            let d = (18.0 * s).round().max(12.0) as i32;
+            let d = (18.0 * s).round().max(10.0) as i32;
             sizes.push((d, d, Vec::new()));
             continue;
         }
@@ -1010,12 +1050,12 @@ fn layout_flowchart_pass(
                 ((text_h as f32 * 1.55) + 22.0 * s).round().max(min_h as f32 * 1.35) as i32,
             ),
             NodeShape::Circle => {
-                let d = (text_w.max(text_h) + (22.0 * s).round() as i32).max(min_h + 10);
+                let d = (text_w.max(text_h) + (22.0 * s).round() as i32).max(min_h + 6);
                 (d, d)
             }
             NodeShape::Database => (
                 (text_w + 2 * pad_x).max(min_w),
-                (text_h + 2 * pad_y + (12.0 * s).round() as i32).max(min_h + 10),
+                (text_h + 2 * pad_y + (12.0 * s).round() as i32).max(min_h + 6),
             ),
             NodeShape::Hexagon => (
                 (text_w + 2 * pad_x + (18.0 * s).round() as i32).max(min_w),
@@ -1026,9 +1066,9 @@ fn layout_flowchart_pass(
         sizes.push((w, h, lines));
     }
 
-    let gap_main = (if horizontal { 48.0 } else { 42.0 } * s).round().max(24.0) as i32;
-    let gap_cross = (24.0 * s).round().max(12.0) as i32;
-    let outer_pad = (14.0 * s).round().max(8.0) as i32;
+    let gap_main = (if horizontal { 48.0 } else { 42.0 } * s).round().max(16.0) as i32;
+    let gap_cross = (24.0 * s).round().max(8.0) as i32;
+    let outer_pad = (14.0 * s).round().max(4.0) as i32;
 
     let mut ordered_layers: Vec<&Vec<usize>> = layers.iter().collect();
     if matches!(graph.dir, Dir::BT | Dir::RL) {
@@ -1096,35 +1136,44 @@ fn layout_flowchart_pass(
     (placed, style, total_w, total_h)
 }
 
-fn render_flowchart(
-    src: &str,
-    is_state: bool,
+struct RoutedEdge {
+    p0: (f32, f32),
+    c1: (f32, f32),
+    c2: (f32, f32),
+    p3: (f32, f32),
+}
+
+struct FlowGeometry {
+    placed: Vec<PlacedNode>,
+    node_style: TextStyle,
+    sg_rects: Vec<Option<Rect>>,
+    edges: Vec<RoutedEdge>,
+    pills: Vec<(Rect, String)>,
+    edge_label_style: TextStyle,
+    edge_lh: i32,
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+fn compute_flowchart_geometry(
+    graph: &FlowGraph,
+    layers: &[Vec<usize>],
+    back: &[bool],
+    eff_scale: f32,
     max_w: i32,
-    scale: f32,
     ui: &UiColors,
-    pal: &Palette,
     m: &dyn Measure,
-) -> Option<(i32, Vec<Item>)> {
-    let graph = parse_flowchart(src, is_state)?;
-    let back = find_back_edges(graph.nodes.len(), &graph.edges);
-    let layers = assign_layers(graph.nodes.len(), &graph.edges, &back);
-
-    let mut eff_scale = scale;
-    let (mut placed, mut node_style, raw_w, mut total_h) =
-        layout_flowchart_pass(&graph, &layers, eff_scale, max_w, m);
-    if raw_w > max_w {
-        let ratio = (max_w as f32 / raw_w as f32).clamp(0.58, 1.0);
-        eff_scale = scale * ratio;
-        let res = layout_flowchart_pass(&graph, &layers, eff_scale, max_w, m);
-        placed = res.0;
-        node_style = res.1;
-        total_h = res.3;
-    }
-
-    // Compute subgraph frames and shift graph if any frame extends above y=4 or left of x=4.
-    let sg_pad_x = (12.0 * eff_scale).round().max(6.0) as i32;
-    let sg_pad_top = (26.0 * eff_scale).round().max(18.0) as i32;
-    let sg_pad_bot = (12.0 * eff_scale).round().max(6.0) as i32;
+) -> FlowGeometry {
+    let (placed, node_style, _, _) = layout_flowchart_pass(graph, layers, eff_scale, max_w, m);
+    let sg_pad_x = (12.0 * eff_scale).round().max(5.0) as i32;
+    let sg_pad_top = (26.0 * eff_scale).round().max(14.0) as i32;
+    let sg_pad_bot = (12.0 * eff_scale).round().max(5.0) as i32;
     let mut sg_rects: Vec<Option<Rect>> = Vec::with_capacity(graph.subgraphs.len());
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
@@ -1153,7 +1202,12 @@ fn render_flowchart(
             r = r.max(nr.right());
             b = b.max(nr.bottom());
         }
-        let rect = Rect::new(l - sg_pad_x, t - sg_pad_top, (r - l) + 2 * sg_pad_x, (b - t) + sg_pad_top + sg_pad_bot);
+        let rect = Rect::new(
+            l - sg_pad_x,
+            t - sg_pad_top,
+            (r - l) + 2 * sg_pad_x,
+            (b - t) + sg_pad_top + sg_pad_bot,
+        );
         min_x = min_x.min(rect.x);
         min_y = min_y.min(rect.y);
         max_x = max_x.max(rect.right());
@@ -1161,10 +1215,174 @@ fn render_flowchart(
         sg_rects.push(Some(rect));
     }
 
+    // Group edges between the same unordered node pair so parallel/bidirectional edges
+    // separate cleanly instead of stacking arrows or label pills on top of each other.
+    let mut fwd_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut back_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    for (ei, e) in graph.edges.iter().enumerate() {
+        if e.from == e.to {
+            continue;
+        }
+        let pair = (e.from.min(e.to), e.from.max(e.to));
+        if back[ei] {
+            *back_counts.entry(pair).or_insert(0) += 1;
+        } else {
+            *fwd_counts.entry(pair).or_insert(0) += 1;
+        }
+    }
+    let mut fwd_seen: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut back_seen: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut self_seen: HashMap<usize, usize> = HashMap::new();
+
+    let horizontal = matches!(graph.dir, Dir::LR | Dir::RL);
+    let arrow_sz = (8.0 * eff_scale).max(4.5);
+    let curve_pad = (arrow_sz * 0.6 + (2.4 * eff_scale).max(2.0)).ceil() as i32;
+    let edge_label_style = TextStyle {
+        size: (10.5 * eff_scale).round().max(7.0) as i32,
+        family: Family::Sans,
+        color: ui.text_2,
+        align: Align::Center,
+        ..TextStyle::default()
+    };
+    let edge_lh = m.line_height(&edge_label_style).max(edge_label_style.size);
+    let mut edges: Vec<RoutedEdge> = Vec::with_capacity(graph.edges.len());
+    let mut pills: Vec<(Rect, String)> = Vec::new();
+
+    for (ei, edge) in graph.edges.iter().enumerate() {
+        let sr = placed[edge.from].rect;
+        let dr = placed[edge.to].rect;
+        let pair = (edge.from.min(edge.to), edge.from.max(edge.to));
+        let (p0, c1, c2, p3) = if edge.from == edge.to {
+            let slot = *self_seen.entry(edge.from).and_modify(|v| *v += 1).or_insert(0);
+            let bulge = ((32.0 + slot as f32 * 22.0) * eff_scale).max(16.0);
+            let p0 = (sr.right() as f32, sr.y as f32 + sr.h as f32 * 0.28);
+            let p3 = (sr.right() as f32, sr.y as f32 + sr.h as f32 * 0.72);
+            (p0, (p0.0 + bulge, p0.1 - bulge * 0.35), (p3.0 + bulge, p3.1 + bulge * 0.35), p3)
+        } else if back[ei] {
+            let slot = *back_seen.entry(pair).and_modify(|v| *v += 1).or_insert(0);
+            let offset = ((34.0 + slot as f32 * 22.0) * eff_scale).max(18.0);
+            let pin_shift = slot as f32 * (6.0 * eff_scale);
+            if !horizontal {
+                let p0 = (sr.right() as f32, (sr.y as f32 + sr.h as f32 * 0.5 + pin_shift).min(sr.bottom() as f32 - 2.0));
+                let p3 = (dr.right() as f32, (dr.y as f32 + dr.h as f32 * 0.5 + pin_shift).min(dr.bottom() as f32 - 2.0));
+                let bow_x = p0.0.max(p3.0) + offset;
+                (p0, (bow_x, p0.1), (bow_x, p3.1), p3)
+            } else {
+                let p0 = ((sr.x as f32 + sr.w as f32 * 0.5 + pin_shift).min(sr.right() as f32 - 2.0), sr.bottom() as f32);
+                let p3 = ((dr.x as f32 + dr.w as f32 * 0.5 + pin_shift).min(dr.right() as f32 - 2.0), dr.bottom() as f32);
+                let bow_y = p0.1.max(p3.1) + offset;
+                (p0, (p0.0, bow_y), (p3.0, bow_y), p3)
+            }
+        } else {
+            let fwd_total = fwd_counts.get(&pair).copied().unwrap_or(1);
+            let has_back = back_counts.get(&pair).copied().unwrap_or(0) > 0;
+            let slot = *fwd_seen.entry(pair).and_modify(|v| *v += 1).or_insert(0);
+            let lane = if fwd_total > 1 {
+                slot as f32 - (fwd_total - 1) as f32 * 0.5
+            } else if has_back {
+                -0.45
+            } else {
+                0.0
+            };
+            let bow = lane * (32.0 * eff_scale).max(16.0);
+            if !horizontal {
+                let going_down = dr.y + dr.h / 2 >= sr.y + sr.h / 2;
+                let pin_s = (lane * 14.0 * eff_scale).clamp(-(sr.w as f32 * 0.34), sr.w as f32 * 0.34);
+                let pin_d = (lane * 14.0 * eff_scale).clamp(-(dr.w as f32 * 0.34), dr.w as f32 * 0.34);
+                let p0 = (sr.x as f32 + sr.w as f32 * 0.5 + pin_s, if going_down { sr.bottom() as f32 } else { sr.y as f32 });
+                let p3 = (dr.x as f32 + dr.w as f32 * 0.5 + pin_d, if going_down { dr.y as f32 } else { dr.bottom() as f32 });
+                let mid_y = (p0.1 + p3.1) * 0.5;
+                (p0, (p0.0 + bow, mid_y), (p3.0 + bow, mid_y), p3)
+            } else {
+                let going_right = dr.x + dr.w / 2 >= sr.x + sr.w / 2;
+                let pin_s = (lane * 14.0 * eff_scale).clamp(-(sr.h as f32 * 0.34), sr.h as f32 * 0.34);
+                let pin_d = (lane * 14.0 * eff_scale).clamp(-(dr.h as f32 * 0.34), dr.h as f32 * 0.34);
+                let p0 = (if going_right { sr.right() as f32 } else { sr.x as f32 }, sr.y as f32 + sr.h as f32 * 0.5 + pin_s);
+                let p3 = (if going_right { dr.x as f32 } else { dr.right() as f32 }, dr.y as f32 + dr.h as f32 * 0.5 + pin_d);
+                let mid_x = (p0.0 + p3.0) * 0.5;
+                (p0, (mid_x, p0.1 + bow), (mid_x, p3.1 + bow), p3)
+            }
+        };
+
+        // Include cubic Bézier convex-hull control-point extrema so self-loops/back-edges never clip.
+        for pt in [p0, c1, c2, p3] {
+            min_x = min_x.min(pt.0.floor() as i32 - curve_pad);
+            min_y = min_y.min(pt.1.floor() as i32 - curve_pad);
+            max_x = max_x.max(pt.0.ceil() as i32 + curve_pad);
+            max_y = max_y.max(pt.1.ceil() as i32 + curve_pad);
+        }
+
+        if let Some(lbl) = &edge.label {
+            let mid = cubic_mid(p0, c1, c2, p3);
+            let tw = m.text_width(lbl, &edge_label_style);
+            let pw = tw + (10.0 * eff_scale).round().max(6.0) as i32;
+            let ph = edge_lh + (4.0 * eff_scale).round().max(2.0) as i32;
+            let mut pr = Rect::new(
+                (mid.0 - pw as f32 * 0.5).round() as i32,
+                (mid.1 - ph as f32 * 0.5).round() as i32,
+                pw,
+                ph,
+            );
+            // Nudge apart any edge label pills that would otherwise overlap.
+            for _ in 0..8 {
+                if pills.iter().any(|(other, _)| rects_overlap(pr, *other)) {
+                    pr.y += ph + (3.0 * eff_scale).round().max(2.0) as i32;
+                } else {
+                    break;
+                }
+            }
+            min_x = min_x.min(pr.x);
+            min_y = min_y.min(pr.y);
+            max_x = max_x.max(pr.right());
+            max_y = max_y.max(pr.bottom());
+            pills.push((pr, lbl.clone()));
+        }
+
+        edges.push(RoutedEdge { p0, c1, c2, p3 });
+    }
+
+    FlowGeometry { placed, node_style, sg_rects, edges, pills, edge_label_style, edge_lh, min_x, min_y, max_x, max_y }
+}
+
+fn render_flowchart(
+    src: &str,
+    is_state: bool,
+    max_w: i32,
+    scale: f32,
+    ui: &UiColors,
+    pal: &Palette,
+    m: &dyn Measure,
+) -> Option<(i32, Vec<Item>)> {
+    let graph = parse_flowchart(src, is_state)?;
+    let back = find_back_edges(graph.nodes.len(), &graph.edges);
+    let layers = assign_layers(graph.nodes.len(), &graph.edges, &back);
+
+    let mut eff_scale = scale;
+    let mut geo = compute_flowchart_geometry(&graph, &layers, &back, eff_scale, max_w, ui, m);
+    for _ in 0..2 {
+        let margin = (8.0 * eff_scale).round().max(4.0) as i32;
+        let full_w = (geo.max_x - geo.min_x).max(1) + 2 * margin;
+        if full_w <= max_w || eff_scale <= scale * 0.32 + 1e-4 {
+            break;
+        }
+        let next_scale = (eff_scale * (max_w as f32 / full_w as f32)).clamp(scale * 0.32, eff_scale);
+        if (next_scale - eff_scale).abs() < 1e-3 {
+            break;
+        }
+        eff_scale = next_scale;
+        geo = compute_flowchart_geometry(&graph, &layers, &back, eff_scale, max_w, ui, m);
+    }
+
     let margin = (8.0 * eff_scale).round().max(4.0) as i32;
-    let content_w = (max_x - min_x).max(1);
-    let shift_x = ((max_w - content_w) / 2).max(margin) - min_x;
-    let shift_y = margin - min_y;
+    let content_w = (geo.max_x - geo.min_x).max(1);
+    let shift_x = ((max_w - content_w) / 2).max(margin) - geo.min_x;
+    let shift_y = margin - geo.min_y;
+    let (sfx, sfy) = (shift_x as f32, shift_y as f32);
+
+    let mut placed = geo.placed;
+    let mut sg_rects = geo.sg_rects;
+    let mut routed = geo.edges;
+    let mut edge_pills = geo.pills;
     for pn in &mut placed {
         pn.rect.x += shift_x;
         pn.rect.y += shift_y;
@@ -1173,7 +1391,20 @@ fn render_flowchart(
         sr.x += shift_x;
         sr.y += shift_y;
     }
-    total_h = (max_y + shift_y + margin).max(total_h);
+    for e in &mut routed {
+        e.p0 = (e.p0.0 + sfx, e.p0.1 + sfy);
+        e.c1 = (e.c1.0 + sfx, e.c1.1 + sfy);
+        e.c2 = (e.c2.0 + sfx, e.c2.1 + sfy);
+        e.p3 = (e.p3.0 + sfx, e.p3.1 + sfy);
+    }
+    for (pr, _) in &mut edge_pills {
+        pr.x += shift_x;
+        pr.y += shift_y;
+    }
+    let total_h = (geo.max_y + shift_y + margin).max(40);
+    let node_style = geo.node_style;
+    let edge_label_style = geo.edge_label_style;
+    let edge_lh = geo.edge_lh;
 
     let mut shape_items: Vec<Item> = Vec::new();
     let mut text_items: Vec<Item> = Vec::new();
@@ -1182,7 +1413,7 @@ fn render_flowchart(
     let sg_fill = mix(ui.code_bg, ui.accent, if ui.dark { 0.08 } else { 0.045 });
     let sg_border = mix(ui.border_strong, ui.accent, 0.25);
     let sg_title_style = TextStyle {
-        size: (10.5 * eff_scale).round().max(8.0) as i32,
+        size: (10.5 * eff_scale).round().max(7.0) as i32,
         family: Family::Sans,
         bold: true,
         color: ui.text_muted,
@@ -1211,91 +1442,29 @@ fn render_flowchart(
         }
     }
 
-    // 2. Edges & arrowheads + edge label pill placement.
+    // 2. Edges & arrowheads.
     let edge_color = ui.text_2;
-    let arrow_sz = (8.0 * eff_scale).max(5.5);
-    let horizontal = matches!(graph.dir, Dir::LR | Dir::RL);
-    let edge_label_style = TextStyle {
-        size: (10.5 * eff_scale).round().max(8.0) as i32,
-        family: Family::Sans,
-        color: ui.text_2,
-        align: Align::Center,
-        ..TextStyle::default()
-    };
-    let edge_lh = m.line_height(&edge_label_style);
-    let mut edge_pills: Vec<(Rect, String)> = Vec::new();
-
-    for (ei, edge) in graph.edges.iter().enumerate() {
-        let sr = placed[edge.from].rect;
-        let dr = placed[edge.to].rect;
+    let arrow_sz = (8.0 * eff_scale).max(4.5);
+    for (edge, r) in graph.edges.iter().zip(&routed) {
         let pen = Pen {
             color: edge_color,
             width: match edge.line {
-                EdgeLine::Thick => (2.4 * eff_scale).max(2.0),
-                _ => (1.45 * eff_scale).max(1.15),
+                EdgeLine::Thick => (2.4 * eff_scale).max(1.8),
+                _ => (1.45 * eff_scale).max(1.1),
             },
             dash: match edge.line {
                 EdgeLine::Dashed => Dash::Dash,
                 _ => Dash::Solid,
             },
         };
-
-        let (p0, c1, c2, p3) = if edge.from == edge.to {
-            // Self-loop bowing out cleanly to the right.
-            let bulge = (32.0 * eff_scale).max(20.0);
-            let p0 = (sr.right() as f32, sr.y as f32 + sr.h as f32 * 0.30);
-            let p3 = (sr.right() as f32, sr.y as f32 + sr.h as f32 * 0.72);
-            (p0, (p0.0 + bulge, p0.1 - bulge * 0.35), (p3.0 + bulge, p3.1 + bulge * 0.35), p3)
-        } else if back[ei] {
-            // Back-edge curves cleanly around the side without slicing through boxes.
-            let offset = (34.0 * eff_scale).max(22.0);
-            if !horizontal {
-                let p0 = (sr.right() as f32, sr.y as f32 + sr.h as f32 * 0.5);
-                let p3 = (dr.right() as f32, dr.y as f32 + dr.h as f32 * 0.5);
-                let bow_x = p0.0.max(p3.0) + offset;
-                (p0, (bow_x, p0.1), (bow_x, p3.1), p3)
-            } else {
-                let p0 = (sr.x as f32 + sr.w as f32 * 0.5, sr.bottom() as f32);
-                let p3 = (dr.x as f32 + dr.w as f32 * 0.5, dr.bottom() as f32);
-                let bow_y = p0.1.max(p3.1) + offset;
-                (p0, (p0.0, bow_y), (p3.0, bow_y), p3)
-            }
-        } else if !horizontal {
-            let going_down = dr.y + dr.h / 2 >= sr.y + sr.h / 2;
-            let p0 = (sr.x as f32 + sr.w as f32 * 0.5, if going_down { sr.bottom() as f32 } else { sr.y as f32 });
-            let p3 = (dr.x as f32 + dr.w as f32 * 0.5, if going_down { dr.y as f32 } else { dr.bottom() as f32 });
-            let mid_y = (p0.1 + p3.1) * 0.5;
-            (p0, (p0.0, mid_y), (p3.0, mid_y), p3)
-        } else {
-            let going_right = dr.x + dr.w / 2 >= sr.x + sr.w / 2;
-            let p0 = (if going_right { sr.right() as f32 } else { sr.x as f32 }, sr.y as f32 + sr.h as f32 * 0.5);
-            let p3 = (if going_right { dr.x as f32 } else { dr.right() as f32 }, dr.y as f32 + dr.h as f32 * 0.5);
-            let mid_x = (p0.0 + p3.0) * 0.5;
-            (p0, (mid_x, p0.1), (mid_x, p3.1), p3)
-        };
-
-        push_cubic_curve(&mut shape_items, p0, c1, c2, p3, pen);
+        push_cubic_curve(&mut shape_items, r.p0, r.c1, r.c2, r.p3, pen);
         if edge.arrow_end {
-            let tangent_from = if (p3.0 - c2.0).hypot(p3.1 - c2.1) > 1.0 { c2 } else { p0 };
-            push_arrowhead(&mut shape_items, p3, tangent_from, arrow_sz, edge_color);
+            let tangent_from = if (r.p3.0 - r.c2.0).hypot(r.p3.1 - r.c2.1) > 1.0 { r.c2 } else { r.p0 };
+            push_arrowhead(&mut shape_items, r.p3, tangent_from, arrow_sz, edge_color);
         }
         if edge.arrow_start {
-            let tangent_from = if (p0.0 - c1.0).hypot(p0.1 - c1.1) > 1.0 { c1 } else { p3 };
-            push_arrowhead(&mut shape_items, p0, tangent_from, arrow_sz, edge_color);
-        }
-        if let Some(lbl) = &edge.label {
-            let mid = cubic_mid(p0, c1, c2, p3);
-            let tw = m.text_width(lbl, &edge_label_style);
-            let pw = tw + (10.0 * eff_scale).round().max(6.0) as i32;
-            let ph = edge_lh + (4.0 * eff_scale).round().max(2.0) as i32;
-            let pr = Rect::new(
-                (mid.0 - pw as f32 * 0.5).round().max(2.0) as i32,
-                (mid.1 - ph as f32 * 0.5).round().max(2.0) as i32,
-                pw,
-                ph,
-            );
-            edge_pills.push((pr, lbl.clone()));
-            total_h = total_h.max(pr.bottom() + margin);
+            let tangent_from = if (r.p0.0 - r.c1.0).hypot(r.p0.1 - r.c1.1) > 1.0 { r.c1 } else { r.p3 };
+            push_arrowhead(&mut shape_items, r.p0, tangent_from, arrow_sz, edge_color);
         }
     }
 
@@ -1480,7 +1649,7 @@ impl SeqDiagram {
         SeqDiagram { actors: Vec::new(), index: HashMap::new(), events: Vec::new() }
     }
 
-    fn ensure_actor(&mut self, id: &str, alias: Option<String>, is_actor: bool) -> usize {
+    fn ensure_actor(&mut self, id: &str, alias: Option<String>, is_actor: bool) -> Option<usize> {
         if let Some(&idx) = self.index.get(id) {
             if let Some(a) = alias {
                 if !a.is_empty() {
@@ -1490,7 +1659,10 @@ impl SeqDiagram {
             if is_actor {
                 self.actors[idx].is_actor = true;
             }
-            return idx;
+            return Some(idx);
+        }
+        if self.actors.len() >= MAX_SEQ_ACTORS {
+            return None;
         }
         let idx = self.actors.len();
         self.actors.push(SeqActor {
@@ -1498,7 +1670,7 @@ impl SeqDiagram {
             is_actor,
         });
         self.index.insert(id.to_string(), idx);
-        idx
+        Some(idx)
     }
 }
 
@@ -1507,6 +1679,7 @@ fn parse_sequence(src: &str) -> Option<SeqDiagram> {
     let mut saw_header = false;
     let mut in_frontmatter = false;
     let mut started = false;
+    let mut msg_count = 0usize;
 
     for raw_line in src.lines() {
         let stripped = strip_comment(raw_line).trim();
@@ -1542,6 +1715,12 @@ fn parse_sequence(src: &str) -> Option<SeqDiagram> {
             parse_seq_actor_decl(rest, true, &mut diag);
             continue;
         }
+        if diag.events.len() >= MAX_SEQ_EVENTS {
+            if lower == "end" {
+                diag.events.push(SeqEvent::BlockEnd);
+            }
+            continue;
+        }
         if lower.starts_with("note ") {
             if let Some(ev) = parse_seq_note(stripped.get(5..).unwrap_or(""), &mut diag) {
                 diag.events.push(ev);
@@ -1570,8 +1749,11 @@ fn parse_sequence(src: &str) -> Option<SeqDiagram> {
             continue;
         }
 
-        if let Some(ev) = parse_seq_message(stripped, &mut diag) {
-            diag.events.push(ev);
+        if msg_count < MAX_SEQ_MESSAGES {
+            if let Some(ev) = parse_seq_message(stripped, &mut diag) {
+                diag.events.push(ev);
+                msg_count += 1;
+            }
         }
     }
 
@@ -1587,10 +1769,10 @@ fn parse_seq_actor_decl(rest: &str, is_actor: bool, diag: &mut SeqDiagram) {
         let id = r[..pos].trim();
         let alias = clean_label(&r[pos + 4..]);
         if !id.is_empty() {
-            diag.ensure_actor(id, Some(alias), is_actor);
+            let _ = diag.ensure_actor(id, Some(alias), is_actor);
         }
     } else if !r.is_empty() {
-        diag.ensure_actor(r, None, is_actor);
+        let _ = diag.ensure_actor(r, None, is_actor);
     }
 }
 
@@ -1608,8 +1790,11 @@ fn parse_seq_note(rest: &str, diag: &mut SeqDiagram) -> Option<SeqEvent> {
     };
     let mut parts = target_str.split(',').map(str::trim).filter(|s| !s.is_empty());
     let first = parts.next()?;
-    let a = diag.ensure_actor(first, None, false);
-    let b = parts.next().map_or(a, |second| diag.ensure_actor(second, None, false));
+    let a = diag.ensure_actor(first, None, false)?;
+    let b = match parts.next() {
+        Some(second) => diag.ensure_actor(second, None, false)?,
+        None => a,
+    };
     Some(SeqEvent::Note { from: a, to: b, pos, text: clean_label(text) })
 }
 
@@ -1635,8 +1820,8 @@ fn parse_seq_message(line: &str, diag: &mut SeqDiagram) -> Option<SeqEvent> {
             let to_raw = lhs_rhs[pos + op.len()..].trim();
             let to_id = to_raw.trim_start_matches(['+', '-']).trim();
             if !from_id.is_empty() && !to_id.is_empty() {
-                let from = diag.ensure_actor(from_id, None, false);
-                let to = diag.ensure_actor(to_id, None, false);
+                let from = diag.ensure_actor(from_id, None, false)?;
+                let to = diag.ensure_actor(to_id, None, false)?;
                 return Some(SeqEvent::Message { from, to, label, dashed, arrow });
             }
         }
@@ -1659,17 +1844,17 @@ fn render_sequence(
     let avail_w = (max_w - 2 * pad_x).max(80);
     let col_w = (avail_w / n as i32).min(ideal_col).max((64.0 * scale).round() as i32);
     let eff_scale = if col_w * n as i32 > avail_w {
-        (scale * (avail_w as f32 / (col_w * n as i32) as f32)).max(scale * 0.62)
+        (scale * (avail_w as f32 / (col_w * n as i32) as f32)).clamp(scale * 0.32, scale)
     } else {
         scale
     };
-    let col_step = (avail_w / n as i32).min((150.0 * eff_scale).round() as i32).max(52);
+    let col_step = (avail_w / n as i32).min((150.0 * eff_scale).round() as i32).max(24);
     let total_cols_w = col_step * n as i32;
     let start_x = ((max_w - total_cols_w) / 2).max(pad_x);
     let col_cx: Vec<i32> = (0..n).map(|i| start_x + i as i32 * col_step + col_step / 2).collect();
 
     let actor_style = TextStyle {
-        size: (11.5 * eff_scale).round().max(9.0) as i32,
+        size: (11.5 * eff_scale).round().max(7.0) as i32,
         family: Family::Sans,
         bold: true,
         color: pal.text,
@@ -1677,7 +1862,7 @@ fn render_sequence(
         ..TextStyle::default()
     };
     let msg_style = TextStyle {
-        size: (11.0 * eff_scale).round().max(8.0) as i32,
+        size: (11.0 * eff_scale).round().max(7.0) as i32,
         family: Family::Sans,
         color: ui.text_2,
         align: Align::Center,
@@ -1686,14 +1871,16 @@ fn render_sequence(
     let actor_lh = m.line_height(&actor_style).max(actor_style.size);
     let msg_lh = m.line_height(&msg_style).max(msg_style.size);
 
-    let box_pad_x = (10.0 * eff_scale).round().max(6.0) as i32;
+    let box_pad_x = (10.0 * eff_scale).round().max(4.0) as i32;
     let box_pad_y = (7.0 * eff_scale).round().max(4.0) as i32;
     let box_h = actor_lh + 2 * box_pad_y;
     let top_y = (10.0 * eff_scale).round().max(6.0) as i32;
+    let max_box_w = (col_step - 6).max(20);
+    let min_box_w = ((52.0 * eff_scale) as i32).min(max_box_w);
     let box_widths: Vec<i32> = diag
         .actors
         .iter()
-        .map(|a| (m.text_width(&a.label, &actor_style) + 2 * box_pad_x).clamp((52.0 * eff_scale) as i32, (col_step - 8).max(40)))
+        .map(|a| (m.text_width(&a.label, &actor_style) + 2 * box_pad_x).clamp(min_box_w, max_box_w))
         .collect();
 
     let mut frame_shapes: Vec<Item> = Vec::new();
@@ -1769,48 +1956,103 @@ fn render_sequence(
                     dash: if *dashed { Dash::Dash } else { Dash::Solid },
                 };
                 if from == to {
-                    // Self-call U-loop to the right of the lifeline.
-                    let loop_w = (32.0 * eff_scale).round().max(18.0) as i32;
-                    let loop_h = (22.0 * eff_scale).round().max(14.0) as i32;
+                    // Route rightmost (or cramped right-edge) self-loops leftward so labels stay inside bounds.
+                    let loop_w = (32.0 * eff_scale).round().max(16.0) as i32;
+                    let label_gap = (6.0 * eff_scale).round().max(4.0) as i32;
+                    let right_room = max_w - (x1 + loop_w + label_gap) - 4;
+                    let left_room = (x1 - loop_w - label_gap) - 4;
+                    let go_left = (n > 1 && *from + 1 == n && left_room > 24)
+                        || (right_room < (72.0 * eff_scale).round() as i32 && left_room > right_room);
+                    let avail_lbl = (if go_left { left_room } else { right_room }).max(32);
+                    let lbl_lines = if label.is_empty() {
+                        Vec::new()
+                    } else {
+                        wrap_label(label, avail_lbl, &msg_style, m)
+                    };
+                    let lbl_block_h = lbl_lines.len() as i32 * msg_lh;
+                    let loop_h = ((22.0 * eff_scale).round().max(14.0) as i32).max(lbl_block_h);
                     let y0 = cur_y + msg_lh / 2;
                     let y1 = y0 + loop_h;
-                    let rect = Rect::new(x1 - 2, y0 - 2, loop_w + 6, loop_h + 4);
-                    let segs = vec![
-                        Seg::Move(2.0, 2.0),
-                        Seg::Line(2.0 + loop_w as f32, 2.0),
-                        Seg::Line(2.0 + loop_w as f32, 2.0 + loop_h as f32),
-                        Seg::Line(2.0, 2.0 + loop_h as f32),
-                    ];
-                    push_shape(&mut main_shapes, rect, segs, None, Some(pen));
-                    if *arrow {
-                        push_arrowhead(&mut main_shapes, (x1 as f32, y1 as f32), ((x1 + loop_w) as f32, y1 as f32), arrow_sz, ui.text_2);
-                    }
-                    if !label.is_empty() {
-                        let lx = x1 + loop_w + (6.0 * eff_scale).round() as i32;
-                        let tw = m.text_width(label, &msg_style).min((max_w - lx - 4).max(20));
-                        text_items.push(Item::Text {
-                            rect: Rect::new(lx, y0 + (loop_h - msg_lh) / 2, tw + 2, msg_lh),
-                            text: label.clone(),
-                            style: TextStyle { align: Align::Left, ..msg_style },
-                        });
+                    if go_left {
+                        let rect = Rect::new(x1 - loop_w - 2, y0 - 2, loop_w + 6, loop_h + 4);
+                        let segs = vec![
+                            Seg::Move(2.0 + loop_w as f32, 2.0),
+                            Seg::Line(2.0, 2.0),
+                            Seg::Line(2.0, 2.0 + loop_h as f32),
+                            Seg::Line(2.0 + loop_w as f32, 2.0 + loop_h as f32),
+                        ];
+                        push_shape(&mut main_shapes, rect, segs, None, Some(pen));
+                        if *arrow {
+                            push_arrowhead(&mut main_shapes, (x1 as f32, y1 as f32), ((x1 - loop_w) as f32, y1 as f32), arrow_sz, ui.text_2);
+                        }
+                        if !lbl_lines.is_empty() {
+                            let right_edge = x1 - loop_w - label_gap;
+                            let draw_w = avail_lbl.min((right_edge - 4).max(24));
+                            let lx = (right_edge - draw_w).max(4);
+                            let mut ty = y0 + (loop_h - lbl_block_h) / 2;
+                            for ln in lbl_lines {
+                                text_items.push(Item::Text {
+                                    rect: Rect::new(lx, ty, draw_w, msg_lh),
+                                    text: ln,
+                                    style: TextStyle { align: Align::Right, ..msg_style },
+                                });
+                                ty += msg_lh;
+                            }
+                        }
+                    } else {
+                        let rect = Rect::new(x1 - 2, y0 - 2, loop_w + 6, loop_h + 4);
+                        let segs = vec![
+                            Seg::Move(2.0, 2.0),
+                            Seg::Line(2.0 + loop_w as f32, 2.0),
+                            Seg::Line(2.0 + loop_w as f32, 2.0 + loop_h as f32),
+                            Seg::Line(2.0, 2.0 + loop_h as f32),
+                        ];
+                        push_shape(&mut main_shapes, rect, segs, None, Some(pen));
+                        if *arrow {
+                            push_arrowhead(&mut main_shapes, (x1 as f32, y1 as f32), ((x1 + loop_w) as f32, y1 as f32), arrow_sz, ui.text_2);
+                        }
+                        if !lbl_lines.is_empty() {
+                            let lx = x1 + loop_w + label_gap;
+                            let draw_w = avail_lbl.min((max_w - lx - 4).max(24));
+                            let mut ty = y0 + (loop_h - lbl_block_h) / 2;
+                            for ln in lbl_lines {
+                                text_items.push(Item::Text {
+                                    rect: Rect::new(lx, ty, draw_w, msg_lh),
+                                    text: ln,
+                                    style: TextStyle { align: Align::Left, ..msg_style },
+                                });
+                                ty += msg_lh;
+                            }
+                        }
                     }
                     cur_y = y1 + (18.0 * eff_scale).round() as i32;
                 } else {
-                    let arrow_y = cur_y + msg_lh + (4.0 * eff_scale).round() as i32;
+                    let span_w = (x2 - x1).abs().saturating_sub(8).max(40);
+                    let wrap_w = span_w.max((col_step - 8).max(40)).min((max_w - 12).max(40));
+                    let lbl_lines = if label.is_empty() {
+                        Vec::new()
+                    } else {
+                        wrap_label(label, wrap_w, &msg_style, m)
+                    };
+                    let lbl_block_h = (lbl_lines.len().max(1) as i32) * msg_lh;
+                    let arrow_y = cur_y + lbl_block_h + (4.0 * eff_scale).round() as i32;
                     push_line(&mut main_shapes, (x1 as f32, arrow_y as f32), (x2 as f32, arrow_y as f32), pen);
                     if *arrow {
                         push_arrowhead(&mut main_shapes, (x2 as f32, arrow_y as f32), (x1 as f32, arrow_y as f32), arrow_sz, ui.text_2);
                     }
-                    if !label.is_empty() {
-                        let span_w = (x2 - x1).abs().saturating_sub(8).max(24);
-                        let tw = m.text_width(label, &msg_style);
-                        let draw_w = tw.max(span_w).min((max_w - 8).max(24));
+                    if !lbl_lines.is_empty() {
+                        let max_line_w = lbl_lines.iter().map(|l| m.text_width(l, &msg_style)).max().unwrap_or(24);
+                        let draw_w = max_line_w.max(span_w).min((max_w - 8).max(24));
                         let draw_x = ((x1 + x2) / 2 - draw_w / 2).clamp(4, (max_w - draw_w - 4).max(4));
-                        text_items.push(Item::Text {
-                            rect: Rect::new(draw_x, cur_y, draw_w + 2, msg_lh),
-                            text: label.clone(),
-                            style: msg_style,
-                        });
+                        let mut ty = cur_y;
+                        for ln in lbl_lines {
+                            text_items.push(Item::Text {
+                                rect: Rect::new(draw_x, ty, draw_w + 2, msg_lh),
+                                text: ln,
+                                style: msg_style,
+                            });
+                            ty += msg_lh;
+                        }
                     }
                     cur_y = arrow_y + (20.0 * eff_scale).round() as i32;
                 }
@@ -1967,11 +2209,13 @@ fn parse_pie(src: &str) -> Option<PieData> {
             continue;
         }
         if let Some(colon) = stripped.rfind(':') {
-            let lbl = clean_label(&stripped[..colon]);
-            let val_s = stripped[colon + 1..].trim();
-            if let Ok(v) = val_s.parse::<f64>() {
-                if v.is_finite() && v > 0.0 && !lbl.is_empty() {
-                    slices.push((lbl, v));
+            if slices.len() < MAX_PIE_SLICES {
+                let lbl = clean_label(&stripped[..colon]);
+                let val_s = stripped[colon + 1..].trim();
+                if let Ok(v) = val_s.parse::<f64>() {
+                    if v.is_finite() && v > 0.0 && !lbl.is_empty() {
+                        slices.push((lbl, v));
+                    }
                 }
             }
         }
@@ -2261,5 +2505,93 @@ pie showData
 
         // Unsupported diagram returns None for clean source fallback.
         assert!(render("gantt\n  title Roadmap\n  Task : a1, 2026-01-01, 5d", 640, 1.0, &ui, &pal, &FixedMeasure).is_none());
+    }
+
+    #[test]
+    fn caps_prevent_dos_on_giant_diagrams() {
+        let mut fc = String::from("flowchart TD\n");
+        for i in 0..400 {
+            fc.push_str(&format!("  N{i} --> N{}\n", i + 1));
+        }
+        let g = parse_flowchart(&fc, false).unwrap();
+        assert!(g.nodes.len() <= MAX_FLOW_NODES);
+        assert!(g.edges.len() <= MAX_FLOW_EDGES);
+
+        let mut seq = String::from("sequenceDiagram\n");
+        for i in 0..50 {
+            seq.push_str(&format!("  participant P{i}\n"));
+        }
+        for i in 0..300 {
+            seq.push_str(&format!("  P0->>P1: msg {i}\n"));
+        }
+        let sd = parse_sequence(&seq).unwrap();
+        assert!(sd.actors.len() <= MAX_SEQ_ACTORS);
+        let msgs = sd.events.iter().filter(|e| matches!(e, SeqEvent::Message { .. })).count();
+        assert!(msgs <= MAX_SEQ_MESSAGES);
+
+        let mut pie = String::from("pie title Big\n");
+        for i in 0..80 {
+            pie.push_str(&format!("  \"S{i}\" : 1\n"));
+        }
+        let pd = parse_pie(&pie).unwrap();
+        assert!(pd.slices.len() <= MAX_PIE_SLICES);
+    }
+
+    #[test]
+    fn parallel_edges_separate_and_self_loops_stay_inside_bounds() {
+        let (ui, pal) = light_ctx();
+        let src = "flowchart TD\n  A[Start] -->|Forward| B[End]\n  A -->|Alt| B\n  B -->|Retry| A\n  B -->|Loop| B\n";
+        let (h, items) = render(src, 420, 1.0, &ui, &pal, &FixedMeasure).unwrap();
+        let max_right = items
+            .iter()
+            .map(|i| match i {
+                Item::Fill { rect, .. } | Item::Text { rect, .. } | Item::Bitmap { rect, .. } | Item::Shape { rect, .. } => rect.right(),
+            })
+            .max()
+            .unwrap_or(0);
+        let max_bottom = items
+            .iter()
+            .map(|i| match i {
+                Item::Fill { rect, .. } | Item::Text { rect, .. } | Item::Bitmap { rect, .. } | Item::Shape { rect, .. } => rect.bottom(),
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(max_right <= 424, "curves/pills must not clip right edge: {max_right}");
+        assert!(max_bottom <= h + 4, "curves/pills must not clip bottom edge: {max_bottom} vs {h}");
+
+        let pill_rect = |lbl: &str| {
+            items.iter().find_map(|i| match i {
+                Item::Text { rect, text, .. } if text == lbl => Some(*rect),
+                _ => None,
+            })
+        };
+        let r_fwd = pill_rect("Forward").unwrap();
+        let r_alt = pill_rect("Alt").unwrap();
+        let r_ret = pill_rect("Retry").unwrap();
+        assert!(!rects_overlap(r_fwd, r_alt), "parallel edge pills must not overlap: {r_fwd:?} vs {r_alt:?}");
+        assert!(!rects_overlap(r_fwd, r_ret), "bidirectional edge pills must not overlap: {r_fwd:?} vs {r_ret:?}");
+    }
+
+    #[test]
+    fn sequence_wraps_long_messages_and_routes_rightmost_self_loop_leftward() {
+        let (ui, pal) = light_ctx();
+        let src = "sequenceDiagram\n  participant A as Client\n  participant B as Server\n  A->>B: This is a very long sequence diagram message label that should wrap cleanly onto multiple lines\n  B->>B: Internal validation step\n";
+        let (_, items) = render(src, 360, 1.0, &ui, &pal, &FixedMeasure).unwrap();
+        let max_right = items
+            .iter()
+            .map(|i| match i {
+                Item::Fill { rect, .. } | Item::Text { rect, .. } | Item::Bitmap { rect, .. } | Item::Shape { rect, .. } => rect.right(),
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(max_right <= 364, "sequence diagram must stay inside 360px bounds: max_right={max_right}");
+        let msg_lines: Vec<&str> = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Text { text, .. } if text.contains("sequence") || text.contains("multiple") => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(msg_lines.len() >= 2, "long message should wrap onto >=2 lines: {msg_lines:?}");
     }
 }

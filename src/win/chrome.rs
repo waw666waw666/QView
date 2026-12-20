@@ -15,7 +15,8 @@ use qlite::{
         outline::OutlineItem,
         theme::{self, UiColors},
         ui_icons::{self, UiIcon},
-        Align, Color, Dash, Frame, Measure, Pen, Rect, Seg, Size, Steps, TextStyle, Vector, ViewMode,
+        Align, Bitmap, Color, Dash, Family, Frame, Item, Measure, Pen, Rect, Seg, Size, Steps, TextStyle, Vector,
+        ViewMode,
     },
     host_frame::mix,
     settings::{SettingsPos, TocSide, ToolbarPos, UiSettings, TOC_WIDTH_MAX, TOC_WIDTH_MIN},
@@ -49,9 +50,12 @@ pub enum HitZone {
     PagePill,
     ZoomPill,
     SearchInput,
+    SearchFilter,
     SearchPrev,
     SearchNext,
     SearchClose,
+    ExifClose,
+    HelpClose,
 }
 
 /// Action returned by `ChromeState` mouse interactions for `viewer.rs` to execute.
@@ -74,9 +78,12 @@ pub enum ChromeAction {
     ResetZoom,
     TogglePageJump,
     FocusSearch,
+    ToggleSearchFilter,
     SearchPrev,
     SearchNext,
     CloseSearch,
+    ToggleExifInfo,
+    ToggleHelpOverlay,
     CopySelection,
     CopyImage,
     CopyFilePath,
@@ -106,6 +113,7 @@ pub struct ChromeContext<'a> {
     pub scroll_x: i32,
     pub scroll_y: i32,
     pub zoom: f32,
+    pub actual_size_zoom: Option<f32>,
     pub has_tabs: bool,
     pub has_selection: bool,
     pub in_archive_subview: bool,
@@ -117,7 +125,10 @@ pub struct ChromeContext<'a> {
     pub search_focused: bool,
     pub search_select_all: bool,
     pub search_query: &'a str,
+    pub ime_comp: &'a str,
     pub search_match: Option<(usize, usize)>,
+    pub can_filter_search: bool,
+    pub search_filter_active: bool,
     pub docx_exact_mode: Option<bool>,
     pub docx_upgrading: bool,
     pub html_rendered_mode: Option<bool>,
@@ -180,9 +191,18 @@ pub struct ChromeState {
     zoom_pill_rect: Rect,
     search_rect: Option<Rect>,
     search_input_rect: Rect,
+    search_filter_rect: Rect,
     search_prev_rect: Rect,
     search_next_rect: Rect,
     search_close_rect: Rect,
+    search_ime_anchor: Option<(i32, i32)>,
+    exif_open: bool,
+    exif_rows: Vec<(String, String)>,
+    exif_card_rect: Option<Rect>,
+    exif_close_rect: Rect,
+    help_open: bool,
+    help_card_rect: Option<Rect>,
+    help_close_rect: Rect,
     buttons: Vec<(Rect, HitZone, String, String)>,
     breadcrumb_hits: Vec<(Rect, usize)>,
     more_items: Vec<(Rect, ChromeAction)>,
@@ -236,9 +256,18 @@ impl ChromeState {
             zoom_pill_rect: Rect::default(),
             search_rect: None,
             search_input_rect: Rect::default(),
+            search_filter_rect: Rect::default(),
             search_prev_rect: Rect::default(),
             search_next_rect: Rect::default(),
             search_close_rect: Rect::default(),
+            search_ime_anchor: None,
+            exif_open: false,
+            exif_rows: Vec::new(),
+            exif_card_rect: None,
+            exif_close_rect: Rect::default(),
+            help_open: false,
+            help_card_rect: None,
+            help_close_rect: Rect::default(),
             buttons: Vec::new(),
             breadcrumb_hits: Vec::new(),
             more_items: Vec::new(),
@@ -302,6 +331,89 @@ impl ChromeState {
         self.search_rect.is_some_and(|r| contains(r, x, y))
     }
 
+    pub fn search_ime_anchor(&self) -> Option<(i32, i32)> {
+        self.search_ime_anchor
+    }
+
+    pub fn is_exif_open(&self) -> bool {
+        self.exif_open
+    }
+
+    pub fn open_exif(&mut self, rows: Vec<(&'static str, String)>) {
+        self.more_open = false;
+        self.context_menu_pos = None;
+        self.context_menu_rect = None;
+        self.context_menu_items.clear();
+        self.help_open = false;
+        self.help_card_rect = None;
+        self.help_close_rect = Rect::default();
+        self.tooltip = None;
+        self.tooltip_ready = false;
+        self.pressed_hit = None;
+        self.exif_rows = rows.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        self.exif_open = true;
+    }
+
+    pub fn close_exif(&mut self) -> bool {
+        if self.exif_open {
+            self.exif_open = false;
+            self.exif_card_rect = None;
+            self.exif_close_rect = Rect::default();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_help_open(&self) -> bool {
+        self.help_open
+    }
+
+    pub fn toggle_help(&mut self) -> bool {
+        if self.help_open {
+            self.close_help();
+            false
+        } else {
+            self.more_open = false;
+            self.context_menu_pos = None;
+            self.context_menu_rect = None;
+            self.context_menu_items.clear();
+            self.exif_open = false;
+            self.exif_card_rect = None;
+            self.exif_close_rect = Rect::default();
+            self.tooltip = None;
+            self.tooltip_ready = false;
+            self.pressed_hit = None;
+            self.help_open = true;
+            true
+        }
+    }
+
+    pub fn close_help(&mut self) -> bool {
+        if self.help_open {
+            self.help_open = false;
+            self.help_card_rect = None;
+            self.help_close_rect = Rect::default();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dismisses transient popups (overflow menu, context menu, tooltips, hover/press) on DPI change.
+    pub fn dismiss_popups(&mut self) {
+        self.more_open = false;
+        self.more_popup_rect = None;
+        self.more_items.clear();
+        self.context_menu_pos = None;
+        self.context_menu_rect = None;
+        self.context_menu_items.clear();
+        self.tooltip = None;
+        self.tooltip_ready = false;
+        self.hover_hit = None;
+        self.pressed_hit = None;
+    }
+
     pub fn is_over_page_pill(&self, x: i32, y: i32) -> bool {
         contains(self.page_pill_rect, x, y)
     }
@@ -330,11 +442,22 @@ impl ChromeState {
     }
 
     pub fn has_pending_tooltip(&self) -> bool {
-        self.tooltip.is_some() && !self.tooltip_ready && !self.more_open && self.context_menu_pos.is_none()
+        self.tooltip.is_some()
+            && !self.tooltip_ready
+            && !self.more_open
+            && self.context_menu_pos.is_none()
+            && !self.exif_open
+            && !self.help_open
     }
 
     pub fn show_tooltip(&mut self) -> bool {
-        if self.tooltip.is_some() && !self.more_open && self.context_menu_pos.is_none() && !self.is_chrome_dragging() {
+        if self.tooltip.is_some()
+            && !self.more_open
+            && self.context_menu_pos.is_none()
+            && !self.exif_open
+            && !self.help_open
+            && !self.is_chrome_dragging()
+        {
             if !self.tooltip_ready {
                 self.tooltip_ready = true;
                 return true;
@@ -372,6 +495,15 @@ impl ChromeState {
         self.context_menu_pos = None;
         self.context_menu_rect = None;
         self.context_menu_items.clear();
+        self.exif_open = false;
+        self.exif_rows.clear();
+        self.exif_card_rect = None;
+        self.exif_close_rect = Rect::default();
+        self.help_open = false;
+        self.help_card_rect = None;
+        self.help_close_rect = Rect::default();
+        self.search_filter_rect = Rect::default();
+        self.search_ime_anchor = None;
         self.hover_hit = None;
         self.pressed_hit = None;
         self.tooltip = None;
@@ -480,9 +612,15 @@ impl ChromeState {
         self.zoom_pill_rect = Rect::default();
         self.search_rect = None;
         self.search_input_rect = Rect::default();
+        self.search_filter_rect = Rect::default();
         self.search_prev_rect = Rect::default();
         self.search_next_rect = Rect::default();
         self.search_close_rect = Rect::default();
+        self.search_ime_anchor = None;
+        self.exif_card_rect = None;
+        self.exif_close_rect = Rect::default();
+        self.help_card_rect = None;
+        self.help_close_rect = Rect::default();
         self.settings_rect = None;
         self.more_popup_rect = None;
         self.context_menu_rect = None;
@@ -644,7 +782,16 @@ impl ChromeState {
         }
 
         if (ctx.zoom - 1.0).abs() > 0.01 && doc_rect.w > px(120) && content_h > px(80) {
-            let text = format!("{}%", (ctx.zoom * 100.0).round() as i32);
+            let text = match ctx.actual_size_zoom {
+                Some(z1) if z1 > 0.01 => {
+                    if (ctx.zoom - z1).abs() < 0.05 {
+                        "100% (1:1)".to_string()
+                    } else {
+                        format!("{}%", ((ctx.zoom / z1) * 100.0).round().max(1.0) as i32)
+                    }
+                }
+                _ => format!("{}%", (ctx.zoom * 100.0).round() as i32),
+            };
             let hovered = self.hover_hit == Some(HitZone::ZoomPill);
             let pressed = self.pressed_hit == Some(HitZone::ZoomPill);
             let fg = if hovered || pressed { ui.text } else { ui.text_2 };
@@ -949,16 +1096,32 @@ impl ChromeState {
             self.draw_context_menu(&mut frame, pos, is_image, ctx, &ui, m);
         }
 
+        // 9c. On-demand Image & EXIF Info Popover Card.
+        if self.exif_open {
+            self.draw_exif_card(&mut frame, doc_rect, top_y_below_bar, &ui, m);
+        }
+
         // 10. Top-center Toast pill.
         if let Some(msg) = &self.toast {
             self.draw_toast(&mut frame, msg, doc_rect, top_y_below_bar, &ui, m);
         }
 
         // 11. 220ms Custom Themed Tooltip (clamped strictly inside window bounds).
-        if self.tooltip_ready && !self.more_open && self.context_menu_pos.is_none() && !self.is_chrome_dragging() {
+        if self.tooltip_ready
+            && !self.more_open
+            && self.context_menu_pos.is_none()
+            && !self.exif_open
+            && !self.help_open
+            && !self.is_chrome_dragging()
+        {
             if let Some((title, key, anchor)) = &self.tooltip {
                 self.draw_tooltip(&mut frame, title, key, *anchor, &ui, m);
             }
+        }
+
+        // 11b. Centered Shortcut Cheat-Sheet Modal Overlay (? / F1).
+        if self.help_open {
+            self.draw_help_overlay(&mut frame, ctx, &ui, m);
         }
 
         // 12. Subtle 1px outer frame edge when not maximized so light windows pop cleanly.
@@ -975,7 +1138,12 @@ impl ChromeState {
     /// True ONLY on empty topbar space (not over buttons, breadcrumbs, sys buttons, settings gear, or open popup),
     /// enabling native Win11 titlebar dragging, Aero Snap, and double-click maximize.
     pub fn is_caption_drag(&self, x: i32, y: i32) -> bool {
-        if self.more_open || self.context_menu_pos.is_some() || !contains(self.topbar_rect, x, y) {
+        if self.more_open
+            || self.context_menu_pos.is_some()
+            || self.exif_open
+            || self.help_open
+            || !contains(self.topbar_rect, x, y)
+        {
             return false;
         }
         if self.sys_btns.iter().any(|(r, _)| contains(*r, x, y)) {
@@ -996,7 +1164,7 @@ impl ChromeState {
     /// True if client point `(x, y)` lies over any chrome surface or interactive widget
     /// (preventing clicks from passing through to the underlying document).
     pub fn hit_chrome(&self, x: i32, y: i32) -> bool {
-        if self.more_open || self.context_menu_pos.is_some() {
+        if self.more_open || self.context_menu_pos.is_some() || self.exif_open || self.help_open {
             return true;
         }
         if self.search_rect.is_some_and(|r| contains(r, x, y)) {
@@ -1035,6 +1203,12 @@ impl ChromeState {
     /// Returns the cursor override for chrome regions, or `None` when the pointer is over
     /// the document viewport so `Preview::pointer` decides.
     pub fn cursor_at(&self, x: i32, y: i32) -> Option<CursorKind> {
+        if self.help_open {
+            if contains(self.help_close_rect, x, y) {
+                return Some(CursorKind::Pointer);
+            }
+            return Some(CursorKind::Default);
+        }
         if self.toc_resizing || contains(self.toc_resizer_rect, x, y) {
             return Some(CursorKind::ResizeEW);
         }
@@ -1053,10 +1227,17 @@ impl ChromeState {
             }
             return Some(CursorKind::Default);
         }
+        if self.exif_open {
+            if contains(self.exif_close_rect, x, y) {
+                return Some(CursorKind::Pointer);
+            }
+            return Some(CursorKind::Default);
+        }
         if self.search_rect.is_some_and(|r| contains(r, x, y)) {
             if contains(self.search_close_rect, x, y)
                 || contains(self.search_prev_rect, x, y)
                 || contains(self.search_next_rect, x, y)
+                || contains(self.search_filter_rect, x, y)
                 || contains(self.search_input_rect, x, y)
             {
                 return Some(CursorKind::Pointer);
@@ -1109,7 +1290,11 @@ impl ChromeState {
             self.hover_hit = new_hit;
             self.tooltip_ready = false;
             self.tooltip = new_tip;
-            start_tip = self.tooltip.is_some() && !self.more_open && self.context_menu_pos.is_none();
+            start_tip = self.tooltip.is_some()
+                && !self.more_open
+                && self.context_menu_pos.is_none()
+                && !self.exif_open
+                && !self.help_open;
             repaint = true;
         }
 
@@ -1146,6 +1331,19 @@ impl ChromeState {
         self.tooltip = None;
         self.pressed_hit = None;
 
+        // 0. Shortcut cheat-sheet modal takes top priority while open.
+        if self.help_open {
+            if contains(self.help_close_rect, x, y) {
+                self.close_help();
+                return ChromeAction::None;
+            }
+            if self.help_card_rect.is_some_and(|r| contains(r, x, y)) {
+                return ChromeAction::None;
+            }
+            self.close_help();
+            return ChromeAction::None;
+        }
+
         // 1. Right-click context menu takes absolute priority while open.
         if self.context_menu_pos.is_some() {
             for (r, act, enabled) in &self.context_menu_items {
@@ -1181,6 +1379,19 @@ impl ChromeState {
             return ChromeAction::None;
         }
 
+        // 2b. EXIF / Image Info popover card dismisses on × or outside click.
+        if self.exif_open {
+            if contains(self.exif_close_rect, x, y) {
+                self.close_exif();
+                return ChromeAction::None;
+            }
+            if self.exif_card_rect.is_some_and(|r| contains(r, x, y)) {
+                return ChromeAction::None;
+            }
+            self.close_exif();
+            return ChromeAction::None;
+        }
+
         // 3. Floating Ctrl+F search capsule.
         if self.search_rect.is_some_and(|r| contains(r, x, y)) {
             if contains(self.search_close_rect, x, y) {
@@ -1194,6 +1405,10 @@ impl ChromeState {
             if contains(self.search_next_rect, x, y) {
                 self.pressed_hit = Some(HitZone::SearchNext);
                 return ChromeAction::SearchNext;
+            }
+            if contains(self.search_filter_rect, x, y) {
+                self.pressed_hit = Some(HitZone::SearchFilter);
+                return ChromeAction::ToggleSearchFilter;
             }
             return ChromeAction::FocusSearch;
         }
@@ -1351,6 +1566,12 @@ impl ChromeState {
     }
 
     fn hit_test_hover(&self, x: i32, y: i32) -> (Option<HitZone>, Option<(String, String, Rect)>, CursorKind) {
+        if self.help_open {
+            if contains(self.help_close_rect, x, y) {
+                return (Some(HitZone::HelpClose), None, CursorKind::Pointer);
+            }
+            return (None, None, CursorKind::Default);
+        }
         if self.context_menu_pos.is_some() {
             for (i, (r, _, enabled)) in self.context_menu_items.iter().enumerate() {
                 if contains(*r, x, y) {
@@ -1367,6 +1588,12 @@ impl ChromeState {
                 if contains(*r, x, y) {
                     return (Some(HitZone::MoreItem(i)), None, CursorKind::Pointer);
                 }
+            }
+            return (None, None, CursorKind::Default);
+        }
+        if self.exif_open {
+            if contains(self.exif_close_rect, x, y) {
+                return (Some(HitZone::ExifClose), None, CursorKind::Pointer);
             }
             return (None, None, CursorKind::Default);
         }
@@ -1392,6 +1619,13 @@ impl ChromeState {
                 return (
                     Some(HitZone::SearchNext),
                     Some(("下一个匹配".into(), "Enter".into(), self.search_next_rect)),
+                    CursorKind::Pointer,
+                );
+            }
+            if contains(self.search_filter_rect, x, y) {
+                return (
+                    Some(HitZone::SearchFilter),
+                    Some(("仅显示匹配项".into(), String::new(), self.search_filter_rect)),
                     CursorKind::Pointer,
                 );
             }
@@ -2101,7 +2335,9 @@ impl ChromeState {
         if doc_rect.w < px(160) || doc_rect.h < px(52) {
             return;
         }
-        let cap_w = px(316).min((doc_rect.w - px(28)).max(px(156)));
+        let target_w = if ctx.can_filter_search { px(396) } else { px(316) };
+        let min_w = if ctx.can_filter_search { px(196) } else { px(156) };
+        let cap_w = target_w.min((doc_rect.w - px(28)).max(min_w));
         let cap_h = px(36);
         let cap_x = (doc_rect.right() - px(18) - cap_w).max(doc_rect.x + px(8));
         let cap_y = doc_rect.y + px(10);
@@ -2134,13 +2370,70 @@ impl ChromeState {
         self.search_next_rect = next_r;
         self.search_close_rect = close_r;
 
-        // Subtle separator between match count and navigation buttons.
+        // Subtle separator between right controls and navigation buttons.
         let sep_x = prev_r.x - px(5);
         let sep_h = px(16);
         frame.fill(Rect::new(sep_x, cap.y + (cap.h - sep_h) / 2, 1, sep_h), ui.border);
 
+        // Optional compact "仅看匹配" filter toggle pill for folder/archive listings (F2).
+        let mut right_edge = sep_x - px(4);
+        if ctx.can_filter_search && cap.w >= px(240) {
+            let flabel = "仅看匹配";
+            let pressed = self.pressed_hit == Some(HitZone::SearchFilter);
+            let hovered = self.hover_hit == Some(HitZone::SearchFilter);
+            let fg = if ctx.search_filter_active {
+                ui.accent_fg
+            } else if pressed || hovered {
+                ui.text
+            } else {
+                ui.text_2
+            };
+            let fst = TextStyle {
+                align: Align::Center,
+                bold: ctx.search_filter_active,
+                ..TextStyle::sized(px(11)).colored(fg)
+            };
+            let flh = m.line_height(&fst);
+            let pill_w = m.text_width(flabel, &fst) + px(14);
+            let pill_h = (flh + px(6)).max(px(22)).min(cap.h - px(10));
+            let pill_x = sep_x - px(6) - pill_w;
+            if pill_x >= cap.x + px(96) {
+                let pill_y = cap.y + (cap.h - pill_h) / 2;
+                let pill_r = Rect::new(pill_x, pill_y, pill_w, pill_h);
+                let (fill, border) = if ctx.search_filter_active {
+                    let f = if pressed {
+                        mix(ui.accent, ui.text, 0.2)
+                    } else if hovered {
+                        mix(ui.accent, ui.win_bg, 0.12)
+                    } else {
+                        ui.accent
+                    };
+                    (f, None)
+                } else {
+                    let f = if pressed {
+                        ui.surface_press
+                    } else if hovered {
+                        ui.surface_hover
+                    } else {
+                        ui.surface
+                    };
+                    (f, Some((ui.border_strong, 1.0, Dash::Solid)))
+                };
+                ui_icons::rounded_box(
+                    frame,
+                    pill_r,
+                    (pill_h as f32 * 0.5).min(px(11) as f32),
+                    Some(fill),
+                    border,
+                );
+                frame.text(Rect::new(pill_r.x, pill_r.y + (pill_r.h - flh) / 2, pill_r.w, flh), flabel, fst);
+                self.search_filter_rect = pill_r;
+                right_edge = pill_r.x - px(4);
+            }
+        }
+
         // Match count badge when query is non-empty.
-        let mut badge_left = sep_x - px(4);
+        let mut badge_left = right_edge;
         if !ctx.search_query.is_empty() {
             let (badge_text, badge_col) = match ctx.search_match {
                 Some((cur, total)) if total > 0 => (format!("{cur} / {total}"), ui.text_2),
@@ -2149,15 +2442,19 @@ impl ChromeState {
             let bst = TextStyle { align: Align::Right, ..TextStyle::sized(px(11)).colored(badge_col) };
             let bw = m.text_width(&badge_text, &bst) + px(4);
             let blh = m.line_height(&bst);
-            badge_left = (sep_x - px(7) - bw).max(cap.x + px(80));
-            frame.text(
-                Rect::new(badge_left, cap.y + (cap.h - blh) / 2, (sep_x - px(7) - badge_left).max(0), blh),
-                badge_text,
-                bst,
-            );
+            let badge_right = right_edge - px(3);
+            badge_left = (badge_right - bw).max(cap.x + px(80));
+            let avail_bw = (badge_right - badge_left).max(0);
+            if avail_bw > px(16) {
+                frame.text(
+                    Rect::new(badge_left, cap.y + (cap.h - blh) / 2, avail_bw, blh),
+                    badge_text,
+                    bst,
+                );
+            }
         }
 
-        // Magnifier icon + query text input.
+        // Magnifier icon + query text input (with live IME composition underline).
         let icon_s = px(14);
         let icon_r = Rect::new(cap.x + px(10), cap.y + (cap.h - icon_s) / 2, icon_s, icon_s);
         let stroke = (1.35 * self.scale).max(1.15);
@@ -2178,7 +2475,7 @@ impl ChromeState {
         let caret_h = (cap.h - px(16)).max(px(12));
         let caret_y = cap.y + (cap.h - caret_h) / 2;
 
-        if ctx.search_query.is_empty() {
+        if ctx.search_query.is_empty() && ctx.ime_comp.is_empty() {
             let ph_st = TextStyle::sized(px(12)).colored(ui.text_muted);
             let ph_lh = m.line_height(&ph_st);
             let shown_ph = truncate_text("搜索内容...", input_w, &ph_st, m);
@@ -2186,25 +2483,72 @@ impl ChromeState {
             if ctx.search_focused {
                 frame.fill(Rect::new(input_x, caret_y, caret_w, caret_h), ui.accent);
             }
+            self.search_ime_anchor = Some((
+                input_x.clamp(cap.x + px(8), cap.right() - px(8)),
+                cap.bottom() + px(4),
+            ));
         } else {
             let txt_st = TextStyle::sized(px(12)).colored(ui.text);
             let txt_lh = m.line_height(&txt_st);
-            let shown = tail_text(ctx.search_query, (input_w - caret_w - px(2)).max(0), &txt_st, m);
-            let sw = m.text_width(&shown, &txt_st).min(input_w);
-            if ctx.search_focused && ctx.search_select_all {
+            let ty = cap.y + (cap.h - txt_lh) / 2;
+            let full;
+            let combined = if ctx.ime_comp.is_empty() {
+                ctx.search_query
+            } else {
+                full = format!("{}{}", ctx.search_query, ctx.ime_comp);
+                full.as_str()
+            };
+            let shown = tail_text(combined, (input_w - caret_w - px(2)).max(0), &txt_st, m);
+            let (committed, comp) = if ctx.ime_comp.is_empty() {
+                (shown.as_str(), "")
+            } else if shown.len() >= ctx.ime_comp.len() {
+                let split = shown.len() - ctx.ime_comp.len();
+                if shown.is_char_boundary(split) {
+                    (&shown[..split], &shown[split..])
+                } else {
+                    ("", shown.as_str())
+                }
+            } else {
+                ("", shown.as_str())
+            };
+
+            let cw = if committed.is_empty() {
+                0
+            } else {
+                m.text_width(committed, &txt_st).min(input_w)
+            };
+            if ctx.search_focused && ctx.search_select_all && comp.is_empty() {
                 let sel_r = Rect::new(
                     input_x - px(2),
                     cap.y + px(7),
-                    (sw + px(4)).min(input_w + px(4)),
+                    (cw + px(4)).min(input_w + px(4)),
                     (cap.h - px(14)).max(px(14)),
                 );
                 ui_icons::rounded_box(frame, sel_r, px(3) as f32, Some(ui.accent_soft), None);
             }
-            frame.text(Rect::new(input_x, cap.y + (cap.h - txt_lh) / 2, input_w, txt_lh), shown, txt_st);
-            if ctx.search_focused && !ctx.search_select_all {
-                let cx = (input_x + sw + px(1)).min(input_right - caret_w);
+            if !committed.is_empty() {
+                frame.text(Rect::new(input_x, ty, input_w, txt_lh), committed, txt_st);
+            }
+
+            let mut comp_w = 0;
+            if !comp.is_empty() {
+                let comp_x = input_x + cw;
+                let comp_avail = (input_right - comp_x - px(2)).max(0);
+                if comp_avail > 0 {
+                    comp_w = m.text_width(comp, &txt_st).min(comp_avail);
+                    frame.text(Rect::new(comp_x, ty, comp_avail, txt_lh), comp, txt_st);
+                    let ul_h = ((1.4 * self.scale).round() as i32).max(1);
+                    let ul_y = (ty + txt_lh).min(cap.bottom() - px(4));
+                    frame.fill(Rect::new(comp_x, ul_y, comp_w.max(px(4)), ul_h), ui.accent);
+                }
+            }
+
+            if ctx.search_focused && (!ctx.search_select_all || !comp.is_empty()) {
+                let cx = (input_x + cw + comp_w + px(1)).min(input_right - caret_w);
                 frame.fill(Rect::new(cx, caret_y, caret_w, caret_h), ui.accent);
             }
+            let anchor_x = (input_x + cw).clamp(cap.x + px(8), cap.right() - px(8));
+            self.search_ime_anchor = Some((anchor_x, cap.bottom() + px(4)));
         }
 
         // Prev ↑, Next ↓, Close × buttons.
@@ -2257,6 +2601,7 @@ impl ChromeState {
         enum CtxIcon {
             Ui(UiIcon),
             Search,
+            Info,
         }
         enum CtxRow {
             Item {
@@ -2305,6 +2650,14 @@ impl ChromeState {
                 enabled: true,
                 action: ChromeAction::Brick("img_checker".into()),
             });
+            rows.push(CtxRow::Item {
+                icon: CtxIcon::Info,
+                title: "查看图片信息",
+                key: "I",
+                active: self.exif_open,
+                enabled: true,
+                action: ChromeAction::ToggleExifInfo,
+            });
         } else if ctx.doc_kind == "video" {
             rows.push(CtxRow::Item {
                 icon: CtxIcon::Ui(UiIcon::Copy),
@@ -2313,6 +2666,16 @@ impl ChromeState {
                 active: false,
                 enabled: true,
                 action: ChromeAction::CopyImage,
+            });
+        }
+        if ctx.doc_kind == "pdf" {
+            rows.push(CtxRow::Item {
+                icon: CtxIcon::Ui(UiIcon::Rotate),
+                title: "向右旋转 90°",
+                key: "R",
+                active: false,
+                enabled: true,
+                action: ChromeAction::Brick("img_rotate".into()),
             });
         }
         rows.push(CtxRow::Item {
@@ -2463,6 +2826,7 @@ impl ChromeState {
                     match icon {
                         CtxIcon::Ui(ic) => ui_icons::draw(frame, ir, ic, icon_col, stroke),
                         CtxIcon::Search => draw_magnifier_icon(frame, ir, icon_col, stroke),
+                        CtxIcon::Info => draw_info_icon(frame, ir, icon_col, stroke),
                     }
 
                     let key_style = TextStyle { align: Align::Right, ..TextStyle::sized(px(11)).colored(ui.text_muted) };
@@ -2504,15 +2868,19 @@ impl ChromeState {
     ) {
         let px = |v: i32| scale_px(v, self.scale);
 
+        enum MenuIcon {
+            Ui(UiIcon),
+            Help,
+        }
         enum MenuRow {
-            Item { icon: UiIcon, title: String, key: String, active: bool, action: ChromeAction },
+            Item { icon: MenuIcon, title: String, key: String, active: bool, action: ChromeAction },
             Sep,
         }
 
         let mut rows: Vec<MenuRow> = Vec::new();
         for b in overflow_bricks {
             rows.push(MenuRow::Item {
-                icon: b.icon,
+                icon: MenuIcon::Ui(b.icon),
                 title: b.tip_title.clone(),
                 key: b.tip_key.clone(),
                 active: b.active,
@@ -2524,29 +2892,47 @@ impl ChromeState {
                 rows.push(MenuRow::Sep);
             }
             rows.push(MenuRow::Item {
-                icon: UiIcon::Rotate,
+                icon: MenuIcon::Ui(UiIcon::Rotate),
                 title: "向右旋转 90°".into(),
                 key: "R".into(),
                 active: false,
                 action: ChromeAction::Brick("img_rotate".into()),
             });
             rows.push(MenuRow::Item {
-                icon: UiIcon::Fit,
+                icon: MenuIcon::Ui(UiIcon::Fit),
                 title: "透明棋盘格".into(),
                 key: "B".into(),
                 active: ctx.image_checker,
                 action: ChromeAction::Brick("img_checker".into()),
+            });
+        } else if ctx.doc_kind == "pdf" {
+            if !rows.is_empty() {
+                rows.push(MenuRow::Sep);
+            }
+            rows.push(MenuRow::Item {
+                icon: MenuIcon::Ui(UiIcon::Rotate),
+                title: "向右旋转 90°".into(),
+                key: "R".into(),
+                active: false,
+                action: ChromeAction::Brick("img_rotate".into()),
             });
         }
         if !rows.is_empty() {
             rows.push(MenuRow::Sep);
         }
         rows.push(MenuRow::Item {
-            icon: UiIcon::Layout,
+            icon: MenuIcon::Ui(UiIcon::Layout),
             title: "进入自定义布局...".into(),
             key: "Ctrl+,".into(),
             active: false,
             action: ChromeAction::OpenSettings,
+        });
+        rows.push(MenuRow::Item {
+            icon: MenuIcon::Help,
+            title: "快捷键速查".into(),
+            key: "? / F1".into(),
+            active: self.help_open,
+            action: ChromeAction::ToggleHelpOverlay,
         });
 
         let row_h = px(32);
@@ -2604,8 +2990,12 @@ impl ChromeState {
                     }
 
                     let fg = if active { ui.accent } else { ui.text };
+                    let icon_col = if active { ui.accent } else { ui.text_2 };
                     let ir = Rect::new(r.x + px(9), r.y + (r.h - icon_s) / 2, icon_s, icon_s);
-                    ui_icons::draw(frame, ir, icon, if active { ui.accent } else { ui.text_2 }, stroke);
+                    match icon {
+                        MenuIcon::Ui(ic) => ui_icons::draw(frame, ir, ic, icon_col, stroke),
+                        MenuIcon::Help => draw_help_icon(frame, ir, icon_col, stroke),
+                    }
 
                     let key_style = TextStyle { align: Align::Right, ..TextStyle::sized(px(11)).colored(ui.text_muted) };
                     let key_w = if key.is_empty() { 0 } else { m.text_width(&key, &key_style) + px(10) };
@@ -2631,6 +3021,357 @@ impl ChromeState {
                     y += row_h;
                 }
             }
+        }
+    }
+
+    fn draw_exif_card(
+        &mut self,
+        frame: &mut Frame,
+        doc_rect: Rect,
+        top_y: i32,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) {
+        let px = |v: i32| scale_px(v, self.scale);
+        let card_w = px(328).min((self.client_w - px(24)).max(px(210)));
+        let hdr_h = px(38);
+        let row_h = px(26);
+        let pad_v = px(8);
+        let base_y = match self.search_rect {
+            Some(sr) => sr.bottom() + px(8),
+            None => top_y.max(doc_rect.y) + px(12),
+        };
+        let avail_h = (self.client_h - base_y - px(16)).max(hdr_h + row_h + pad_v * 2);
+        let row_count = self.exif_rows.len().max(1);
+        let max_rows = ((avail_h - hdr_h - pad_v * 2) / row_h).max(1) as usize;
+        let shown_rows = row_count.min(max_rows);
+        let card_h = hdr_h + pad_v * 2 + shown_rows as i32 * row_h;
+
+        let raw_x = if doc_rect.w > px(160) {
+            doc_rect.right() - card_w - px(16)
+        } else {
+            (self.client_w - card_w) / 2
+        };
+        let card_x = raw_x.clamp(px(8), (self.client_w - card_w - px(8)).max(px(8)));
+        let card_y = base_y.clamp(px(8), (self.client_h - card_h - px(8)).max(px(8)));
+        let card = Rect::new(card_x, card_y, card_w, card_h);
+        self.exif_card_rect = Some(card);
+
+        // Soft drop shadow + rounded themed popover card.
+        let shadow = Rect::new(card.x + 1, card.y + px(3), card.w, card.h);
+        ui_icons::rounded_box(frame, shadow, px(10) as f32, Some(ui.paper_shadow), None);
+        ui_icons::rounded_box(
+            frame,
+            card,
+            px(10) as f32,
+            Some(ui.popover_bg),
+            Some((ui.border_strong, 1.0, Dash::Solid)),
+        );
+
+        // Header: icon + title + × close button.
+        let icon_s = px(15);
+        let stroke = (1.35 * self.scale).max(1.15);
+        let icon_r = Rect::new(card.x + px(13), card.y + (hdr_h - icon_s) / 2, icon_s, icon_s);
+        draw_info_icon(frame, icon_r, ui.text_2, stroke);
+
+        let close_s = px(24);
+        let close_r = Rect::new(card.right() - px(8) - close_s, card.y + (hdr_h - close_s) / 2, close_s, close_s);
+        self.exif_close_rect = close_r;
+        let close_hovered = self.hover_hit == Some(HitZone::ExifClose);
+        let close_pressed = self.pressed_hit == Some(HitZone::ExifClose);
+        if close_pressed {
+            ui_icons::rounded_box(frame, close_r, px(6) as f32, Some(ui.surface_press), None);
+        } else if close_hovered {
+            ui_icons::rounded_box(frame, close_r, px(6) as f32, Some(ui.surface_hover), None);
+        }
+        let close_icon_s = px(11);
+        let close_ir = Rect::new(
+            close_r.x + (close_r.w - close_icon_s) / 2,
+            close_r.y + (close_r.h - close_icon_s) / 2,
+            close_icon_s,
+            close_icon_s,
+        );
+        ui_icons::draw(
+            frame,
+            close_ir,
+            UiIcon::Close,
+            if close_hovered || close_pressed { ui.text } else { ui.text_2 },
+            stroke,
+        );
+
+        let title_st = TextStyle { bold: true, ..TextStyle::sized(px(13)).colored(ui.text) };
+        let title_lh = m.line_height(&title_st);
+        let tx = icon_r.right() + px(8);
+        let tw = (close_r.x - tx - px(8)).max(px(40));
+        let shown_title = truncate_text("图片与 EXIF 信息", tw, &title_st, m);
+        frame.text(Rect::new(tx, card.y + (hdr_h - title_lh) / 2, tw, title_lh), shown_title, title_st);
+
+        frame.fill(Rect::new(card.x + 1, card.y + hdr_h - 1, card.w - 2, 1), ui.border);
+
+        // Key-value metadata rows.
+        let mut y = card.y + hdr_h + pad_v;
+        if self.exif_rows.is_empty() {
+            let empty_st = TextStyle::sized(px(12)).colored(ui.text_muted);
+            let lh = m.line_height(&empty_st);
+            frame.text(
+                Rect::new(card.x + px(14), y + (row_h - lh) / 2, (card.w - px(28)).max(0), lh),
+                "未检测到可用图片元数据",
+                empty_st,
+            );
+            return;
+        }
+
+        let label_st = TextStyle::sized(px(11)).colored(ui.text_muted);
+        let val_st = TextStyle::sized(px(12)).colored(ui.text);
+        let label_lh = m.line_height(&label_st);
+        let val_lh = m.line_height(&val_st);
+        let label_w = px(82).min((card.w - px(36)) / 3);
+        let val_x = card.x + px(14) + label_w + px(8);
+        let val_w = (card.right() - px(14) - val_x).max(px(40));
+
+        for (label, value) in self.exif_rows.iter().take(shown_rows) {
+            let shown_l = truncate_text(label, label_w, &label_st, m);
+            let shown_v = truncate_text(value, val_w, &val_st, m);
+            frame.text(Rect::new(card.x + px(14), y + (row_h - label_lh) / 2, label_w, label_lh), shown_l, label_st);
+            frame.text(Rect::new(val_x, y + (row_h - val_lh) / 2, val_w, val_lh), shown_v, val_st);
+            y += row_h;
+        }
+    }
+
+    fn draw_help_overlay(
+        &mut self,
+        frame: &mut Frame,
+        ctx: &ChromeContext<'_>,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) {
+        let px = |v: i32| scale_px(v, self.scale);
+
+        // Translucent scrim behind the centered modal card.
+        let scrim_alpha: u8 = if ui.dark { 140 } else { 72 };
+        let scrim = Arc::new(Bitmap {
+            alpha: true,
+            width: 1,
+            height: 1,
+            bgrx: vec![0, 0, 0, scrim_alpha],
+        });
+        frame.items.push(Item::Bitmap {
+            rect: Rect::new(0, 0, ctx.client_w, ctx.client_h),
+            bitmap: scrim,
+        });
+
+        let two_col = ctx.client_w >= px(520);
+        let hdr_h = px(44);
+        let sec_h = px(22);
+        let row_h = px(25);
+        let group_gap = px(10);
+        let body_pad_top = px(12);
+        let body_pad_bot = px(14);
+        let ideal_h = if two_col {
+            hdr_h + body_pad_top + sec_h * 2 + row_h * 12 + group_gap + body_pad_bot
+        } else {
+            hdr_h + body_pad_top + sec_h * 4 + row_h * 20 + group_gap * 3 + body_pad_bot
+        };
+        let card_w = (if two_col { px(560) } else { px(340) }).min((ctx.client_w - px(28)).max(px(220)));
+        let card_h = ideal_h.min(px(440)).min((ctx.client_h - px(28)).max(px(180)));
+        let card_x = ((ctx.client_w - card_w) / 2).max(px(8));
+        let card_y = ((ctx.client_h - card_h) / 2).max(px(8));
+        let card = Rect::new(card_x, card_y, card_w, card_h);
+        self.help_card_rect = Some(card);
+
+        // Soft drop shadow + rounded modal surface.
+        let shadow = Rect::new(card.x + px(1), card.y + px(4), card.w, card.h);
+        ui_icons::rounded_box(frame, shadow, px(12) as f32, Some(ui.paper_shadow), None);
+        ui_icons::rounded_box(
+            frame,
+            card,
+            px(12) as f32,
+            Some(ui.popover_bg),
+            Some((ui.border_strong, 1.0, Dash::Solid)),
+        );
+
+        // Header bar.
+        let stroke = (1.35 * self.scale).max(1.15);
+        let icon_s = px(16);
+        let icon_r = Rect::new(card.x + px(16), card.y + (hdr_h - icon_s) / 2, icon_s, icon_s);
+        draw_help_icon(frame, icon_r, ui.accent, stroke);
+
+        let close_s = px(26);
+        let close_r = Rect::new(card.right() - px(10) - close_s, card.y + (hdr_h - close_s) / 2, close_s, close_s);
+        self.help_close_rect = close_r;
+        let close_hovered = self.hover_hit == Some(HitZone::HelpClose);
+        let close_pressed = self.pressed_hit == Some(HitZone::HelpClose);
+        if close_pressed {
+            ui_icons::rounded_box(frame, close_r, px(6) as f32, Some(ui.surface_press), None);
+        } else if close_hovered {
+            ui_icons::rounded_box(frame, close_r, px(6) as f32, Some(ui.surface_hover), None);
+        }
+        let close_icon_s = px(11);
+        let close_ir = Rect::new(
+            close_r.x + (close_r.w - close_icon_s) / 2,
+            close_r.y + (close_r.h - close_icon_s) / 2,
+            close_icon_s,
+            close_icon_s,
+        );
+        ui_icons::draw(
+            frame,
+            close_ir,
+            UiIcon::Close,
+            if close_hovered || close_pressed { ui.text } else { ui.text_2 },
+            stroke,
+        );
+
+        let title_st = TextStyle { bold: true, ..TextStyle::sized(px(14)).colored(ui.text) };
+        let title_lh = m.line_height(&title_st);
+        let tx = icon_r.right() + px(8);
+        let title_w = m.text_width("快捷键速查", &title_st);
+        frame.text(Rect::new(tx, card.y + (hdr_h - title_lh) / 2, title_w + px(4), title_lh), "快捷键速查", title_st);
+
+        let hint_x = tx + title_w + px(12);
+        let hint_avail = close_r.x - hint_x - px(8);
+        if hint_avail > px(90) {
+            let hint_st = TextStyle::sized(px(11)).colored(ui.text_muted);
+            let hint_lh = m.line_height(&hint_st);
+            let shown_hint = truncate_text("按 Esc / ? / F1 或点击空白处关闭", hint_avail, &hint_st, m);
+            frame.text(Rect::new(hint_x, card.y + (hdr_h - hint_lh) / 2, hint_avail, hint_lh), shown_hint, hint_st);
+        }
+
+        frame.fill(Rect::new(card.x + 1, card.y + hdr_h - 1, card.w - 2, 1), ui.border);
+
+        // Two balanced shortcut columns.
+        const LEFT_GROUPS: &[(&str, &[(&str, &str)])] = &[
+            (
+                "通用与导航",
+                &[
+                    ("Space", "开关预览 / 暂停媒体"),
+                    ("Esc", "关闭浮层或窗口"),
+                    ("Alt+←/→", "切换上 / 下一个文件"),
+                    ("P", "置顶独立窗口"),
+                    ("T", "切换深浅主题"),
+                    ("Ctrl+,", "自定义布局与设置"),
+                    ("? / F1", "快捷键速查"),
+                ],
+            ),
+            (
+                "查找与视图",
+                &[
+                    ("Ctrl+F", "文内搜索（支持中文）"),
+                    ("Ctrl+=/-/0", "缩放 / 复位"),
+                    ("Ctrl+Shift+L", "展开 / 收起大纲"),
+                    ("Ctrl+Shift+H", "十六进制 (Hex) 视图"),
+                    ("Alt+Z", "切换自动换行"),
+                ],
+            ),
+        ];
+        const RIGHT_GROUPS: &[(&str, &[(&str, &str)])] = &[
+            (
+                "格式专属",
+                &[
+                    ("M", "Office 精确页 / HTML / 静音"),
+                    ("R", "图片 / PDF 向右旋转 90°"),
+                    ("B", "图片透明棋盘格"),
+                    ("1", "图片 1:1 原始像素"),
+                    ("I", "图片与 EXIF 信息"),
+                    ("S / [ / ]", "音视频倍速调节"),
+                    ("Ctrl+C", "复制文本 / 图片 / 视频帧"),
+                    ("F", "适应整页 / 铺满宽度"),
+                ],
+            ),
+            (
+                "文件与列表",
+                &[
+                    ("Enter", "打开选中项 / 默认应用"),
+                    ("Backspace", "返回上一级目录"),
+                    ("Ctrl+L", "在资源管理器中定位"),
+                    ("F5", "重新加载当前文件"),
+                ],
+            ),
+        ];
+
+        let sec_st = TextStyle { bold: true, ..TextStyle::sized(px(11)).colored(ui.text_2) };
+        let sec_lh = m.line_height(&sec_st);
+        let key_st = TextStyle {
+            family: Family::Mono,
+            align: Align::Center,
+            ..TextStyle::sized(px(10)).colored(ui.text)
+        };
+        let key_lh = m.line_height(&key_st);
+        let desc_st = TextStyle::sized(px(11)).colored(ui.text_2);
+        let desc_lh = m.line_height(&desc_st);
+        let body_top = card.y + hdr_h + body_pad_top;
+        let body_bot = card.bottom() - px(10);
+
+        let draw_column = |frame: &mut Frame,
+                           col_x: i32,
+                           col_w: i32,
+                           mut y: i32,
+                           groups: &[(&str, &[(&str, &str)])]| {
+            for (g_idx, (title, items)) in groups.iter().enumerate() {
+                if g_idx > 0 {
+                    y += group_gap;
+                }
+                if y + sec_h > body_bot {
+                    break;
+                }
+                let bar_h = px(11).min(sec_h - px(6));
+                ui_icons::rounded_box(
+                    frame,
+                    Rect::new(col_x, y + (sec_h - bar_h) / 2, px(3).max(2), bar_h),
+                    1.5,
+                    Some(ui.accent),
+                    None,
+                );
+                frame.text(
+                    Rect::new(col_x + px(8), y + (sec_h - sec_lh) / 2, (col_w - px(8)).max(0), sec_lh),
+                    *title,
+                    sec_st,
+                );
+                y += sec_h;
+
+                for (k, desc) in *items {
+                    if y + row_h > body_bot {
+                        break;
+                    }
+                    let max_kw = (col_w * 46 / 100).max(px(64));
+                    let kw = (m.text_width(k, &key_st) + px(12)).min(max_kw);
+                    let kh = (key_lh + px(5)).max(px(19)).min(row_h - px(3));
+                    let kr = Rect::new(col_x, y + (row_h - kh) / 2, kw, kh);
+                    ui_icons::rounded_box(
+                        frame,
+                        kr,
+                        px(4) as f32,
+                        Some(ui.surface),
+                        Some((ui.border_strong, 1.0, Dash::Solid)),
+                    );
+                    let shown_k = truncate_text(k, (kr.w - px(6)).max(px(12)), &key_st, m);
+                    frame.text(Rect::new(kr.x, kr.y + (kr.h - key_lh) / 2, kr.w, key_lh), shown_k, key_st);
+
+                    let dx = kr.right() + px(9);
+                    let dw = (col_x + col_w - dx).max(0);
+                    if dw > px(16) {
+                        let shown_d = truncate_text(desc, dw, &desc_st, m);
+                        frame.text(Rect::new(dx, y + (row_h - desc_lh) / 2, dw, desc_lh), shown_d, desc_st);
+                    }
+                    y += row_h;
+                }
+            }
+            y
+        };
+
+        let pad_x = px(18);
+        if two_col {
+            let col_gap = px(24);
+            let col_w = ((card.w - pad_x * 2 - col_gap) / 2).max(px(80));
+            let left_x = card.x + pad_x;
+            let right_x = left_x + col_w + col_gap;
+            let div_x = left_x + col_w + col_gap / 2;
+            frame.fill(Rect::new(div_x, body_top, 1, (body_bot - body_top - px(4)).max(0)), ui.border);
+            draw_column(frame, left_x, col_w, body_top, LEFT_GROUPS);
+            draw_column(frame, right_x, col_w, body_top, RIGHT_GROUPS);
+        } else {
+            let col_w = (card.w - pad_x * 2).max(px(80));
+            let next_y = draw_column(frame, card.x + pad_x, col_w, body_top, LEFT_GROUPS);
+            draw_column(frame, card.x + pad_x, col_w, next_y + group_gap, RIGHT_GROUPS);
         }
     }
 
@@ -2887,6 +3628,63 @@ fn build_brick(id: &str, ctx: &ChromeContext<'_>, ui: &UiColors) -> Option<Brick
         }),
         _ => None,
     }
+}
+
+/// Crisp circular `i` info icon for the EXIF / image info menu item and card header.
+fn draw_info_icon(frame: &mut Frame, rect: Rect, color: Color, stroke_px: f32) {
+    let side = rect.w.min(rect.h).max(8) as f32;
+    let s = side / 18.0;
+    let ox = (rect.w as f32 - side) * 0.5;
+    let oy = (rect.h as f32 - side) * 0.5;
+    let px = |x: f32| ox + x * s;
+    let py = |y: f32| oy + y * s;
+    let cx = px(9.0);
+    let cy = py(9.0);
+    let r = 6.8 * s;
+    let k = r * 0.552_284_8;
+    let pen = Pen { color, width: stroke_px.max(1.15), dash: Dash::Solid };
+    let segs = vec![
+        Seg::Move(cx, cy - r),
+        Seg::Cubic([cx + k, cy - r, cx + r, cy - k, cx + r, cy]),
+        Seg::Cubic([cx + r, cy + k, cx + k, cy + r, cx, cy + r]),
+        Seg::Cubic([cx - k, cy + r, cx - r, cy + k, cx - r, cy]),
+        Seg::Cubic([cx - r, cy - k, cx - k, cy - r, cx, cy - r]),
+        Seg::Close,
+        Seg::Move(px(9.0), py(5.4)),
+        Seg::Line(px(9.0), py(6.1)),
+        Seg::Move(px(9.0), py(8.2)),
+        Seg::Line(px(9.0), py(12.8)),
+    ];
+    frame.shape(rect, Arc::new(Vector { segs, fill: None, pen: Some(pen) }));
+}
+
+/// Crisp circular `?` icon for the shortcut cheat-sheet menu item and modal header.
+fn draw_help_icon(frame: &mut Frame, rect: Rect, color: Color, stroke_px: f32) {
+    let side = rect.w.min(rect.h).max(8) as f32;
+    let s = side / 18.0;
+    let ox = (rect.w as f32 - side) * 0.5;
+    let oy = (rect.h as f32 - side) * 0.5;
+    let px = |x: f32| ox + x * s;
+    let py = |y: f32| oy + y * s;
+    let cx = px(9.0);
+    let cy = py(9.0);
+    let r = 6.8 * s;
+    let k = r * 0.552_284_8;
+    let pen = Pen { color, width: stroke_px.max(1.15), dash: Dash::Solid };
+    let segs = vec![
+        Seg::Move(cx, cy - r),
+        Seg::Cubic([cx + k, cy - r, cx + r, cy - k, cx + r, cy]),
+        Seg::Cubic([cx + r, cy + k, cx + k, cy + r, cx, cy + r]),
+        Seg::Cubic([cx - k, cy + r, cx - r, cy + k, cx - r, cy]),
+        Seg::Cubic([cx - r, cy - k, cx - k, cy - r, cx, cy - r]),
+        Seg::Close,
+        Seg::Move(px(7.0), py(7.2)),
+        Seg::Cubic([px(7.0), py(5.2), px(11.2), py(5.2), px(11.2), py(7.3)]),
+        Seg::Cubic([px(11.2), py(8.8), px(9.0), py(8.9), px(9.0), py(10.5)]),
+        Seg::Move(px(9.0), py(12.6)),
+        Seg::Line(px(9.0), py(13.3)),
+    ];
+    frame.shape(rect, Arc::new(Vector { segs, fill: None, pen: Some(pen) }));
 }
 
 /// Crisp vector magnifier icon for the Ctrl+F search capsule and context menu.

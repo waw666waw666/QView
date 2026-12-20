@@ -745,7 +745,7 @@ impl Settings {
     }
 
     pub fn debug_on(&self) -> bool {
-        self.debug || !self.experimental_apps().is_empty()
+        self.debug
     }
 
     /// What a Viewer passes to every document it opens.

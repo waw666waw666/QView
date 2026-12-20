@@ -107,6 +107,165 @@ fn parse_with_budget(
     (flowed, parsed.data_pictures)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HtmlCharset {
+    Utf8,
+    Codepage(u32),
+}
+
+fn parse_charset_name(raw: &str) -> Option<HtmlCharset> {
+    let label = raw.trim().trim_matches(['"', '\'', ' ']).to_ascii_lowercase();
+    match label.as_str() {
+        "utf-8" | "utf8" | "unicode-1-1-utf-8" => Some(HtmlCharset::Utf8),
+        "gbk" | "gb2312" | "gb_2312" | "gb_2312-80" | "csgb2312" | "x-gbk" | "chinese" => {
+            Some(HtmlCharset::Codepage(936))
+        }
+        "gb18030" => Some(HtmlCharset::Codepage(54936)),
+        "big5" | "big5-hkscs" | "cn-big5" | "csbig5" | "x-x-big5" => Some(HtmlCharset::Codepage(950)),
+        "shift_jis" | "shift-jis" | "sjis" | "ms_kanji" | "csshiftjis" | "x-sjis" | "windows-31j" => {
+            Some(HtmlCharset::Codepage(932))
+        }
+        "euc-kr" | "euckr" | "cseuckr" | "cp949" | "windows-949" | "ks_c_5601-1987" => {
+            Some(HtmlCharset::Codepage(949))
+        }
+        "euc-jp" | "x-euc-jp" => Some(HtmlCharset::Codepage(51932)),
+        "windows-1252" | "iso-8859-1" | "latin1" | "l1" | "cp1252" => Some(HtmlCharset::Codepage(1252)),
+        _ => None,
+    }
+}
+
+fn extract_charset_from_content(content: &str) -> Option<HtmlCharset> {
+    let bytes = content.as_bytes();
+    let needle = b"charset";
+    let mut i = 0;
+    while i + needle.len() < bytes.len() {
+        if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            let boundary_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b';';
+            if boundary_ok {
+                let mut j = i + needle.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'=') {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let (start, end) = if matches!(bytes.get(j), Some(b'"' | b'\'')) {
+                        let q = bytes[j];
+                        let s = j + 1;
+                        let e = bytes[s..].iter().position(|&c| c == q).map_or(bytes.len(), |p| s + p);
+                        (s, e)
+                    } else {
+                        let s = j;
+                        let e = bytes[s..]
+                            .iter()
+                            .position(|&c| c == b';' || c.is_ascii_whitespace())
+                            .map_or(bytes.len(), |p| s + p);
+                        (s, e)
+                    };
+                    if let Ok(tok) = std::str::from_utf8(&bytes[start..end]) {
+                        if let Some(cs) = parse_charset_name(tok) {
+                            return Some(cs);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Sniffs `<meta charset="...">` or `<meta http-equiv="Content-Type" content="...; charset=...">`
+/// within the first 4 KiB of raw HTML bytes (skipping HTML comments).
+fn sniff_html_charset(bytes: &[u8]) -> Option<HtmlCharset> {
+    let head = &bytes[..bytes.len().min(4096)];
+    let mut i = 0;
+    while i < head.len() {
+        let Some(rel) = memchr::memchr(b'<', &head[i..]) else { break };
+        i += rel;
+        if head[i..].starts_with(b"<!--") {
+            match head[i + 4..].windows(3).position(|w| w == b"-->") {
+                Some(p) => i += 4 + p + 3,
+                None => break,
+            }
+            continue;
+        }
+        if head.len() >= i + 6
+            && head[i + 1..i + 5].eq_ignore_ascii_case(b"meta")
+            && (head[i + 5].is_ascii_whitespace() || head[i + 5] == b'/')
+        {
+            let mut j = i + 5;
+            let mut is_content_type = false;
+            let mut content_val: Option<String> = None;
+            while j < head.len() && head[j] != b'>' {
+                while j < head.len() && (head[j].is_ascii_whitespace() || head[j] == b'/') {
+                    j += 1;
+                }
+                if j >= head.len() || head[j] == b'>' {
+                    break;
+                }
+                let k_start = j;
+                while j < head.len() && !head[j].is_ascii_whitespace() && !matches!(head[j], b'=' | b'>' | b'/') {
+                    j += 1;
+                }
+                let key = &head[k_start..j];
+                while j < head.len() && head[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let mut val_slice: &[u8] = &[];
+                if j < head.len() && head[j] == b'=' {
+                    j += 1;
+                    while j < head.len() && head[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < head.len() && matches!(head[j], b'"' | b'\'') {
+                        let q = head[j];
+                        j += 1;
+                        let vs = j;
+                        let ve = memchr::memchr(q, &head[vs..]).map_or(head.len(), |p| vs + p);
+                        val_slice = &head[vs..ve];
+                        j = (ve + 1).min(head.len());
+                    } else {
+                        let vs = j;
+                        while j < head.len() && !head[j].is_ascii_whitespace() && head[j] != b'>' {
+                            j += 1;
+                        }
+                        val_slice = &head[vs..j];
+                    }
+                }
+                if key.eq_ignore_ascii_case(b"charset") {
+                    if let Ok(s) = std::str::from_utf8(val_slice) {
+                        if let Some(cs) = parse_charset_name(s) {
+                            return Some(cs);
+                        }
+                    }
+                } else if key.eq_ignore_ascii_case(b"http-equiv") {
+                    if let Ok(s) = std::str::from_utf8(val_slice) {
+                        if s.trim().eq_ignore_ascii_case("content-type") {
+                            is_content_type = true;
+                        }
+                    }
+                } else if key.eq_ignore_ascii_case(b"content") {
+                    content_val = Some(String::from_utf8_lossy(val_slice).into_owned());
+                }
+            }
+            if is_content_type {
+                if let Some(cv) = content_val.as_deref() {
+                    if let Some(cs) = extract_charset_from_content(cv) {
+                        return Some(cs);
+                    }
+                }
+            }
+            i = (j + 1).min(head.len());
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
 fn decode_html_bytes(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(rest).into_owned();
@@ -119,9 +278,21 @@ fn decode_html_bytes(bytes: &[u8]) -> String {
         let units = rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]));
         return char::decode_utf16(units).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
     }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => (super::locale::get().ansi_decode)(bytes),
+    match sniff_html_charset(bytes) {
+        Some(HtmlCharset::Utf8) => String::from_utf8_lossy(bytes).into_owned(),
+        Some(HtmlCharset::Codepage(cp)) => {
+            if let Some(decoded) = (super::locale::get().codepage_decode)(cp, bytes) {
+                return decoded;
+            }
+            match std::str::from_utf8(bytes) {
+                Ok(s) => s.to_string(),
+                Err(_) => (super::locale::get().ansi_decode)(bytes),
+            }
+        }
+        None => match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => (super::locale::get().ansi_decode)(bytes),
+        },
     }
 }
 
@@ -530,5 +701,32 @@ mod tests {
         let light_frame = doc.view(&vp, &FixedMeasure);
         assert_eq!(light_frame.background, Color::WHITE);
         theme::set_dark(prev_dark);
+    }
+
+    #[test]
+    fn html_charset_sniffing_and_explicit_utf8_lossy_decoding() {
+        assert_eq!(sniff_html_charset(b"<meta charset=\"gbk\">"), Some(HtmlCharset::Codepage(936)));
+        assert_eq!(sniff_html_charset(b"<meta charset='gb2312'>"), Some(HtmlCharset::Codepage(936)));
+        assert_eq!(sniff_html_charset(b"<meta charset=gb18030>"), Some(HtmlCharset::Codepage(54936)));
+        assert_eq!(sniff_html_charset(b"<meta charset=\"Big5\">"), Some(HtmlCharset::Codepage(950)));
+        assert_eq!(sniff_html_charset(b"<meta charset=\"Shift_JIS\">"), Some(HtmlCharset::Codepage(932)));
+        assert_eq!(sniff_html_charset(b"<meta charset=\"EUC-KR\">"), Some(HtmlCharset::Codepage(949)));
+        assert_eq!(
+            sniff_html_charset(b"<!-- <meta charset=\"gbk\"> --><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">"),
+            Some(HtmlCharset::Utf8)
+        );
+        assert_eq!(
+            sniff_html_charset(b"<meta content='text/html; charset=shift_jis' http-equiv=Content-Type />"),
+            Some(HtmlCharset::Codepage(932))
+        );
+
+        // Explicit UTF-8 with 1 invalid byte stays UTF-8 via lossy decoding instead of falling back to ANSI.
+        let mut bad_utf8 = b"<html><head><meta charset=\"utf-8\"></head><body>".to_vec();
+        bad_utf8.extend_from_slice("中文正常".as_bytes());
+        bad_utf8.push(0xFF);
+        bad_utf8.extend_from_slice(b"</body></html>");
+        let decoded = decode_html_bytes(&bad_utf8);
+        assert!(decoded.contains("中文正常"), "UTF-8 text must survive 1 bad byte: {decoded:?}");
+        assert!(decoded.contains('\u{FFFD}'));
     }
 }

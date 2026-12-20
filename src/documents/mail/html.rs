@@ -152,7 +152,7 @@ enum Token {
 
 const VOID: &[&str] = &["br", "img", "hr", "meta", "link", "input", "col", "area", "base", "wbr", "source", "param"];
 /// Elements whose content is never shown.
-const RAW: &[&str] = &["script", "style", "title", "xml", "textarea", "noscript"];
+const RAW: &[&str] = &["script", "style", "title", "xml", "textarea", "noscript", "svg", "template"];
 
 struct Tokens<'a> {
     s: &'a str,
@@ -177,9 +177,8 @@ impl Iterator for Tokens<'_> {
                 return None;
             }
             if let Some(raw) = self.raw.take() {
-                let close = format!("</{raw}");
                 let rest = &s[self.i..];
-                let at = find_ci(rest, &close).unwrap_or(rest.len());
+                let at = find_raw_close(rest, &raw).unwrap_or(rest.len());
                 self.i += at;
                 continue;
             }
@@ -222,9 +221,140 @@ impl Iterator for Tokens<'_> {
     }
 }
 
-fn find_ci(hay: &str, needle: &str) -> Option<usize> {
-    let n = needle.as_bytes();
-    hay.as_bytes().windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+fn is_raw_close_at(b: &[u8], pos: usize, raw: &[u8]) -> bool {
+    let end = pos + 2 + raw.len();
+    b.get(pos) == Some(&b'<')
+        && b.get(pos + 1) == Some(&b'/')
+        && b.len() >= end
+        && b[pos + 2..end].eq_ignore_ascii_case(raw)
+        && b.get(end).is_none_or(|&c| c == b'>' || c == b'/' || c.is_ascii_whitespace())
+}
+
+fn is_raw_open_at(b: &[u8], pos: usize, raw: &[u8]) -> Option<(usize, bool)> {
+    let end = pos + 1 + raw.len();
+    if b.get(pos) != Some(&b'<')
+        || b.len() < end
+        || !b[pos + 1..end].eq_ignore_ascii_case(raw)
+        || !b.get(end).is_some_and(|&c| c == b'>' || c == b'/' || c.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let mut i = end;
+    let mut q = 0u8;
+    let mut last_non_ws = 0u8;
+    while i < b.len() {
+        let c = b[i];
+        if q != 0 {
+            if c == q {
+                q = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            q = c;
+            last_non_ws = c;
+        } else if c == b'>' {
+            return Some((i + 1, last_non_ws == b'/'));
+        } else if !c.is_ascii_whitespace() {
+            last_non_ws = c;
+        }
+        i += 1;
+    }
+    Some((b.len(), false))
+}
+
+/// Finds the matching closing `</raw>` tag in `rest`, verifying tag-name boundary (`>`, `/` or
+/// whitespace), tracking nested `<svg>`/`<template>`, and skipping JS/CSS string literals or
+/// comments like `"</script>"` when a valid unquoted closing tag exists later.
+fn find_raw_close(rest: &str, raw: &str) -> Option<usize> {
+    let b = rest.as_bytes();
+    let raw_b = raw.as_bytes();
+    if raw == "svg" || raw == "template" {
+        let mut depth = 1usize;
+        let mut i = 0usize;
+        while let Some(rel) = memchr::memchr(b'<', &b[i..]) {
+            let p = i + rel;
+            if b[p..].starts_with(b"<!--") {
+                match b[p + 4..].windows(3).position(|w| w == b"-->") {
+                    Some(end) => i = p + 4 + end + 3,
+                    None => return None,
+                }
+            } else if is_raw_close_at(b, p, raw_b) {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(p);
+                }
+                i = p + 2 + raw_b.len();
+            } else if let Some((next_i, self_closed)) = is_raw_open_at(b, p, raw_b) {
+                if !self_closed {
+                    depth += 1;
+                }
+                i = next_i;
+            } else {
+                i = p + 1;
+            }
+        }
+        return None;
+    }
+    if raw == "script" || raw == "style" {
+        let is_script = raw == "script";
+        let mut i = 0usize;
+        let mut quote = 0u8;
+        let mut in_line_comment = false;
+        let mut in_block_comment = false;
+        let mut first_valid: Option<usize> = None;
+        while i < b.len() {
+            if b[i] == b'<' && is_raw_close_at(b, i, raw_b) {
+                if first_valid.is_none() {
+                    first_valid = Some(i);
+                }
+                if quote == 0 && !in_line_comment && !in_block_comment {
+                    return Some(i);
+                }
+            }
+            if in_line_comment {
+                if b[i] == b'\n' {
+                    in_line_comment = false;
+                }
+                i += 1;
+            } else if in_block_comment {
+                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if quote != 0 {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                } else if b[i] == quote || (quote != b'`' && b[i] == b'\n') {
+                    quote = 0;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            } else if is_script && b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+                in_line_comment = true;
+                i += 2;
+            } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                in_block_comment = true;
+                i += 2;
+            } else if b[i] == b'"' || b[i] == b'\'' || (is_script && b[i] == b'`') {
+                quote = b[i];
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        return first_valid;
+    }
+    let mut i = 0usize;
+    while let Some(rel) = memchr::memchr(b'<', &b[i..]) {
+        let p = i + rel;
+        if is_raw_close_at(b, p, raw_b) {
+            return Some(p);
+        }
+        i = p + 1;
+    }
+    None
 }
 
 /// Attributes after a tag name, up to and including '>'. Returns them, whether the tag
@@ -422,6 +552,7 @@ struct Frame {
     hidden: bool,
     link: Option<String>,
     anchor_id: Option<usize>,
+    heading_emitted: bool,
 }
 
 /// A CSS length in twips.
@@ -609,10 +740,6 @@ impl<'a> Builder<'a> {
         self.para.links.last().filter(|(i, _)| *i == last_idx).map(|(_, u)| u.as_str())
     }
 
-    fn heading_level(&self) -> Option<u8> {
-        self.frames.iter().rev().find_map(|f| heading_tag_level(&f.tag))
-    }
-
     fn block(&self) -> BlockStyle {
         let mut b = BlockStyle::default();
         for f in &self.frames {
@@ -660,13 +787,18 @@ impl<'a> Builder<'a> {
             para.inlines.pop();
         }
         if para.heading.is_none() {
-            if let Some(level) = self.heading_level() {
-                let title = para_plain_text(&para);
-                if !title.is_empty() {
-                    para.heading = Some((level, title));
-                    if level == 1 {
-                        if let Some(pal) = self.pal {
-                            para.rule_below = Some(pal.rule);
+            if let Some(frame) = self.frames.iter_mut().rev().find(|f| heading_tag_level(&f.tag).is_some()) {
+                if !frame.heading_emitted {
+                    if let Some(level) = heading_tag_level(&frame.tag) {
+                        let title = para_plain_text(&para);
+                        if !title.is_empty() {
+                            frame.heading_emitted = true;
+                            para.heading = Some((level, title));
+                            if level == 1 {
+                                if let Some(pal) = self.pal {
+                                    para.rule_below = Some(pal.rule);
+                                }
+                            }
                         }
                     }
                 }
@@ -855,12 +987,14 @@ impl<'a> Builder<'a> {
             "small" | "sub" | "sup" => run.size_pt = run.size_pt.or(Some(self.run().size_pt.unwrap_or(11.0) * 0.83)),
             "big" => run.size_pt = run.size_pt.or(Some(self.run().size_pt.unwrap_or(11.0) * 1.2)),
             "a" if attr(attrs, "href").is_some() => {
-                let link_col = self.pal.map_or(LINK, |p| p.link);
-                run.color = run.color.or(Some(link_col));
-                run.underline = run.underline.or(Some(true));
                 link = attr(attrs, "href").and_then(external_http_url);
-                self.anchor_seq += 1;
-                anchor_id = Some(self.anchor_seq);
+                if link.is_some() {
+                    let link_col = self.pal.map_or(LINK, |p| p.link);
+                    run.color = run.color.or(Some(link_col));
+                    run.underline = run.underline.or(Some(true));
+                    self.anchor_seq += 1;
+                    anchor_id = Some(self.anchor_seq);
+                }
             }
             "font" => {
                 if let Some(c) = attr(attrs, "color").and_then(color) {
@@ -893,12 +1027,34 @@ impl<'a> Builder<'a> {
             "body" => {}
             _ => {}
         }
-        // Keep dark-mode standalone HTML pages readable even when inline CSS sets dark text or white bg.
-        if self.pal.is_some_and(|p| p.dark) {
-            if shade.is_some_and(|c| color_luma(c) > 0.70) {
-                shade = None;
+        // Precompute cell shade (only `<td>`/`<th>` inside a table actually paint `shade`).
+        let cell_shade = if matches!(name, "td" | "th") && !self.tables.is_empty() {
+            let mut cs = shade.or_else(|| attr(attrs, "bgcolor").and_then(color));
+            if self.pal.is_some_and(|p| p.dark) && cs.is_some_and(|c| color_luma(c) > 0.70) {
+                cs = None;
             }
-            if run.color.is_some_and(|c| color_luma(c) < 0.30) && shade.is_none() {
+            if name == "th" {
+                if let Some(pal) = self.pal {
+                    cs = cs.or(Some(pal.code_bg));
+                }
+            }
+            cs
+        } else {
+            None
+        };
+        // Guard text contrast against the ACTUAL painted surface (cell shade if inside a shaded
+        // table cell, otherwise the document paper) in both light and dark modes so discarded
+        // non-cell dark backgrounds never leave invisible white-on-white text.
+        if let Some(fg) = run.color {
+            let actual_bg = if matches!(name, "td" | "th") {
+                cell_shade
+            } else {
+                self.tables.last().and_then(|t| t.cell.as_ref()).and_then(|c| c.shade)
+            }
+            .unwrap_or_else(|| self.pal.map_or(Color::WHITE, |p| p.paper));
+            let bg_luma = color_luma(actual_bg);
+            let fg_luma = color_luma(fg);
+            if (bg_luma > 0.65 && fg_luma > 0.82) || (bg_luma < 0.35 && fg_luma < 0.30) {
                 run.color = None;
             }
         }
@@ -964,15 +1120,6 @@ impl<'a> Builder<'a> {
                 } else {
                     self.flush();
                     let span = attr(attrs, "colspan").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 64);
-                    let mut cell_shade = shade.or_else(|| attr(attrs, "bgcolor").and_then(color));
-                    if self.pal.is_some_and(|p| p.dark) && cell_shade.is_some_and(|c| color_luma(c) > 0.70) {
-                        cell_shade = None;
-                    }
-                    if name == "th" {
-                        if let Some(pal) = self.pal {
-                            cell_shade = cell_shade.or(Some(pal.code_bg));
-                        }
-                    }
                     let width = width_of(attr(attrs, "width")).or_else(|| width_css.as_deref().and_then(|w| width_of(Some(w))));
                     let outer = std::mem::take(&mut self.blocks);
                     let depth = self.frames.len();
@@ -1003,13 +1150,13 @@ impl<'a> Builder<'a> {
                 let (t, b, _) = margins;
                 // Opened after the frame, below.
                 self.flush();
-                self.push_frame(Frame { tag: name.to_string(), run, block, hidden, link, anchor_id });
+                self.push_frame(Frame { tag: name.to_string(), run, block, hidden, link, anchor_id, heading_emitted: false });
                 self.open_para(t.unwrap_or(0).max(0), b.unwrap_or(default_after).max(0));
                 return;
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.flush();
-                self.push_frame(Frame { tag: name.to_string(), run, block, hidden, link, anchor_id });
+                self.push_frame(Frame { tag: name.to_string(), run, block, hidden, link, anchor_id, heading_emitted: false });
                 self.open_para(margins.0.unwrap_or(180), margins.1.unwrap_or(80));
                 return;
             }
@@ -1020,7 +1167,7 @@ impl<'a> Builder<'a> {
                     block.indent += QUOTE_INDENT;
                 }
                 if name == "blockquote" || name == "pre" {
-                    self.push_frame(Frame { tag: name.to_string(), run, block, hidden, link, anchor_id });
+                    self.push_frame(Frame { tag: name.to_string(), run, block, hidden, link, anchor_id, heading_emitted: false });
                     self.open_para(margins.0.unwrap_or(60), margins.1.unwrap_or(60));
                     if name == "blockquote" {
                         // Blockquote content starts its own paragraphs; this one only sets spacing.
@@ -1034,7 +1181,7 @@ impl<'a> Builder<'a> {
         if VOID.contains(&name) {
             return;
         }
-        self.push_frame(Frame { tag: name.to_string(), run, block, hidden, link, anchor_id });
+        self.push_frame(Frame { tag: name.to_string(), run, block, hidden, link, anchor_id, heading_emitted: false });
         if name == "li" {
             let label = self.list_label();
             let b = self.block();
@@ -1097,6 +1244,8 @@ impl<'a> Builder<'a> {
                 self.data_pictures.push(v);
                 format!("data:{}", self.data_pictures.len() - 1)
             })
+        } else if scheme("file:") {
+            self.local.as_mut().and_then(|f| f(src))
         } else if src.contains("://") || src.starts_with("//") {
             None
         } else {
@@ -1446,12 +1595,20 @@ mod tests {
 
     #[test]
     fn styles_from_tags_and_css() {
-        let p = blocks("<p><b>bold</b> <span style='color:#ff0000;font-size:14pt'>red</span> <a href='x'>link</a></p>", &mut |_| None);
+        let p = blocks(
+            "<p><b>bold</b> <span style='color:#ff0000;font-size:14pt'>red</span> <a href='https://example.com'>link</a> <a href='x'>inert</a></p>",
+            &mut |_| None,
+        );
         let Block::Para(para) = &p.blocks[0] else { panic!() };
-        let styles: Vec<&RunStyle> = para.inlines.iter().filter_map(|i| if let Inline::Text(_, s) = i { Some(s) } else { None }).collect();
-        assert_eq!(styles[0].bold, Some(true));
-        assert!(styles.iter().any(|s| s.color == Some(Color::hex(0xFF0000)) && s.size_pt == Some(14.0)));
-        assert!(styles.iter().any(|s| s.color == Some(LINK) && s.underline == Some(true)));
+        let styles: Vec<(&str, &RunStyle)> = para
+            .inlines
+            .iter()
+            .filter_map(|i| if let Inline::Text(t, s) = i { Some((t.as_str(), s)) } else { None })
+            .collect();
+        assert_eq!(styles[0].1.bold, Some(true));
+        assert!(styles.iter().any(|(_, s)| s.color == Some(Color::hex(0xFF0000)) && s.size_pt == Some(14.0)));
+        assert!(styles.iter().any(|(t, s)| t.contains("link") && s.color == Some(LINK) && s.underline == Some(true)));
+        assert!(styles.iter().any(|(t, s)| t.contains("inert") && s.color.is_none() && s.underline.is_none()));
     }
 
     #[test]
@@ -1560,5 +1717,57 @@ mod tests {
         assert_eq!(parse(html), vec!["Body Text"]);
         let html2 = "<title/><h1>Visible</h1><a href=\"https://example.com\"/>Plain";
         assert_eq!(parse(html2), vec!["Visible", "Plain"]);
+    }
+
+    #[test]
+    fn raw_script_strings_svg_template_contrast_headings_and_file_images() {
+        // Script containing `"</script>"` and `</script_fake>` must not leak JS; svg/template hidden.
+        let html = "<script>const a = \"</script>\"; const b = \"</script_fake>\";</script>\
+                    <svg><text>SVG_NOISE</text><svg><text>NESTED</text></svg></svg>\
+                    <template><p>TPL_NOISE</p></template>\
+                    <p>Clean Body</p>";
+        assert_eq!(parse(html), vec!["Clean Body"]);
+
+        // Light-mode contrast guard strips white text on non-cell dark div (whose shade is discarded),
+        // while keeping white text inside a dark-shaded table cell.
+        let p = blocks(
+            "<div style='background:#111;color:#fff'>Readable</div>\
+             <table><tr><td style='background:#111;color:#fff'>DarkCell</td></tr></table>",
+            &mut |_| None,
+        );
+        let Block::Para(div_p) = &p.blocks[0] else { panic!("div para") };
+        let Inline::Text(_, div_st) = &div_p.inlines[0] else { panic!("div text") };
+        assert_eq!(div_st.color, None, "white text on light paper must be stripped");
+        let Block::Table(tbl) = &p.blocks[1] else { panic!("table") };
+        let Block::Para(cell_p) = &tbl.rows[0][0].blocks[0] else { panic!("cell para") };
+        let Inline::Text(_, cell_st) = &cell_p.inlines[0] else { panic!("cell text") };
+        assert_eq!(cell_st.color, Some(Color::WHITE), "white text on dark cell shade must stay white");
+
+        // At most one outline entry per <h1..h6> frame even with inner block tags.
+        let hp = blocks("<h1><div>Main</div><div>Sub</div></h1>", &mut |_| None);
+        let headings: Vec<_> = hp
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Para(para) => para.heading.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headings, vec![(1, "Main".to_string())]);
+
+        // `file://` image URLs pass through the `local` resolver.
+        let mut seen = Vec::new();
+        let (blks, _) = page_blocks(
+            "<img src='file:///C:/docs/pic.png' width=40 height=30>",
+            Budget::default(),
+            &mut |_| None,
+            &mut |src| {
+                seen.push(src.to_string());
+                Some("resolved:pic.png".to_string())
+            },
+        );
+        assert_eq!(seen, vec!["file:///C:/docs/pic.png"]);
+        let Block::Para(img_p) = &blks[0] else { panic!("img para") };
+        assert!(matches!(&img_p.inlines[0], Inline::Picture { key: Some(k), .. } if k == "resolved:pic.png"));
     }
 }

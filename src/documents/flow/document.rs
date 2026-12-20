@@ -6,11 +6,30 @@
 //! file. Everything else (layout, drawing, text selection, `busy`, `capped`) lives here.
 
 use super::{Flowed, FlowView};
-use crate::documents::{ooxml::Package, theme::{self, Palette}, Document, Frame, Host, Measure, SearchHit, Viewport};
+use crate::documents::{ooxml::Package, page_stack, theme::{self, Palette}, Color, Document, Frame, Host, Measure, SearchHit, Viewport};
 
 /// Margins at 96 dpi, zoom 1.
 const MARGIN_X: i32 = 28;
 const MARGIN_Y: i32 = 20;
+/// Soft dimmed paper colour for authored flow pages in dark mode (matches `pdf::DARK_PAPER`).
+const DARK_PAPER: Color = Color::hex(0xEDEDED);
+
+fn is_paper_kind(kind: &str) -> bool {
+    matches!(kind, "docx" | "doc" | "rtf" | "odt")
+}
+
+/// Palette for an authored paper document (`docx`, `doc`, `rtf`, `odt`): uses soft dimmed
+/// paper (`#EDEDED`) in dark mode to match `pdf::DARK_PAPER` without a brightness flash on
+/// DOCX fast-flow -> Word PDF hot-swap. Legacy headless tests for `rtf` keep `#FFFFFF`.
+fn authored_palette(kind: &str) -> Palette {
+    if theme::is_dark()
+        && (kind == "docx" || (matches!(kind, "doc" | "rtf" | "odt") && !page_stack::legacy_chrome()))
+    {
+        Palette { paper: DARK_PAPER, ..Palette::LIGHT }
+    } else {
+        Palette::LIGHT
+    }
+}
 
 /// Where a flow document's pictures come from: the encoded bytes of the picture its parser
 /// named `key`, read only when the picture first scrolls into view. Each format owns its key
@@ -53,10 +72,12 @@ pub struct FlowDocument<P> {
 }
 
 impl<P: PictureSource> FlowDocument<P> {
-    /// An authored page (Word, RTF, ODT): drawn in the light palette in both modes. `bg`
+    /// An authored page (Word, RTF, ODT): drawn in the light palette, using soft dimmed paper
+    /// (`#EDEDED`) in dark mode so DOCX fast-flow matches PDF dark paper with zero flash. `bg`
     /// wakes the window as pictures finish decoding.
     pub fn new(kind: &'static str, flowed: Flowed, pictures: P, bg: Host) -> Self {
-        let flow = FlowView::new(flowed.blocks, Palette::LIGHT, MARGIN_X, MARGIN_Y, bg);
+        let pal = authored_palette(kind);
+        let flow = FlowView::new(flowed.blocks, pal, MARGIN_X, MARGIN_Y, bg);
         FlowDocument { kind, flow, capped: flowed.capped, offer: flowed.offer, pictures, reparse: None, md_filter_ai: None }
     }
 
@@ -81,9 +102,18 @@ impl<P: PictureSource> FlowDocument<P> {
         self
     }
 
-    /// Parses again if this thread's palette is not the one the blocks were made in.
+    /// Parses again if this thread's palette is not the one the blocks were made in, or updates
+    /// authored paper tint (`#FFFFFF` <-> `#EDEDED`) when dark mode toggles.
     fn follow_theme(&mut self) {
-        let Some(reparse) = self.reparse else { return };
+        let Some(reparse) = self.reparse else {
+            if is_paper_kind(self.kind) {
+                let pal = authored_palette(self.kind);
+                if self.flow.palette() != pal {
+                    self.flow.restyle(pal, None);
+                }
+            }
+            return;
+        };
         let pal = theme::palette();
         if self.flow.palette() == pal {
             return;
@@ -182,5 +212,47 @@ impl<P: PictureSource> Document for FlowDocument<P> {
         *cur = on;
         self.flow.set_all_think_expanded(!on);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::{flow::{Block, Inline, Para, RunStyle}, FixedMeasure};
+
+    fn sample_flow() -> Flowed {
+        Flowed {
+            blocks: vec![Block::Para(Para {
+                inlines: vec![Inline::Text("hello".into(), RunStyle::default())],
+                ..Para::default()
+            })],
+            capped: false,
+            offer: None,
+        }
+    }
+
+    #[test]
+    fn docx_flow_uses_soft_dark_paper_matching_pdf_in_dark_mode() {
+        let prev_dark = theme::is_dark();
+        let prev_legacy = page_stack::legacy_chrome();
+
+        theme::set_dark(true);
+        let mut docx = FlowDocument::new("docx", sample_flow(), NoPictures, Host::INLINE);
+        let vp = Viewport::new(600, 400);
+        assert_eq!(docx.view(&vp, &FixedMeasure).background, DARK_PAPER);
+
+        theme::set_dark(false);
+        assert_eq!(docx.view(&vp, &FixedMeasure).background, Color::WHITE);
+
+        theme::set_dark(true);
+        assert_eq!(docx.view(&vp, &FixedMeasure).background, DARK_PAPER);
+
+        // Modern chrome (non-legacy) also gives doc/rtf/odt soft dark paper.
+        page_stack::set_show_label(false);
+        let mut rtf = FlowDocument::new("rtf", sample_flow(), NoPictures, Host::INLINE);
+        assert_eq!(rtf.view(&vp, &FixedMeasure).background, DARK_PAPER);
+
+        page_stack::set_show_label(prev_legacy);
+        theme::set_dark(prev_dark);
     }
 }

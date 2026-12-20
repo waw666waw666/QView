@@ -52,6 +52,8 @@ pub struct FileCard {
     can_force_text: bool,
     /// Action buttons as last laid out in window coordinates.
     buttons: Vec<(Rect, &'static str)>,
+    /// Viewport key `(width, height, scroll_y, scale_bits)` for which `buttons` was computed.
+    buttons_key: Option<(i32, i32, i32, u32)>,
     /// Index of the currently hovered action button.
     hover_btn: Option<usize>,
     /// Optional per-instance action hook (for tests); falls back to [`ACTION_HOOK`].
@@ -126,6 +128,7 @@ fn card(path: &Path, meta: Option<std::fs::Metadata>, reason: String, unknown_ty
         on_disk,
         can_force_text,
         buttons: Vec::new(),
+        buttons_key: None,
         hover_btn: None,
         action_hook: None,
     })
@@ -272,13 +275,14 @@ impl FileCard {
         let u = vp.zoomed(1.0);
         let ui = theme::ui_colors();
 
-        let margin = u.px(24);
-        let avail_w = (vp.width - 2 * margin).max(0);
-        let card_w = avail_w.clamp(u.px(240), u.px(520)).min(vp.width.max(u.px(120)));
-        let pad_x = u.px(28).min(card_w / 6);
+        let margin = u.px(24).min((vp.width / 10).max(u.px(8).min(vp.width / 4))).max(0);
+        let max_card_w = (vp.width - 2 * margin).max(1);
+        let min_card_w = u.px(240).min(max_card_w);
+        let card_w = max_card_w.clamp(min_card_w, u.px(520).max(min_card_w));
+        let pad_x = u.px(28).min(card_w / 6).max(0);
         let pad_top = u.px(32);
         let pad_bot = u.px(28);
-        let inner_w = (card_w - 2 * pad_x).max(u.px(80));
+        let inner_w = (card_w - 2 * pad_x).max(1);
         let icon_sz = u.px(48);
 
         let title_style = TextStyle { bold: true, align: Align::Center, ..TextStyle::sized(u.px(16)) }.colored(ui.text);
@@ -287,7 +291,7 @@ impl FileCard {
         let btn_style = TextStyle { align: Align::Center, ..TextStyle::sized(u.px(12)) }.colored(ui.text);
 
         let wrap_lines = |text: &str, max_w: i32, st: &TextStyle| -> Vec<String> {
-            let mut out: Vec<String> = wrap::wrap(text, max_w.max(u.px(40)), st, m)
+            let mut out: Vec<String> = wrap::wrap(text, max_w.max(1), st, m)
                 .into_iter()
                 .map(|r| text[r].trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -305,9 +309,9 @@ impl FileCard {
         };
         let meta_lines = wrap_lines(&meta, inner_w, &meta_style);
 
-        let pill_pad_x = u.px(14);
+        let pill_pad_x = u.px(14).min((inner_w / 6).max(0));
         let pill_pad_y = u.px(8);
-        let reason_max_w = (inner_w - 2 * pill_pad_x).max(u.px(60));
+        let reason_max_w = (inner_w - 2 * pill_pad_x).max(1);
         let reason_lines = wrap_lines(&self.reason, reason_max_w, &reason_style);
 
         let title_lh = m.line_height(&title_style);
@@ -347,7 +351,7 @@ impl FileCard {
         let btn_gap_y = u.px(8);
         let mut rows: Vec<Vec<(ActionBtn, i32)>> = Vec::new();
         for b in defs {
-            let bw = (m.text_width(b.label, &btn_style) + 2 * btn_pad_x).min(inner_w);
+            let bw = (m.text_width(b.label, &btn_style) + 2 * btn_pad_x).min(inner_w).max(1);
             let fits = rows.last().is_some_and(|row| {
                 let cur_w: i32 = row.iter().map(|(_, w)| *w).sum::<i32>() + row.len() as i32 * btn_gap_x;
                 cur_w + bw <= inner_w
@@ -425,10 +429,20 @@ impl FileCard {
         }
     }
 
+    fn layout_key(vp: &Viewport) -> (i32, i32, i32, u32) {
+        (vp.width, vp.height, vp.scroll_y, vp.scale.to_bits())
+    }
+
     fn ensure_buttons(&mut self, vp: &Viewport, m: &dyn Measure) {
-        if self.buttons.is_empty() && self.on_disk {
-            let l = self.compute_layout(vp, m);
-            self.buttons = l.buttons.into_iter().map(|(r, b)| (r, b.action)).collect();
+        let key = Self::layout_key(vp);
+        if self.buttons_key != Some(key) {
+            if self.on_disk {
+                let l = self.compute_layout(vp, m);
+                self.buttons = l.buttons.into_iter().map(|(r, b)| (r, b.action)).collect();
+            } else {
+                self.buttons.clear();
+            }
+            self.buttons_key = Some(key);
         }
     }
 }
@@ -480,6 +494,7 @@ impl Document for FileCard {
         let surround = theme::surround();
         let l = self.compute_layout(vp, m);
         self.buttons = l.buttons.iter().map(|&(r, b)| (r, b.action)).collect();
+        self.buttons_key = Some(Self::layout_key(vp));
 
         let mut f = Frame::new(surround.bg, Size { width: vp.width, height: l.extent_h }, Steps::for_viewport(vp));
 
@@ -614,6 +629,7 @@ mod tests {
             on_disk: true,
             can_force_text: true,
             buttons: Vec::new(),
+            buttons_key: None,
             hover_btn: None,
             action_hook: Some(record_action),
         };
@@ -691,6 +707,52 @@ mod tests {
 
         let _ = std::fs::remove_file(&bin);
         let _ = std::fs::remove_file(&empty);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn narrow_viewport_keeps_margins_and_buttons_recompute_on_resize_or_scroll() {
+        let dir = std::env::temp_dir().join(format!("qlite-fc-narrow-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("very-long-filename-example.mystery");
+        std::fs::write(&p, vec![1u8; 64]).unwrap();
+
+        let meta = std::fs::metadata(&p).unwrap();
+        let mut fc = FileCard {
+            name: "very-long-filename-example.mystery".into(),
+            icon_kind: FileIconKind::for_path(&p, false),
+            kind: "MYSTERY 文件".into(),
+            file_size: Some(meta.len()),
+            modified: meta.modified().ok(),
+            reason: "暂不支持预览 .mystery 文件".into(),
+            on_disk: true,
+            can_force_text: true,
+            buttons: Vec::new(),
+            buttons_key: None,
+            hover_btn: None,
+            action_hook: Some(record_action),
+        };
+
+        // Narrow viewports (< 288 px) keep positive horizontal margins and never overflow.
+        for w in [260, 200, 120, 60] {
+            let vp = Viewport::new(w, 400);
+            let l = fc.compute_layout(&vp, &FixedMeasure);
+            assert!(l.card_rect.x > 0, "w={w}: x={}", l.card_rect.x);
+            assert!(l.card_rect.right() < w, "w={w}: right={}", l.card_rect.right());
+            assert!(l.inner_w <= l.card_rect.w, "w={w}: inner_w={} > card_w={}", l.inner_w, l.card_rect.w);
+        }
+
+        // Buttons refresh cleanly when viewport resizes or scrolls without an intervening view().
+        let vp1 = Viewport::new(700, 500);
+        let _ = fc.view(&vp1, &FixedMeasure);
+        let b1 = fc.buttons[0].0;
+        let vp2 = Viewport::new(900, 500).scrolled(0, 40);
+        assert!(fc.clickable_at(&vp2, &FixedMeasure, b1.x + 100 + b1.w / 2, b1.y - 40 + b1.h / 2));
+        let b2 = fc.buttons[0].0;
+        assert_eq!(b2.x, b1.x + 100);
+        assert_eq!(b2.y, b1.y - 40);
+
+        let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_dir(&dir);
     }
 }

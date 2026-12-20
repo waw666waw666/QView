@@ -468,6 +468,29 @@ fn yaml_spans(line: &str) -> Vec<(Range<usize>, Color)> {
 pub const ADDED: Color = Color::hex(0x22863A);
 pub const REMOVED: Color = Color::hex(0xCB2431);
 
+/// Row classification for unified diff / patch full-width background shading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffLine {
+    Added,
+    Removed,
+    Hunk,
+}
+
+/// Classifies a logical diff line for subtle full-width row shading (`+++`/`---` file headers excluded).
+pub fn diff_line_kind(line: &str) -> Option<DiffLine> {
+    if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") || line.starts_with("index ") {
+        None
+    } else if line.starts_with("@@") {
+        Some(DiffLine::Hunk)
+    } else if line.starts_with('+') {
+        Some(DiffLine::Added)
+    } else if line.starts_with('-') {
+        Some(DiffLine::Removed)
+    } else {
+        None
+    }
+}
+
 fn diff_spans(line: &str) -> Vec<(Range<usize>, Color)> {
     let n = line.len();
     let color = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") || line.starts_with("index ") {

@@ -17,6 +17,8 @@ use super::{
 
 /// Maximum AST recursion depth to guard against malformed or adversarial input.
 const MAX_DEPTH: usize = 32;
+/// Maximum AST nodes allocated per equation to prevent DoS on pathological inputs.
+const MAX_NODES: usize = 2000;
 
 // ---------------------------------------------------------------------------------------------
 // TeX AST
@@ -126,11 +128,20 @@ struct Parser<'a> {
     src: &'a str,
     pos: usize,
     depth: usize,
+    nodes: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
-        Parser { src, pos: 0, depth: 0 }
+        Parser { src, pos: 0, depth: 0, nodes: 0 }
+    }
+
+    fn alloc_node(&mut self) -> bool {
+        if self.nodes >= MAX_NODES {
+            return false;
+        }
+        self.nodes += 1;
+        true
     }
 
     fn rest(&self) -> &'a str {
@@ -179,12 +190,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_seq(&mut self, stop: Stop) -> MathNode {
-        if self.depth >= MAX_DEPTH {
+        if self.depth >= MAX_DEPTH || self.nodes >= MAX_NODES {
             return MathNode::empty();
         }
         self.depth += 1;
         let mut items: Vec<MathNode> = Vec::new();
         loop {
+            if self.nodes >= MAX_NODES {
+                break;
+            }
             self.skip_ws();
             let Some(ch) = self.peek() else { break };
             match stop {
@@ -207,6 +221,9 @@ impl<'a> Parser<'a> {
             }
             if ch == '^' || ch == '_' {
                 self.next_char();
+                if !self.alloc_node() {
+                    break;
+                }
                 let arg = self.parse_arg();
                 let is_sup = ch == '^';
                 attach_script(&mut items, is_sup, arg);
@@ -218,11 +235,14 @@ impl<'a> Parser<'a> {
                     self.next_char();
                     count += 1;
                 }
+                if !self.alloc_node() {
+                    break;
+                }
                 let primes = match count {
                     1 => "\u{2032}".to_string(),
                     2 => "\u{2033}".to_string(),
                     3 => "\u{2034}".to_string(),
-                    n => "\u{2032}".repeat(n),
+                    n => "\u{2032}".repeat(n.min(8)),
                 };
                 attach_script(&mut items, true, MathNode::upright(primes));
                 continue;
@@ -273,12 +293,19 @@ impl<'a> Parser<'a> {
 
     /// Parses a single required TeX argument: either `{ ... }` or one atom.
     fn parse_arg(&mut self) -> MathNode {
-        self.skip_ws();
-        if self.peek() == Some('{') {
-            self.next_char();
-            return self.parse_seq(Stop::Brace);
+        if self.depth >= MAX_DEPTH || self.nodes >= MAX_NODES {
+            return MathNode::empty();
         }
-        self.parse_atom().unwrap_or_else(MathNode::empty)
+        self.depth += 1;
+        self.skip_ws();
+        let res = if self.peek() == Some('{') {
+            self.next_char();
+            self.parse_seq(Stop::Brace)
+        } else {
+            self.parse_atom().unwrap_or_else(MathNode::empty)
+        };
+        self.depth -= 1;
+        res
     }
 
     /// Parses a raw braced string `{...}` (preserving spaces for `\text`, `\begin`, `\mathbb`),
@@ -344,7 +371,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_env_rows(&mut self) -> Vec<Vec<MathNode>> {
-        if self.depth >= MAX_DEPTH {
+        if self.depth >= MAX_DEPTH || self.nodes >= MAX_NODES {
             return Vec::new();
         }
         self.depth += 1;
@@ -353,6 +380,9 @@ impl<'a> Parser<'a> {
         let mut cur_cell: Vec<MathNode> = Vec::new();
 
         loop {
+            if self.nodes >= MAX_NODES {
+                break;
+            }
             self.skip_ws();
             let Some(ch) = self.peek() else { break };
             if self.starts_with_cmd("end") {
@@ -362,18 +392,27 @@ impl<'a> Parser<'a> {
             }
             if ch == '&' {
                 self.next_char();
+                if !self.alloc_node() {
+                    break;
+                }
                 cur_row.push(MathNode::from_vec(std::mem::take(&mut cur_cell)));
                 continue;
             }
             if ch == '\\' && self.rest().starts_with("\\\\") {
                 self.pos += 2;
                 self.skip_optional_bracket();
+                if !self.alloc_node() {
+                    break;
+                }
                 cur_row.push(MathNode::from_vec(std::mem::take(&mut cur_cell)));
                 rows.push(std::mem::take(&mut cur_row));
                 continue;
             }
             if ch == '^' || ch == '_' {
                 self.next_char();
+                if !self.alloc_node() {
+                    break;
+                }
                 let arg = self.parse_arg();
                 attach_script(&mut cur_cell, ch == '^', arg);
                 continue;
@@ -384,10 +423,13 @@ impl<'a> Parser<'a> {
                     self.next_char();
                     count += 1;
                 }
+                if !self.alloc_node() {
+                    break;
+                }
                 let primes = match count {
                     1 => "\u{2032}".to_string(),
                     2 => "\u{2033}".to_string(),
-                    _ => "\u{2032}".repeat(count),
+                    _ => "\u{2032}".repeat(count.min(8)),
                 };
                 attach_script(&mut cur_cell, true, MathNode::upright(primes));
                 continue;
@@ -444,6 +486,9 @@ impl<'a> Parser<'a> {
         if ch == '\\' {
             return self.parse_command();
         }
+        if !self.alloc_node() {
+            return None;
+        }
         if ch.is_ascii_digit() {
             let mut num = String::new();
             while let Some(c) = self.peek() {
@@ -482,6 +527,16 @@ impl<'a> Parser<'a> {
 
     fn parse_command(&mut self) -> Option<MathNode> {
         let cmd = self.consume_cmd_name();
+        if cmd.is_empty() || self.depth >= MAX_DEPTH || !self.alloc_node() {
+            return None;
+        }
+        self.depth += 1;
+        let res = self.parse_command_body(cmd);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_command_body(&mut self, cmd: &str) -> Option<MathNode> {
         match cmd {
             "" => None,
             "\\" => {
@@ -552,15 +607,15 @@ impl<'a> Parser<'a> {
             }
             "mathrm" | "mathsf" => {
                 let inner = self.parse_arg();
-                Some(set_style(inner, Some(false), None, None))
+                Some(set_style(inner, Some(false), None, None, 0))
             }
             "mathbf" | "textbf" | "boldsymbol" | "bm" => {
                 let inner = self.parse_arg();
-                Some(set_style(inner, Some(false), Some(true), None))
+                Some(set_style(inner, Some(false), Some(true), None, 0))
             }
             "mathit" | "textit" => {
                 let inner = self.parse_arg();
-                Some(set_style(inner, Some(true), None, None))
+                Some(set_style(inner, Some(true), None, None, 0))
             }
             "mathtt" | "texttt" => {
                 let raw = self.parse_raw_group();
@@ -568,8 +623,27 @@ impl<'a> Parser<'a> {
             }
             "mathbb" => {
                 let raw = self.parse_raw_group();
-                let mapped: String = raw.chars().map(blackboard_char).collect();
-                Some(MathNode::Atom { text: mapped, italic: false, bold: false, mono: false })
+                let mut nodes = Vec::new();
+                for ch in raw.chars() {
+                    if let Some(bb) = blackboard_bmp_char(ch) {
+                        nodes.push(MathNode::Atom {
+                            text: bb.to_string(),
+                            italic: false,
+                            bold: false,
+                            mono: false,
+                        });
+                    } else {
+                        // Avoid SMP mathematical double-struck glyphs (e.g. U+1D53C/U+1D53D)
+                        // that render as tofu boxes in GDI Cambria: map cleanly to bold upright.
+                        nodes.push(MathNode::Atom {
+                            text: ch.to_string(),
+                            italic: false,
+                            bold: true,
+                            mono: false,
+                        });
+                    }
+                }
+                Some(MathNode::from_vec(nodes))
             }
             "mathcal" | "mathscr" => {
                 let raw = self.parse_raw_group();
@@ -714,6 +788,15 @@ fn rows_to_lines(rows: Vec<Vec<MathNode>>) -> MathNode {
     MathNode::from_vec(seq)
 }
 
+fn supsub_depth(mut node: &MathNode) -> usize {
+    let mut d = 0;
+    while let MathNode::SupSub { base, .. } = node {
+        d += 1;
+        node = base;
+    }
+    d
+}
+
 fn attach_script(items: &mut Vec<MathNode>, is_sup: bool, arg: MathNode) {
     match items.pop() {
         Some(MathNode::BigOp { sym, limits_above_below, mut sub, mut sup }) => {
@@ -733,6 +816,10 @@ fn attach_script(items: &mut Vec<MathNode>, is_sup: bool, arg: MathNode) {
                 items.push(MathNode::SupSub { base, sup, sub });
             } else {
                 let prev = MathNode::SupSub { base, sup, sub };
+                if supsub_depth(&prev) >= MAX_DEPTH {
+                    items.push(prev);
+                    return;
+                }
                 let (new_sup, new_sub) = if is_sup {
                     (Some(Box::new(arg)), None)
                 } else {
@@ -753,7 +840,16 @@ fn attach_script(items: &mut Vec<MathNode>, is_sup: bool, arg: MathNode) {
     }
 }
 
-fn set_style(node: MathNode, italic: Option<bool>, bold: Option<bool>, mono: Option<bool>) -> MathNode {
+fn set_style(
+    node: MathNode,
+    italic: Option<bool>,
+    bold: Option<bool>,
+    mono: Option<bool>,
+    depth: usize,
+) -> MathNode {
+    if depth >= MAX_DEPTH {
+        return node;
+    }
     match node {
         MathNode::Atom { text, italic: i, bold: b, mono: m } => MathNode::Atom {
             text,
@@ -761,13 +857,20 @@ fn set_style(node: MathNode, italic: Option<bool>, bold: Option<bool>, mono: Opt
             bold: bold.unwrap_or(b),
             mono: mono.unwrap_or(m),
         },
-        MathNode::Seq(v) => MathNode::Seq(v.into_iter().map(|n| set_style(n, italic, bold, mono)).collect()),
+        MathNode::Seq(v) => MathNode::Seq(
+            v.into_iter()
+                .map(|n| set_style(n, italic, bold, mono, depth + 1))
+                .collect(),
+        ),
         other => other,
     }
 }
 
-fn blackboard_char(c: char) -> char {
-    match c {
+/// Maps letters that have native BMP double-struck glyphs supported by GDI Cambria.
+/// Letters requiring SMP codepoints (like `E` -> U+1D53C, `F` -> U+1D53D) return `None`
+/// so callers render them as bold upright instead of tofu boxes.
+fn blackboard_bmp_char(c: char) -> Option<char> {
+    Some(match c {
         'C' => '\u{2102}',
         'H' => '\u{210D}',
         'N' => '\u{2115}',
@@ -775,10 +878,8 @@ fn blackboard_char(c: char) -> char {
         'Q' => '\u{211A}',
         'R' => '\u{211D}',
         'Z' => '\u{2124}',
-        'E' => '\u{1D53C}',
-        'F' => '\u{1D53D}',
-        other => other,
-    }
+        _ => return None,
+    })
 }
 
 fn greek_symbol(cmd: &str) -> Option<(&'static str, bool)> {
@@ -969,7 +1070,7 @@ pub fn format_inline_latex(latex: &str) -> String {
     }
     let ast = Parser::new(trimmed).parse_seq(Stop::Eof);
     let mut out = String::with_capacity(trimmed.len());
-    format_node_inline(&ast, &mut out, true);
+    format_node_inline(&ast, &mut out, true, 0);
     collapse_spaces(&out)
 }
 
@@ -982,12 +1083,16 @@ fn is_unary_op(sym: &str) -> bool {
     matches!(sym, "+" | "\u{2212}" | "-" | "\u{00B1}" | "\u{2213}")
 }
 
-fn format_node_inline(node: &MathNode, out: &mut String, at_start: bool) {
+fn format_node_inline(node: &MathNode, out: &mut String, at_start: bool, depth: usize) {
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    let next_depth = depth + 1;
     match node {
         MathNode::Seq(nodes) => {
             let mut prev_allows_unary = at_start;
             for n in nodes {
-                format_node_inline(n, out, prev_allows_unary);
+                format_node_inline(n, out, prev_allows_unary, next_depth);
                 prev_allows_unary = match n {
                     MathNode::Op(_) | MathNode::Punct(_) | MathNode::Space(_) | MathNode::Newline => true,
                     MathNode::Atom { text, .. } => matches!(text.as_str(), "(" | "[" | "{" | ","),
@@ -1016,8 +1121,8 @@ fn format_node_inline(node: &MathNode, out: &mut String, at_start: bool) {
         MathNode::Frac { num, den, bar } => {
             let mut ns = String::new();
             let mut ds = String::new();
-            format_node_inline(num, &mut ns, true);
-            format_node_inline(den, &mut ds, true);
+            format_node_inline(num, &mut ns, true, next_depth);
+            format_node_inline(den, &mut ds, true, next_depth);
             let ns = collapse_spaces(&ns);
             let ds = collapse_spaces(&ds);
             if !*bar {
@@ -1044,13 +1149,13 @@ fn format_node_inline(node: &MathNode, out: &mut String, at_start: bool) {
         }
         MathNode::Sqrt { index, radicand } => {
             let mut rad = String::new();
-            format_node_inline(radicand, &mut rad, true);
+            format_node_inline(radicand, &mut rad, true, next_depth);
             let rad = collapse_spaces(&rad);
             match index {
                 None => out.push('\u{221A}'),
                 Some(idx) => {
                     let mut is = String::new();
-                    format_node_inline(idx, &mut is, true);
+                    format_node_inline(idx, &mut is, true, next_depth);
                     let is = collapse_spaces(&is);
                     if is == "3" {
                         out.push('\u{221B}');
@@ -1071,10 +1176,10 @@ fn format_node_inline(node: &MathNode, out: &mut String, at_start: bool) {
             }
         }
         MathNode::SupSub { base, sup, sub } => {
-            format_node_inline(base, out, at_start);
+            format_node_inline(base, out, at_start, next_depth);
             if let Some(sb) = sub {
                 let mut s = String::new();
-                format_node_inline(sb, &mut s, true);
+                format_node_inline(sb, &mut s, true, next_depth);
                 let s = collapse_spaces(&s);
                 if let Some(u) = to_unicode_sub(&s) {
                     out.push_str(&u);
@@ -1089,7 +1194,7 @@ fn format_node_inline(node: &MathNode, out: &mut String, at_start: bool) {
             }
             if let Some(sp) = sup {
                 let mut s = String::new();
-                format_node_inline(sp, &mut s, true);
+                format_node_inline(sp, &mut s, true, next_depth);
                 let s = collapse_spaces(&s);
                 if let Some(u) = to_unicode_sup(&s) {
                     out.push_str(&u);
@@ -1107,7 +1212,7 @@ fn format_node_inline(node: &MathNode, out: &mut String, at_start: bool) {
             out.push_str(sym);
             if let Some(sb) = sub {
                 let mut s = String::new();
-                format_node_inline(sb, &mut s, true);
+                format_node_inline(sb, &mut s, true, next_depth);
                 let s = collapse_spaces(&s);
                 if let Some(u) = to_unicode_sub(&s) {
                     out.push_str(&u);
@@ -1119,7 +1224,7 @@ fn format_node_inline(node: &MathNode, out: &mut String, at_start: bool) {
             }
             if let Some(sp) = sup {
                 let mut s = String::new();
-                format_node_inline(sp, &mut s, true);
+                format_node_inline(sp, &mut s, true, next_depth);
                 let s = collapse_spaces(&s);
                 if let Some(u) = to_unicode_sup(&s) {
                     out.push_str(&u);
@@ -1133,12 +1238,12 @@ fn format_node_inline(node: &MathNode, out: &mut String, at_start: bool) {
         }
         MathNode::Delim { left, inner, right } => {
             out.push_str(left);
-            format_node_inline(inner, out, true);
+            format_node_inline(inner, out, true, next_depth);
             out.push_str(right);
         }
         MathNode::Accent { kind, inner } => {
             let mut s = String::new();
-            format_node_inline(inner, &mut s, true);
+            format_node_inline(inner, &mut s, true, next_depth);
             let s = collapse_spaces(&s);
             let comb = match kind {
                 AccentKind::Overline => '\u{0304}',
@@ -1166,7 +1271,7 @@ fn format_node_inline(node: &MathNode, out: &mut String, at_start: bool) {
                     if c_idx > 0 {
                         out.push_str(", ");
                     }
-                    format_node_inline(cell, out, true);
+                    format_node_inline(cell, out, true, next_depth);
                 }
             }
             out.push_str(right);
@@ -1349,6 +1454,7 @@ fn shift_item(item: Item, dx: i32, dy: i32) -> Item {
 struct Layouter<'a> {
     scale: f32,
     base_px: f32,
+    rec_depth: usize,
     ui: &'a UiColors,
     pal: &'a Palette,
     m: &'a dyn Measure,
@@ -1361,7 +1467,7 @@ impl Layouter<'_> {
             1 => 0.72,
             _ => 0.56,
         };
-        (self.base_px * mult).round().max(9.0) as i32
+        (self.base_px * mult).round().max(6.0) as i32
     }
 
     fn axis_above_baseline(&self, size: i32) -> i32 {
@@ -1373,7 +1479,7 @@ impl Layouter<'_> {
             return MathBox::empty(size);
         }
         let style = TextStyle {
-            size: size.max(8),
+            size: size.max(6),
             family,
             bold,
             italic,
@@ -1396,8 +1502,12 @@ impl Layouter<'_> {
 
     fn layout(&self, node: &MathNode, depth: u8, at_start: bool) -> MathBox {
         let size = self.font_px(depth);
+        if self.rec_depth >= MAX_DEPTH {
+            return MathBox::empty(size);
+        }
+        let child = Layouter { rec_depth: self.rec_depth + 1, ..*self };
         match node {
-            MathNode::Seq(nodes) => self.layout_seq(nodes, depth, at_start),
+            MathNode::Seq(nodes) => child.layout_seq(nodes, depth, at_start),
             MathNode::Atom { text, italic, bold, mono } => {
                 let family = if *mono { Family::Mono } else { Family::Serif };
                 self.make_text_box(text, size, family, *italic, *bold, self.pal.text)
@@ -1431,18 +1541,18 @@ impl Layouter<'_> {
                 b
             }
             MathNode::Newline => MathBox::empty(size),
-            MathNode::Frac { num, den, bar } => self.layout_frac(num, den, *bar, depth),
-            MathNode::Sqrt { index, radicand } => self.layout_sqrt(index.as_deref(), radicand, depth),
-            MathNode::SupSub { base, sup, sub } => self.layout_supsub(base, sup.as_deref(), sub.as_deref(), depth, at_start),
+            MathNode::Frac { num, den, bar } => child.layout_frac(num, den, *bar, depth),
+            MathNode::Sqrt { index, radicand } => child.layout_sqrt(index.as_deref(), radicand, depth),
+            MathNode::SupSub { base, sup, sub } => child.layout_supsub(base, sup.as_deref(), sub.as_deref(), depth, at_start),
             MathNode::BigOp { sym, limits_above_below, sub, sup } => {
-                self.layout_big_op(sym, *limits_above_below, sub.as_deref(), sup.as_deref(), depth)
+                child.layout_big_op(sym, *limits_above_below, sub.as_deref(), sup.as_deref(), depth)
             }
             MathNode::Delim { left, inner, right } => {
-                let inner_box = self.layout(inner, depth, true);
+                let inner_box = child.layout(inner, depth, true);
                 self.wrap_delimiters(left, inner_box, right, size)
             }
-            MathNode::Accent { kind, inner } => self.layout_accent(*kind, inner, depth),
-            MathNode::Matrix { rows, left, right, align } => self.layout_matrix(rows, left, right, *align, depth),
+            MathNode::Accent { kind, inner } => child.layout_accent(*kind, inner, depth),
+            MathNode::Matrix { rows, left, right, align } => child.layout_matrix(rows, left, right, *align, depth),
         }
     }
 
@@ -2085,15 +2195,15 @@ pub fn render_display(
 
     let max_w = max_w.max(40);
     let base_px = (14.5 * 96.0 / 72.0 * scale).max(11.0);
-    let mut layouter = Layouter { scale, base_px, ui, pal, m };
+    let mut layouter = Layouter { scale, base_px, rec_depth: 0, ui, pal, m };
     let mut boxes: Vec<MathBox> = lines.iter().map(|ln| layouter.layout(ln, 0, true)).collect();
 
     // Gently shrink long equations so they fit cleanly inside the formula card without clipping.
     let widest = boxes.iter().map(|b| b.w).max().unwrap_or(0);
     if widest > max_w {
-        let ratio = (max_w as f32 / widest as f32).clamp(0.55, 1.0);
+        let ratio = (max_w as f32 / widest as f32).clamp(0.32, 1.0);
         layouter.scale = scale * ratio;
-        layouter.base_px = (base_px * ratio).max(10.0);
+        layouter.base_px = (base_px * ratio).max(7.0);
         boxes = lines.iter().map(|ln| layouter.layout(ln, 0, true)).collect();
     }
 
@@ -2217,5 +2327,48 @@ mod tests {
         assert_eq!(h_empty, 0);
         assert!(empty_items.is_empty());
         let _ = render_display(r"\frac{\left({{{{{ \begin{pmatrix} a", 400, 1.0, &ui, &pal, &FixedMeasure);
+    }
+
+    #[test]
+    fn deep_braceless_commands_and_huge_equations_never_overflow_stack() {
+        let (ui, pal) = light_ctx();
+        let nested_frac = r"\frac".repeat(400) + "a" + &"b".repeat(400);
+        let _ = format_inline_latex(&nested_frac);
+        let _ = render_display(&nested_frac, 400, 1.0, &ui, &pal, &FixedMeasure);
+
+        let chained_sup = "x".to_string() + &"^a".repeat(3000);
+        let _ = format_inline_latex(&chained_sup);
+        let _ = render_display(&chained_sup, 400, 1.0, &ui, &pal, &FixedMeasure);
+
+        let huge_terms = (0..5000).map(|i| format!("x_{i} + ")).collect::<String>() + "1";
+        let (_, items) = render_display(&huge_terms, 600, 1.0, &ui, &pal, &FixedMeasure);
+        assert!(items.len() <= MAX_NODES * 4);
+    }
+
+    #[test]
+    fn blackboard_e_f_avoid_smp_tofu_while_preserving_bmp_symbols() {
+        let (ui, pal) = light_ctx();
+        let inline = format_inline_latex(r"\mathbb{E}[X] + \mathbb{F} + \mathbb{R}");
+        assert!(!inline.contains('\u{1D53C}') && !inline.contains('\u{1D53D}'), "{inline}");
+        assert!(inline.contains('E') && inline.contains('F') && inline.contains('\u{211D}'), "{inline}");
+
+        let (_, items) = render_display(r"\mathbb{E}[X] \in \mathbb{R}", 400, 1.0, &ui, &pal, &FixedMeasure);
+        assert!(items.iter().any(|i| matches!(i, Item::Text { text, style, .. } if text == "E" && style.bold && !style.italic)));
+        assert!(items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == "\u{211D}")));
+    }
+
+    #[test]
+    fn wide_equation_scales_down_below_half_to_fit_card() {
+        let (ui, pal) = light_ctx();
+        let wide = "a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p + q + r";
+        let (_, items) = render_display(wide, 280, 1.0, &ui, &pal, &FixedMeasure);
+        let max_right = items
+            .iter()
+            .map(|i| match i {
+                Item::Fill { rect, .. } | Item::Text { rect, .. } | Item::Bitmap { rect, .. } | Item::Shape { rect, .. } => rect.right(),
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(max_right <= 300, "wide equation should scale down cleanly to fit 280px: max_right={max_right}");
     }
 }

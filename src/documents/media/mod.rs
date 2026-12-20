@@ -25,9 +25,10 @@ use std::{
 pub use transport::{Caps, Event, PlayState, Speed, Step, Transport, FULL_VOLUME, RATE_PRESETS, STEP_LIMIT};
 
 use super::{
-    platform::Platform, theme, ui_icons, Bitmap, Brush, Color, Dash, Document, Format, Frame, Item, Measure, OpenContext, Rect, Selectable, Seg, Size,
-    Steps, TextStyle, Vector, Viewport,
+    page_stack, platform::Platform, theme, ui_icons, wrap, Align, Bitmap, Brush, Color, Dash, Document, Format, Frame, Item, Measure, OpenContext, Pen, Rect,
+    Selectable, Seg, Size, Steps, TextStyle, Vector, Viewport,
 };
+use crate::host_frame::mix;
 
 pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "m4a", "aac", "wav", "wma", "flac", "ogg", "oga", "opus", "aiff", "aif", "aifc"];
 /// `.ts` is TypeScript to the text format, which hands a file that is really an MPEG
@@ -56,6 +57,10 @@ pub struct MediaInfo {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    pub sample_rate_hz: Option<u32>,
+    pub channels: Option<u32>,
+    pub bitrate_bps: Option<u32>,
+    pub video_size: Option<(i32, i32)>,
 }
 
 /// A file open for playing: Media Foundation on Windows, a stand-in in tests. It takes
@@ -689,7 +694,53 @@ impl MediaDoc {
         }
     }
 
+    /// Concise audio technical specification (e.g. `"44.1 kHz · 立体声 · 320 kbps"`),
+    /// omitting any unavailable fields.
+    fn audio_spec(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(hz) = self.info.sample_rate_hz.filter(|&v| v > 0) {
+            if hz < 1000 {
+                parts.push(format!("{hz} Hz"));
+            } else {
+                let tenths = (hz + 50) / 100;
+                if tenths % 10 == 0 {
+                    parts.push(format!("{} kHz", tenths / 10));
+                } else {
+                    parts.push(format!("{}.{} kHz", tenths / 10, tenths % 10));
+                }
+            }
+        }
+        if let Some(ch) = self.info.channels.filter(|&v| v > 0) {
+            parts.push(match ch {
+                1 => "单声道".to_string(),
+                2 => "立体声".to_string(),
+                6 => "5.1 声道".to_string(),
+                8 => "7.1 声道".to_string(),
+                n => format!("{n} 声道"),
+            });
+        }
+        if let Some(bps) = self.info.bitrate_bps.filter(|&v| v > 0) {
+            let kbps = (bps + 500) / 1000;
+            if kbps > 0 {
+                parts.push(format!("{kbps} kbps"));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
+    }
+
+    fn format_pill_label(&self) -> String {
+        Path::new(&self.name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_uppercase())
+            .filter(|s| !s.is_empty() && s.len() <= 6)
+            .unwrap_or_else(|| "AUDIO".to_string())
+    }
+
     fn draw_audio(&mut self, f: &mut Frame, vp: &Viewport, area: Rect, c: &Colors, m: &dyn Measure) {
+        if !page_stack::legacy_chrome() {
+            self.draw_audio_card(f, vp, area, m);
+            return;
+        }
         let pad = vp.px(24);
         let inner = Rect::new(area.x + pad, area.y + pad, (area.w - 2 * pad).max(0), (area.h - 2 * pad).max(0));
         let side = inner.h.min(vp.px(240)).min(inner.w / 2);
@@ -722,6 +773,272 @@ impl MediaDoc {
         }
     }
 
+    /// Centered modern QView audio card: cover art (or minimalist vector vinyl-disc + format pill),
+    /// centered title, muted artist/album subtitle, and a compact technical-spec badge underneath.
+    fn draw_audio_card(&mut self, f: &mut Frame, vp: &Viewport, area: Rect, m: &dyn Measure) {
+        if area.w <= 0 || area.h <= 0 {
+            return;
+        }
+        let ui = theme::ui_colors();
+        let stroke_w = vp.px(1).max(1) as f32;
+        let margin = vp.px(20);
+        let avail_w = (area.w - 2 * margin).max(0);
+        let avail_h = (area.h - 2 * margin).max(0);
+        let card_w = avail_w.clamp(vp.px(240), vp.px(440)).min(area.w.max(vp.px(120)));
+        let pad_x = vp.px(28).min(card_w / 8);
+        let pad_top = vp.px(28);
+        let pad_bot = vp.px(24);
+        let inner_w = (card_w - 2 * pad_x).max(vp.px(80));
+        let art_sz = vp.px(168).min((avail_h - vp.px(124)).max(vp.px(88))).min(inner_w).max(vp.px(64));
+
+        // Decode cover before borrowing immutable fields of `self`.
+        let cover = self.cover(art_sz);
+
+        let title_st = TextStyle { bold: true, align: Align::Center, ..TextStyle::sized(vp.px(17)) }.colored(ui.text);
+        let sub_st = TextStyle { align: Align::Center, ..TextStyle::sized(vp.px(13)) }.colored(ui.text_2);
+        let file_st = TextStyle { align: Align::Center, ..TextStyle::sized(vp.px(11)) }.colored(ui.text_muted);
+        let spec_st = TextStyle { align: Align::Center, ..TextStyle::sized(vp.px(11)) }.colored(ui.text_2);
+
+        let wrap_centered = |text: &str, max_lines: usize, st: &TextStyle| -> Vec<String> {
+            let mut out: Vec<String> = wrap::wrap(text, inner_w.max(vp.px(40)), st, m)
+                .into_iter()
+                .map(|r| text[r].trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(max_lines)
+                .collect();
+            if out.is_empty() && !text.is_empty() {
+                out.push(text.to_string());
+            }
+            out
+        };
+
+        let title_raw = self.info.title.as_deref().unwrap_or(&self.name);
+        let title_lines = wrap_centered(title_raw, 2, &title_st);
+
+        let subtitle_parts: Vec<&str> = [self.info.artist.as_deref(), self.info.album.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let sub_lines = if subtitle_parts.is_empty() {
+            Vec::new()
+        } else {
+            wrap_centered(&subtitle_parts.join(" \u{b7} "), 2, &sub_st)
+        };
+
+        let file_line = (self.info.title.is_some() && self.info.title.as_deref() != Some(self.name.as_str()))
+            .then(|| self.name.clone());
+
+        let spec_text = self.audio_spec();
+        let failed_lines = match self.transport.state() {
+            PlayState::Failed(why) => wrap_centered(&why, 2, &sub_st),
+            _ => Vec::new(),
+        };
+
+        let title_lh = m.line_height(&title_st);
+        let sub_lh = m.line_height(&sub_st);
+        let file_lh = m.line_height(&file_st);
+        let spec_lh = m.line_height(&spec_st);
+        let line_gap = vp.px(3);
+        let gap_art = vp.px(20);
+        let gap_sub = vp.px(6);
+        let gap_file = vp.px(5);
+        let gap_spec = vp.px(14);
+        let gap_fail = vp.px(10);
+
+        let block_h = |n: usize, lh: i32| -> i32 {
+            if n == 0 {
+                0
+            } else {
+                n as i32 * lh + (n as i32 - 1) * line_gap
+            }
+        };
+        let title_h = block_h(title_lines.len(), title_lh);
+        let sub_h = block_h(sub_lines.len(), sub_lh);
+        let file_h = if file_line.is_some() { file_lh } else { 0 };
+        let spec_pad_x = vp.px(12);
+        let spec_pad_y = vp.px(4);
+        let spec_pill_h = if spec_text.is_some() { (spec_lh + 2 * spec_pad_y).max(vp.px(22)) } else { 0 };
+        let fail_h = block_h(failed_lines.len(), sub_lh);
+
+        let card_h = pad_top
+            + art_sz
+            + gap_art
+            + title_h
+            + if sub_h > 0 { gap_sub + sub_h } else { 0 }
+            + if file_h > 0 { gap_file + file_h } else { 0 }
+            + if spec_pill_h > 0 { gap_spec + spec_pill_h } else { 0 }
+            + if fail_h > 0 { gap_fail + fail_h } else { 0 }
+            + pad_bot;
+
+        let card_x = area.x + (area.w - card_w) / 2;
+        let card_y = area.y + (((area.h - card_h) * 46) / 100).max(vp.px(10));
+        let card_rect = Rect::new(card_x, card_y, card_w, card_h);
+        let card_r = vp.px(16) as f32;
+
+        // Soft card elevation shadow + clean rounded card container.
+        ui_icons::rounded_box(
+            f,
+            Rect::new(card_rect.x, card_rect.y + vp.px(3).max(2), card_rect.w, card_rect.h),
+            card_r,
+            Some(ui.paper_shadow),
+            None,
+        );
+        ui_icons::rounded_box(
+            f,
+            card_rect,
+            card_r,
+            Some(ui.win_bg),
+            Some((ui.border, stroke_w, Dash::Solid)),
+        );
+
+        let mut y = card_y + pad_top;
+        let art_x = card_x + (card_w - art_sz) / 2;
+        let art_rect = Rect::new(art_x, y, art_sz, art_sz);
+        let art_r = vp.px(14) as f32;
+
+        // Artwork soft shadow + rounded frame.
+        ui_icons::rounded_box(
+            f,
+            Rect::new(art_rect.x, art_rect.y + vp.px(3).max(2), art_rect.w, art_rect.h),
+            art_r,
+            Some(ui.paper_shadow),
+            None,
+        );
+        ui_icons::rounded_box(
+            f,
+            art_rect,
+            art_r,
+            Some(ui.surface),
+            Some((ui.border, stroke_w, Dash::Solid)),
+        );
+
+        if let Some(b) = &cover {
+            let inset = vp.px(2);
+            let inner_art = Rect::new(
+                art_rect.x + inset,
+                art_rect.y + inset,
+                (art_rect.w - 2 * inset).max(1),
+                (art_rect.h - 2 * inset).max(1),
+            );
+            let r = fit(Size { width: b.width, height: b.height }, inner_art);
+            f.items.push(Item::Bitmap { rect: r, bitmap: b.clone() });
+        } else {
+            // Minimalist concentric vector vinyl-disc artwork + audio format pill.
+            let s = art_sz as f32;
+            let cx = s * 0.5;
+            let cy = s * 0.43;
+            let r_outer = (s * 0.32).max(18.0);
+            let vinyl_bg = if ui.dark { Color::hex(0x141518) } else { Color::hex(0x22252A) };
+            let groove_col = if ui.dark { Color::hex(0x2A2D34) } else { Color::hex(0x373B43) };
+            let rim_col = mix(vinyl_bg, ui.border_strong, 0.35);
+
+            f.items.push(Item::Shape {
+                rect: art_rect,
+                shape: Arc::new(Vector {
+                    segs: circle_segs_at(cx, cy, r_outer),
+                    fill: Some(Brush::Solid(vinyl_bg)),
+                    pen: Some(Pen { color: rim_col, width: stroke_w, dash: Dash::Solid }),
+                }),
+            });
+            let mut grooves = circle_segs_at(cx, cy, r_outer * 0.80);
+            grooves.extend(circle_segs_at(cx, cy, r_outer * 0.60));
+            f.items.push(Item::Shape {
+                rect: art_rect,
+                shape: Arc::new(Vector {
+                    segs: grooves,
+                    fill: None,
+                    pen: Some(Pen { color: groove_col, width: stroke_w, dash: Dash::Solid }),
+                }),
+            });
+            let label_col = mix(ui.accent, ui.surface, if ui.dark { 0.14 } else { 0.08 });
+            f.items.push(Item::Shape {
+                rect: art_rect,
+                shape: Arc::new(Vector {
+                    segs: circle_segs_at(cx, cy, r_outer * 0.35),
+                    fill: Some(Brush::Solid(label_col)),
+                    pen: None,
+                }),
+            });
+            f.items.push(Item::Shape {
+                rect: art_rect,
+                shape: Arc::new(Vector {
+                    segs: circle_segs_at(cx, cy, (r_outer * 0.11).max(2.5)),
+                    fill: Some(Brush::Solid(ui.surface)),
+                    pen: None,
+                }),
+            });
+
+            let fmt_label = self.format_pill_label();
+            let fmt_st = TextStyle { bold: true, align: Align::Center, ..TextStyle::sized(vp.px(10)) }.colored(ui.text_2);
+            let fmt_lh = m.line_height(&fmt_st);
+            let fmt_h = (fmt_lh + vp.px(4)).max(vp.px(18));
+            let fmt_w = (m.text_width(&fmt_label, &fmt_st) + vp.px(14)).min((art_sz - vp.px(16)).max(vp.px(24)));
+            let fmt_rect = Rect::new(
+                art_rect.x + (art_sz - fmt_w) / 2,
+                art_rect.bottom() - fmt_h - vp.px(10),
+                fmt_w,
+                fmt_h,
+            );
+            ui_icons::rounded_box(
+                f,
+                fmt_rect,
+                fmt_h as f32 * 0.5,
+                Some(ui.popover_bg),
+                Some((ui.border_strong, stroke_w, Dash::Solid)),
+            );
+            f.text(
+                Rect::new(fmt_rect.x, fmt_rect.y + (fmt_rect.h - fmt_lh) / 2, fmt_rect.w, fmt_lh),
+                fmt_label,
+                fmt_st,
+            );
+        }
+
+        y += art_sz + gap_art;
+        let text_x = card_x + pad_x;
+        for (i, line) in title_lines.iter().enumerate() {
+            f.text(Rect::new(text_x, y, inner_w, title_lh), line.clone(), title_st);
+            y += title_lh + if i + 1 < title_lines.len() { line_gap } else { 0 };
+        }
+        if !sub_lines.is_empty() {
+            y += gap_sub;
+            for (i, line) in sub_lines.iter().enumerate() {
+                f.text(Rect::new(text_x, y, inner_w, sub_lh), line.clone(), sub_st);
+                y += sub_lh + if i + 1 < sub_lines.len() { line_gap } else { 0 };
+            }
+        }
+        if let Some(fname) = file_line {
+            y += gap_file;
+            f.text(Rect::new(text_x, y, inner_w, file_lh), fname, file_st);
+            y += file_lh;
+        }
+        if let Some(spec) = spec_text {
+            y += gap_spec;
+            let pill_w = (m.text_width(&spec, &spec_st) + 2 * spec_pad_x).min(inner_w).max(vp.px(40).min(inner_w));
+            let pill_rect = Rect::new(card_x + (card_w - pill_w) / 2, y, pill_w, spec_pill_h);
+            ui_icons::rounded_box(
+                f,
+                pill_rect,
+                spec_pill_h as f32 * 0.5,
+                Some(ui.surface),
+                Some((ui.border, stroke_w, Dash::Solid)),
+            );
+            f.text(
+                Rect::new(pill_rect.x + spec_pad_x, pill_rect.y + (pill_rect.h - spec_lh) / 2, (pill_rect.w - 2 * spec_pad_x).max(0), spec_lh),
+                spec,
+                spec_st,
+            );
+            y += spec_pill_h;
+        }
+        if !failed_lines.is_empty() {
+            y += gap_fail;
+            for (i, line) in failed_lines.iter().enumerate() {
+                f.text(Rect::new(text_x, y, inner_w, sub_lh), line.clone(), sub_st);
+                y += sub_lh + if i + 1 < failed_lines.len() { line_gap } else { 0 };
+            }
+        }
+    }
+
     fn draw_video(&self, f: &mut Frame, vp: &Viewport, area: Rect, c: &Colors, m: &dyn Measure) {
         if let Some(b) = self.engine.frame() {
             let r = fit(Size { width: b.width, height: b.height }, area);
@@ -732,6 +1049,19 @@ impl MediaDoc {
             f.text(Rect::new(area.x, area.y + (area.h - lh) / 2, area.w, lh), why, style);
         }
     }
+}
+
+/// Circle segments centred at `(cx, cy)` with radius `r`.
+fn circle_segs_at(cx: f32, cy: f32, r: f32) -> Vec<Seg> {
+    let k = r * 0.552_284_8;
+    vec![
+        Seg::Move(cx, cy - r),
+        Seg::Cubic([cx + k, cy - r, cx + r, cy - k, cx + r, cy]),
+        Seg::Cubic([cx + r, cy + k, cx + k, cy + r, cx, cy + r]),
+        Seg::Cubic([cx - k, cy + r, cx - r, cy + k, cx - r, cy]),
+        Seg::Cubic([cx - r, cy - k, cx - k, cy - r, cx, cy - r]),
+        Seg::Close,
+    ]
 }
 
 /// A filled circle `d` pixels across, in a box of that size.
@@ -801,6 +1131,18 @@ impl Document for MediaDoc {
 
     fn is_media(&self) -> bool {
         true
+    }
+
+    fn meta_badge(&self) -> Option<String> {
+        if self.video {
+            self.info
+                .video_size
+                .or_else(|| self.engine.frame().map(|b| (b.width, b.height)))
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .map(|(w, h)| format!("{w}\u{00d7}{h}"))
+        } else {
+            self.audio_spec()
+        }
     }
 
     fn copy_image(&mut self) -> Option<Bitmap> {
@@ -1241,5 +1583,100 @@ mod tests {
         assert!(doc.clickable_at(&vp, &FixedMeasure, l.snapshot.x + l.snapshot.w / 2, l.snapshot.y + l.snapshot.h / 2));
         assert!(doc.click(&vp, &FixedMeasure, l.speed.x + l.speed.w / 2, l.speed.y + l.speed.h / 2).is_some());
         assert!(doc.view(&vp, &FixedMeasure).texts().contains(&"1.25x"));
+    }
+
+    struct TechEngine {
+        info: MediaInfo,
+        frame: Option<Arc<Bitmap>>,
+    }
+
+    impl Engine for TechEngine {
+        fn info(&self) -> MediaInfo {
+            self.info.clone()
+        }
+        fn caps(&self) -> Caps {
+            Caps { scrub: false, mute_first: false, sound: true }
+        }
+        fn clock(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn frame(&self) -> Option<Arc<Bitmap>> {
+            self.frame.clone()
+        }
+        fn events(&mut self) -> Vec<Event> {
+            Vec::new()
+        }
+        fn run(&mut self, _: Step) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn meta_badge_and_modern_audio_vinyl_card() {
+        struct ChromeGuard;
+        impl Drop for ChromeGuard {
+            fn drop(&mut self) {
+                page_stack::set_show_label(true);
+            }
+        }
+
+        let eng = TechEngine {
+            info: MediaInfo {
+                duration: Some(Duration::from_secs(210)),
+                title: Some("Nocturne".into()),
+                artist: Some("Chopin".into()),
+                album: Some("Works".into()),
+                sample_rate_hz: Some(44_100),
+                channels: Some(2),
+                bitrate_bps: Some(320_000),
+                video_size: None,
+            },
+            frame: None,
+        };
+        let mut doc = document(Box::new(eng), "track.flac".into(), false, None, false, 80, &PORTABLE);
+        assert_eq!(doc.meta_badge().as_deref(), Some("44.1 kHz \u{b7} 立体声 \u{b7} 320 kbps"));
+
+        let _guard = ChromeGuard;
+        page_stack::set_show_label(false);
+        let vp = Viewport::new(800, 600);
+        let f = doc.view(&vp, &FixedMeasure);
+        let t = f.texts();
+        assert!(t.contains(&"FLAC"), "{t:?}");
+        assert!(t.contains(&"Nocturne"), "{t:?}");
+        assert!(t.contains(&"Chopin \u{b7} Works"), "{t:?}");
+        assert!(t.contains(&"track.flac"), "{t:?}");
+        assert!(t.contains(&"44.1 kHz \u{b7} 立体声 \u{b7} 320 kbps"), "{t:?}");
+        let content_h = layout(&vp, true).content.h;
+        let vinyl_shapes = f
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Shape { rect, .. } if rect.bottom() <= content_h))
+            .count();
+        assert!(vinyl_shapes >= 6, "expected card + vinyl disc vector shapes, got {vinyl_shapes}");
+
+        // Partial audio specs omit missing fields cleanly.
+        let mono = TechEngine {
+            info: MediaInfo {
+                sample_rate_hz: Some(22_050),
+                channels: Some(1),
+                ..MediaInfo::default()
+            },
+            frame: None,
+        };
+        let mono_doc = document(Box::new(mono), "voice.wav".into(), false, None, false, 80, &PORTABLE);
+        assert_eq!(mono_doc.meta_badge().as_deref(), Some("22.1 kHz \u{b7} 单声道"));
+
+        // Video meta_badge uses video_size, falling back to decoded frame dimensions.
+        let vid = TechEngine {
+            info: MediaInfo { video_size: Some((1920, 1080)), ..MediaInfo::default() },
+            frame: None,
+        };
+        let vid_doc = document(Box::new(vid), "movie.mp4".into(), true, None, false, 80, &PORTABLE);
+        assert_eq!(vid_doc.meta_badge().as_deref(), Some("1920\u{00d7}1080"));
+
+        let bmp = Arc::new(Bitmap { alpha: false, width: 640, height: 360, bgrx: vec![0; 640 * 360 * 4] });
+        let vid_fb = TechEngine { info: MediaInfo::default(), frame: Some(bmp) };
+        let vid_fb_doc = document(Box::new(vid_fb), "clip.mp4".into(), true, None, false, 80, &PORTABLE);
+        assert_eq!(vid_fb_doc.meta_badge().as_deref(), Some("640\u{00d7}360"));
     }
 }

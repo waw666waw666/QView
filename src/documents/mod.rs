@@ -454,6 +454,31 @@ pub trait Document {
     fn is_media(&self) -> bool {
         false
     }
+
+    /// Short document-specific badge appended to topbar meta (e.g. `"3840×2160"`, `"24 帧"`, `"44.1 kHz · 320 kbps"`).
+    fn meta_badge(&self) -> Option<String> {
+        None
+    }
+
+    /// Returns the viewport zoom multiplier that renders this image at true `1:1` native pixels.
+    fn actual_size_zoom(&self, _vp: &Viewport) -> Option<f32> {
+        None
+    }
+
+    /// On-demand EXIF / media technical details for the `I` info popover (`(label, value)` pairs).
+    fn exif_info(&mut self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+
+    /// Toggles search-only row filtering (e.g. showing only matching items in folder/archive listings).
+    fn toggle_search_filter(&mut self) -> Option<bool> {
+        None
+    }
+
+    /// True while listing search-only row filtering is active.
+    fn search_filter_active(&self) -> bool {
+        false
+    }
 }
 
 /// One search match inside a document for `Ctrl+F` navigation.

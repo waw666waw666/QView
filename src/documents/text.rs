@@ -10,8 +10,9 @@ use std::path::Path;
 use crate::documents::FileBytes;
 
 use super::{
+    outline::OutlineItem,
     row_index::{RowIndex, RowMark, Scan},
-    syntax::{self, State, Syntax},
+    syntax::{self, code::{DiffLine, Flavor}, State, Syntax},
     theme, wrap::wrap_with, Align, Color, Document, Family, Format, Frame, Measure, OpenContext, Rect, SearchHit, Size, Steps, TextStyle, Viewport, Wrapped,
 };
 
@@ -47,11 +48,24 @@ const MAX_ROWS: u64 = u64::MAX;
 const SEARCH_MAX_HITS: usize = 500;
 /// Maximum byte stretch scanned during `Ctrl+F` search (32 MiB) so multi-GB logs don't stall.
 const SEARCH_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Structured outline scan bounds for JSON / YAML / TOML / INI files.
+const OUTLINE_MAX_BYTES: usize = 512 * 1024;
+const OUTLINE_MAX_ITEMS: usize = 120;
+const OUTLINE_MAX_TITLE_CHARS: usize = 80;
+
+struct OutlineEntry {
+    level: u8,
+    title: String,
+    byte_off: usize,
+    line_idx: usize,
+}
 
 pub struct TextDocument {
     map: Option<FileBytes>,
     /// How lines are coloured (JSON, XML, source code).
     syntax: Syntax,
+    /// True for `.log` files (enables the line-number gutter in modern chrome).
+    is_log: bool,
     /// How far the file has been split into rows, at one wrap width.
     index: RowIndex<Lines>,
     /// Text cut short (decompressed out of a .gz up to a cap): what "Show all" would cost.
@@ -64,6 +78,12 @@ pub struct TextDocument {
     max_line_font: i32,
     /// Cached `(byte_offset, 1-based line_no)` so scrolling code files doesn't rescan from 0.
     line_no_cache: (usize, usize),
+    /// Structured outline entries (JSON top-level keys, YAML top-level keys, TOML/INI sections).
+    outline_entries: Vec<OutlineEntry>,
+    /// Exact content-space Y offsets for `outline_entries` at `outline_layout_key`.
+    outline_ys: Vec<i32>,
+    /// `(lh, margin, wrap)` for which `outline_ys` was computed.
+    outline_layout_key: Option<(i32, i32, Wrap)>,
     /// Active `Ctrl+F` query and hit index.
     search_query: String,
     search_query_lower: String,
@@ -263,16 +283,22 @@ pub fn from_bytes(mut map: Option<FileBytes>, ext: &str) -> TextDocument {
         (encoding, start) = (Encoding::Utf8, 0);
     }
     let lines = Lines { encoding, start, wrap: Wrap { width: 0, advance: 1, wide_advance: 2, enabled: true } };
-    let len = map.as_deref().map_or(0, <[u8]>::len);
+    let bytes_ref = map.as_deref().unwrap_or(&[]);
+    let len = bytes_ref.len();
+    let outline_entries = extract_outline(bytes_ref, lines, syntax);
     TextDocument {
         map,
         syntax,
+        is_log: ext.eq_ignore_ascii_case("log"),
         index: RowIndex::new(lines, start, len, MAX_ROWS),
         offer: None,
         wrap_enabled: true,
         max_line_w: 0,
         max_line_font: 0,
         line_no_cache: (start, 1),
+        outline_entries,
+        outline_ys: Vec::new(),
+        outline_layout_key: None,
         search_query: String::new(),
         search_query_lower: String::new(),
         search_active: None,
@@ -480,9 +506,61 @@ impl TextDocument {
         *self.index.scan()
     }
 
-    /// Source code files show a muted line-number gutter on the left.
+    fn flavor(&self) -> Option<Flavor> {
+        match self.syntax {
+            Syntax::Code(i) => syntax::code::LANGS.get(i as usize).map(|l| l.flavor),
+            _ => None,
+        }
+    }
+
+    /// Source code files always show a muted line-number gutter on the left; in modern QView
+    /// desktop chrome (`!page_stack::legacy_chrome()`), JSON, XML and `.log` files also show it
+    /// while preserving legacy headless test expectations on raw `Frame::texts()`.
     fn shows_gutter(&self) -> bool {
-        matches!(self.syntax, Syntax::Code(_))
+        match self.syntax {
+            Syntax::Code(_) => true,
+            Syntax::Json | Syntax::JsonLines | Syntax::Xml => !super::page_stack::legacy_chrome(),
+            Syntax::Plain => self.is_log && !super::page_stack::legacy_chrome(),
+        }
+    }
+
+    /// Computes exact content-space Y offsets for every structured outline entry under `(lh, margin, wrap)`.
+    fn refresh_outline_ys(&mut self, lh: i32, margin: i32, wrap: Wrap) {
+        if self.outline_entries.is_empty() {
+            return;
+        }
+        let key = (lh, margin, wrap);
+        if self.outline_layout_key == Some(key) {
+            return;
+        }
+        let lines = self.lines();
+        let bytes = self.map.as_deref().unwrap_or(&[]);
+        let mut ys = Vec::with_capacity(self.outline_entries.len());
+        let mut at = lines.start;
+        let mut row = 0u64;
+        let mut entry_idx = 0usize;
+        while entry_idx < self.outline_entries.len() && at < bytes.len() {
+            while entry_idx < self.outline_entries.len() && self.outline_entries[entry_idx].byte_off <= at {
+                let y = (margin as i64 + row as i64 * lh as i64).min(i32::MAX as i64) as i32;
+                ys.push(y);
+                entry_idx += 1;
+            }
+            if entry_idx >= self.outline_entries.len() {
+                break;
+            }
+            let (end, next) = lines.line_at(bytes, at);
+            row += lines.rows_of(&bytes[at..end]);
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+        while ys.len() < self.outline_entries.len() {
+            let y = (margin as i64 + row as i64 * lh as i64).min(i32::MAX as i64) as i32;
+            ys.push(y);
+        }
+        self.outline_ys = ys;
+        self.outline_layout_key = Some(key);
     }
 
     fn layout_metrics(&self, vp: &Viewport, m: &dyn Measure, pal: &theme::Palette) -> Metrics {
@@ -595,6 +673,22 @@ impl Document for TextDocument {
             Encoding::Utf16Be => "UTF-16 BE",
             Encoding::Ansi => "GBK / ANSI",
         })
+    }
+
+    fn outline(&self) -> Vec<OutlineItem> {
+        const FALLBACK_LH: i32 = 17;
+        self.outline_entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let target_y = self
+                    .outline_ys
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| (MARGIN as i64 + e.line_idx as i64 * FALLBACK_LH as i64).min(i32::MAX as i64) as i32);
+                OutlineItem { level: e.level, title: e.title.clone(), target_y, page: None }
+            })
+            .collect()
     }
 
     fn search(&mut self, query: &str, vp: &Viewport, m: &dyn Measure) -> Vec<SearchHit> {
@@ -734,6 +828,7 @@ impl Document for TextDocument {
         let margin = met.margin;
         let wrap = met.wrap;
         self.sync_wrap(wrap);
+        self.refresh_outline_ys(lh, margin, wrap);
         if self.max_line_font != style.size {
             self.max_line_w = 0;
             self.max_line_font = style.size;
@@ -745,15 +840,17 @@ impl Document for TextDocument {
         let last = vp.scroll_y.saturating_add(vp.height - margin).max(0) as u64 / lh as u64;
 
         let scroll_x = if self.wrap_enabled { 0 } else { vp.scroll_x.max(0) };
+        let is_diff = !vp.text_only && self.flavor() == Some(Flavor::Diff);
         let mut items = Vec::new();
         let mut gutter_rows: Vec<(i32, usize)> = Vec::new();
+        let mut diff_fills: Vec<(i32, Color)> = Vec::new();
         let mut search_fills: Vec<(Rect, bool)> = Vec::new();
         let active_hit = self.search_active.and_then(|i| self.search_hits.get(i).copied());
         let search_on = !vp.text_only && !self.search_query_lower.is_empty();
 
         if let Some((mut at, mut skip)) = self.locate(top) {
             let mut state = if self.syntax.carries_state() { self.state_before(at) } else { State::Text };
-            let (mut cur_line_no, mut cur_is_start) = if met.gutter_w > 0 && !vp.text_only {
+            let (mut cur_line_no, mut cur_is_start) = if (met.gutter_w > 0 || is_diff) && !vp.text_only {
                 self.line_number_at(at)
             } else {
                 (1, true)
@@ -764,6 +861,18 @@ impl Document for TextDocument {
                 let (end, next) = lines.line_at(self.bytes(), at);
                 let line = lines.encoding.decode(&self.bytes()[at..end]);
                 let spans = syntax::spans(self.syntax, &line, &mut state);
+                let diff_bg = if is_diff && cur_is_start {
+                    syntax::code::diff_line_kind(&line).map(|k| match (k, pal.dark) {
+                        (DiffLine::Added, false) => Color::hex(0xE8F8EC),
+                        (DiffLine::Added, true) => Color::hex(0x1A3322),
+                        (DiffLine::Removed, false) => Color::hex(0xFDECEC),
+                        (DiffLine::Removed, true) => Color::hex(0x381E20),
+                        (DiffLine::Hunk, false) => Color::hex(0xEBF4FF),
+                        (DiffLine::Hunk, true) => Color::hex(0x1C2B3E),
+                    })
+                } else {
+                    None
+                };
                 let line_matches = if search_on {
                     find_matches_ci(&line, &self.search_query_lower)
                 } else {
@@ -785,6 +894,9 @@ impl Document for TextDocument {
                     let rect = Rect::new(met.text_x - scroll_x, y, draw_w, lh);
                     if i == 0 && cur_is_start && met.gutter_w > 0 && !vp.text_only {
                         gutter_rows.push((y, cur_line_no));
+                    }
+                    if let Some(bg) = diff_bg {
+                        diff_fills.push((y, bg));
                     }
                     if !line_matches.is_empty() {
                         for mr in &line_matches {
@@ -824,6 +936,17 @@ impl Document for TextDocument {
         };
         let steps = Steps { line_x: (wrap.advance * 4).max(lh), line_y: lh, page_y: (vp.height - lh).max(lh), wheel_y: 3 * lh };
         let mut f = Frame::new(pal.paper, Size { width: extent_w, height }, steps);
+
+        // Full-width subtle diff row tints sit behind search highlights and text.
+        if !diff_fills.is_empty() {
+            let fill_x = met.gutter_w;
+            let fill_w = (vp.width - fill_x).max(0);
+            if fill_w > 0 {
+                for (y, bg) in diff_fills {
+                    f.fill(Rect::new(fill_x, y, fill_w, lh), bg);
+                }
+            }
+        }
 
         // Search highlight fills sit cleanly behind the text.
         if !search_fills.is_empty() {
@@ -905,6 +1028,278 @@ fn segments(spans: &[(std::ops::Range<usize>, Color)], piece: std::ops::Range<us
     out
 }
 
+fn clamp_outline_title(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= OUTLINE_MAX_TITLE_CHARS {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(OUTLINE_MAX_TITLE_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Extracts bounded structured outline entries (first 512 KiB / 120 entries) for JSON
+/// (top-level `"key":`), YAML (top-level `key:`), and TOML/INI (`[section]`).
+fn extract_outline(bytes: &[u8], lines: Lines, syntax: Syntax) -> Vec<OutlineEntry> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    match syntax {
+        Syntax::Json => extract_json_outline(bytes, lines),
+        Syntax::Code(i) => match syntax::code::LANGS.get(i as usize).map(|l| l.flavor) {
+            Some(Flavor::Yaml) => extract_yaml_outline(bytes, lines),
+            Some(Flavor::Ini) => extract_ini_outline(bytes, lines),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn extract_json_outline(bytes: &[u8], lines: Lines) -> Vec<OutlineEntry> {
+    let limit = bytes.len().min(lines.start.saturating_add(OUTLINE_MAX_BYTES));
+    let mut out = Vec::new();
+    let mut brace_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut in_block_comment = false;
+    let mut at = lines.start;
+    let mut line_idx = 0usize;
+
+    while at < limit && out.len() < OUTLINE_MAX_ITEMS {
+        let (end, next) = lines.line_at(bytes, at);
+        let line = lines.encoding.decode(&bytes[at..end]);
+        let b = line.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() && out.len() < OUTLINE_MAX_ITEMS {
+            if in_block_comment {
+                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            match b[i] {
+                b'/' if b.get(i + 1) == Some(&b'/') => break,
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    in_block_comment = true;
+                    i += 2;
+                }
+                b'"' => {
+                    let top_level = brace_depth == 1 && bracket_depth == 0;
+                    let s_start = i + 1;
+                    i += 1;
+                    while i < b.len() {
+                        if b[i] == b'\\' && i + 1 < b.len() {
+                            i += 2;
+                        } else if b[i] == b'"' {
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let s_end = i.min(b.len());
+                    if i < b.len() && b[i] == b'"' {
+                        i += 1;
+                    }
+                    if top_level && s_end > s_start {
+                        let mut k = i;
+                        while k < b.len() && b[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if b.get(k) == Some(&b':') {
+                            let title = clamp_outline_title(&line[s_start..s_end]);
+                            if !title.is_empty() {
+                                out.push(OutlineEntry { level: 1, title, byte_off: at, line_idx });
+                            }
+                        }
+                    }
+                }
+                b'{' => {
+                    brace_depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    brace_depth = (brace_depth - 1).max(0);
+                    i += 1;
+                }
+                b'[' => {
+                    bracket_depth += 1;
+                    i += 1;
+                }
+                b']' => {
+                    bracket_depth = (bracket_depth - 1).max(0);
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if next > end {
+            line_idx += 1;
+        }
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    out
+}
+
+fn extract_yaml_outline(bytes: &[u8], lines: Lines) -> Vec<OutlineEntry> {
+    let limit = bytes.len().min(lines.start.saturating_add(OUTLINE_MAX_BYTES));
+    let mut out = Vec::new();
+    let mut at = lines.start;
+    let mut line_idx = 0usize;
+
+    while at < limit && out.len() < OUTLINE_MAX_ITEMS {
+        let (end, next) = lines.line_at(bytes, at);
+        let line = lines.encoding.decode(&bytes[at..end]);
+        let b = line.as_bytes();
+        // Top-level YAML keys start at column 0 and are not comments, markers, or list items.
+        if let Some(&first) = b.first() {
+            if !first.is_ascii_whitespace()
+                && !matches!(first, b'#' | b'-' | b'&' | b'*' | b'!' | b'%' | b'?')
+                && !line.starts_with("...")
+            {
+                let key = if first == b'"' || first == b'\'' {
+                    let mut i = 1usize;
+                    while i < b.len() {
+                        if first == b'"' && b[i] == b'\\' && i + 1 < b.len() {
+                            i += 2;
+                        } else if b[i] == first {
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if i < b.len() && b[i] == first {
+                        let mut k = i + 1;
+                        while k < b.len() && matches!(b[k], b' ' | b'\t') {
+                            k += 1;
+                        }
+                        if b.get(k) == Some(&b':')
+                            && b.get(k + 1).is_none_or(|&c| c.is_ascii_whitespace())
+                        {
+                            Some(&line[1..i])
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    let mut found = None;
+                    for (pos, &ch) in b.iter().enumerate() {
+                        if ch == b'#' && pos > 0 && b[pos - 1].is_ascii_whitespace() {
+                            break;
+                        }
+                        if ch == b':' && b.get(pos + 1).is_none_or(|&c| c.is_ascii_whitespace()) {
+                            found = Some(&line[..pos]);
+                            break;
+                        }
+                    }
+                    found
+                };
+                if let Some(k) = key {
+                    let title = clamp_outline_title(k);
+                    if !title.is_empty() {
+                        out.push(OutlineEntry { level: 1, title, byte_off: at, line_idx });
+                    }
+                }
+            }
+        }
+        if next > end {
+            line_idx += 1;
+        }
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    out
+}
+
+fn parse_ini_section_header(line: &str) -> Option<(u8, String)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let b = trimmed.as_bytes();
+    let double = trimmed.starts_with("[[");
+    let start = if double { 2 } else { 1 };
+    let mut i = start;
+    let mut quote = 0u8;
+    let mut dots = 0u8;
+    let mut has_unquoted_comma = false;
+    let mut close_pos = None;
+    while i < b.len() {
+        let c = b[i];
+        if quote != 0 {
+            if quote == b'"' && c == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'.' {
+            dots = dots.saturating_add(1);
+        } else if c == b',' {
+            has_unquoted_comma = true;
+        } else if c == b']' {
+            if double {
+                if b.get(i + 1) == Some(&b']') {
+                    close_pos = Some((i, i + 2));
+                    break;
+                }
+            } else {
+                close_pos = Some((i, i + 1));
+                break;
+            }
+        }
+        i += 1;
+    }
+    let (inner_end, after_close) = close_pos?;
+    if has_unquoted_comma {
+        return None;
+    }
+    let tail = trimmed[after_close..].trim();
+    if !tail.is_empty() && !tail.starts_with('#') && !tail.starts_with(';') {
+        return None;
+    }
+    let title = clamp_outline_title(&trimmed[start..inner_end]);
+    if title.is_empty() {
+        return None;
+    }
+    let level = (1u8.saturating_add(dots)).min(3);
+    Some((level, title))
+}
+
+fn extract_ini_outline(bytes: &[u8], lines: Lines) -> Vec<OutlineEntry> {
+    let limit = bytes.len().min(lines.start.saturating_add(OUTLINE_MAX_BYTES));
+    let mut out = Vec::new();
+    let mut at = lines.start;
+    let mut line_idx = 0usize;
+
+    while at < limit && out.len() < OUTLINE_MAX_ITEMS {
+        let (end, next) = lines.line_at(bytes, at);
+        let line = lines.encoding.decode(&bytes[at..end]);
+        if let Some((level, title)) = parse_ini_section_header(&line) {
+            out.push(OutlineEntry { level, title, byte_off: at, line_idx });
+        }
+        if next > end {
+            line_idx += 1;
+        }
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -980,5 +1375,115 @@ mod tests {
         doc.set_search_highlight("测试", Some(0));
         let hf = doc.view(&vp, &FixedMeasure);
         assert!(hf.items.iter().any(|i| matches!(i, Item::Fill { color, .. } if *color == Color::hex(0xFFBF47))));
+    }
+
+    #[test]
+    fn diff_files_paint_subtle_row_shading_in_light_and_dark_modes() {
+        let diff = "\
+--- a/foo.rs
++++ b/foo.rs
+@@ -1,3 +1,3 @@
+ fn main() {
+-    old();
++    new();
+ }
+";
+        let prev_dark = theme::is_dark();
+        let vp = Viewport::new(600, 400);
+
+        theme::set_dark(false);
+        let mut doc = doc_of(diff, "diff");
+        let lf = doc.view(&vp, &FixedMeasure);
+        let light_fills: Vec<Color> = lf
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Fill { color, rect } if rect.w > 100 => Some(*color),
+                _ => None,
+            })
+            .collect();
+        assert!(light_fills.contains(&Color::hex(0xE8F8EC)), "added green tint missing: {light_fills:?}");
+        assert!(light_fills.contains(&Color::hex(0xFDECEC)), "removed red tint missing: {light_fills:?}");
+        assert!(light_fills.contains(&Color::hex(0xEBF4FF)), "hunk blue tint missing: {light_fills:?}");
+        // +++ / --- file headers must not get added/removed shading (only 1 added, 1 removed, 1 hunk).
+        assert_eq!(light_fills.len(), 3, "only hunk/removed/added rows get shading: {light_fills:?}");
+
+        theme::set_dark(true);
+        let df = doc.view(&vp, &FixedMeasure);
+        let dark_fills: Vec<Color> = df
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Fill { color, rect } if rect.w > 100 => Some(*color),
+                _ => None,
+            })
+            .collect();
+        assert!(dark_fills.contains(&Color::hex(0x1A3322)), "dark added tint: {dark_fills:?}");
+        assert!(dark_fills.contains(&Color::hex(0x381E20)), "dark removed tint: {dark_fills:?}");
+        assert!(dark_fills.contains(&Color::hex(0x1C2B3E)), "dark hunk tint: {dark_fills:?}");
+        theme::set_dark(prev_dark);
+    }
+
+    #[test]
+    fn modern_chrome_enables_line_gutter_for_json_xml_and_log() {
+        let prev_legacy = super::super::page_stack::legacy_chrome();
+        let vp = Viewport::new(600, 300);
+
+        super::super::page_stack::set_show_label(false);
+        for (ext, body) in [
+            ("json", "{\n  \"a\": 1\n}\n"),
+            ("xml", "<root>\n  <x/>\n</root>\n"),
+            ("log", "INFO start\nWARN retry\n"),
+        ] {
+            let mut doc = doc_of(body, ext);
+            let f = doc.view(&vp, &FixedMeasure);
+            assert!(f.texts().contains(&"1") && f.texts().contains(&"2"), "{ext} gutter missing: {:?}", f.texts());
+            let tf = doc.view(&vp.text(), &FixedMeasure);
+            assert!(!tf.texts().contains(&"2"), "{ext} text_only leaked gutter: {:?}", tf.texts());
+        }
+
+        // Legacy chrome keeps JSON/XML/log gutter off for legacy test compatibility.
+        super::super::page_stack::set_show_label(true);
+        let mut log_doc = doc_of("INFO start\nWARN retry\n", "log");
+        assert!(!log_doc.view(&vp, &FixedMeasure).texts().contains(&"1"));
+
+        super::super::page_stack::set_show_label(prev_legacy);
+    }
+
+    #[test]
+    fn structured_outline_extracts_json_yaml_and_toml_ini_with_exact_y() {
+        let vp = Viewport::new(800, 500);
+
+        let mut json = doc_of("{\n  \"name\": \"qview\",\n  \"nested\": {\n    \"inner\": 1\n  },\n  \"version\": \"1.0\"\n}\n", "json");
+        let _ = json.view(&vp, &FixedMeasure);
+        let jo: Vec<(u8, String)> = json.outline().into_iter().map(|o| (o.level, o.title)).collect();
+        assert_eq!(jo, vec![(1, "name".into()), (1, "nested".into()), (1, "version".into())]);
+        let j_items = json.outline();
+        assert!(j_items[1].target_y > j_items[0].target_y && j_items[2].target_y > j_items[1].target_y);
+
+        let mut yaml = doc_of("# header\n---\nname: qview\nservices:\n  web:\n    port: 80\n\"quoted:key\": true\n", "yaml");
+        let _ = yaml.view(&vp, &FixedMeasure);
+        let yo: Vec<(u8, String)> = yaml.outline().into_iter().map(|o| (o.level, o.title)).collect();
+        assert_eq!(yo, vec![(1, "name".into()), (1, "services".into()), (1, "quoted:key".into())]);
+
+        let mut toml = doc_of("[package]\nname = \"qview\"\n[[bin]]\nname = \"qview\"\n[target.'cfg(windows)'.dependencies]\nwin = \"1\"\n", "toml");
+        let _ = toml.view(&vp, &FixedMeasure);
+        let to: Vec<(u8, String)> = toml.outline().into_iter().map(|o| (o.level, o.title)).collect();
+        assert_eq!(
+            to,
+            vec![
+                (1, "package".into()),
+                (1, "bin".into()),
+                (3, "target.'cfg(windows)'.dependencies".into()),
+            ]
+        );
+
+        // Cap at OUTLINE_MAX_ITEMS (120).
+        let mut big = String::new();
+        for i in 0..200 {
+            big.push_str(&format!("[sec_{i}]\nk = {i}\n"));
+        }
+        let ini = doc_of(&big, "ini");
+        assert_eq!(ini.outline().len(), OUTLINE_MAX_ITEMS);
     }
 }

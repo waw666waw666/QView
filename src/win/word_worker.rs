@@ -68,7 +68,7 @@ use windows::{
             },
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT,
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
             LibraryLoader::{
@@ -82,9 +82,10 @@ use windows::{
             },
             RemoteDesktop::ProcessIdToSessionId,
             Threading::{
-                CreateEventW, CreateProcessW, GetCurrentProcessId, ResumeThread, SetEvent,
-                TerminateProcess, WaitForInputIdle, WaitForSingleObject, CREATE_NO_WINDOW,
-                CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
+                CreateEventW, CreateProcessW, GetCurrentProcessId, OpenProcess, ResumeThread,
+                SetEvent, TerminateProcess, WaitForInputIdle, WaitForSingleObject,
+                CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION, PROCESS_SET_QUOTA,
+                PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
             },
             Variant::{VT_DISPATCH, VT_ERROR, VT_UNKNOWN},
         },
@@ -143,8 +144,16 @@ const MSO_TRUE: i32 = -1;
 const MSO_FALSE: i32 = 0;
 /// PowerPoint `PpAlertLevel::ppAlertsNone`.
 const PP_ALERTS_NONE: i32 = 1;
-/// PowerPoint `PpSaveAsFileType::ppSaveAsPDF`.
+/// PowerPoint `PpSaveAsFileType::ppSaveAsPDF` (fallback when ExportAsFixedFormat fails).
 const PP_SAVE_AS_PDF: i32 = 32;
+/// PowerPoint `PpFixedFormatType::ppFixedFormatTypePDF`.
+const PP_FIXED_FORMAT_TYPE_PDF: i32 = 2;
+/// PowerPoint `PpFixedFormatIntent::ppFixedFormatIntentScreen`.
+const PP_FIXED_FORMAT_INTENT_SCREEN: i32 = 1;
+/// PowerPoint `PpPrintHandoutOrder::ppPrintHandoutVerticalFirst`.
+const PP_PRINT_HANDOUT_VERTICAL_FIRST: i32 = 1;
+/// PowerPoint `PpPrintOutputType::ppPrintOutputSlides`.
+const PP_PRINT_OUTPUT_SLIDES: i32 = 1;
 /// OLE2 compound document header (encrypted OOXML files are wrapped in OLE2).
 const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
@@ -601,6 +610,17 @@ fn validate_input_file(path: &Path) -> Result<(OfficeApp, &'static str), String>
     Ok(validated)
 }
 
+/// Copies ONLY the file's primary data stream to `dst`, stripping NTFS Alternate Data Streams
+/// such as `:Zone.Identifier` (Mark of the Web) that `fs::copy`/`CopyFileExW` would preserve
+/// and that would otherwise trigger Office Protected View popups or COM open failures.
+fn copy_main_stream_without_ads(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = fs::File::open(src)?;
+    let mut writer = fs::File::create(dst)?;
+    io::copy(&mut reader, &mut writer)?;
+    writer.flush()?;
+    Ok(())
+}
+
 fn handle_request(src_path: &Path, engines: &mut OfficeEngines) -> Result<PathBuf, String> {
     let (app, ext) = validate_input_file(src_path)?;
 
@@ -619,11 +639,12 @@ fn handle_request(src_path: &Path, engines: &mut OfficeEngines) -> Result<PathBu
     let tmp_dir = dir.join("_tmp");
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("无法创建临时目录: {e}"))?;
 
-    // Copy to a short temporary file so the user's original document is never locked.
+    // Copy only the main data stream (stripping `:Zone.Identifier` MotW ADS) to a short temporary
+    // file so the user's original document is never locked and Office Protected View won't trigger.
     let pid = std::process::id();
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp_in = tmp_dir.join(format!("in_{pid}_{seq}.{ext}"));
-    fs::copy(src_path, &temp_in).map_err(|e| format!("复制文档副本失败: {e}"))?;
+    copy_main_stream_without_ads(src_path, &temp_in).map_err(|e| format!("复制文档副本失败: {e}"))?;
     let _in_guard = TempFileGuard::new(temp_in.clone());
 
     let tmp_pdf = dir.join(format!("{key}.{pid}.{seq}.tmp.pdf"));
@@ -962,6 +983,22 @@ impl JobGuard {
                 .map_err(|e| format!("绑定作业对象失败: {e}"))
         }
     }
+
+    fn set_kill_on_close(&self, enabled: bool) -> Result<(), String> {
+        unsafe {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags =
+                if enabled { JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } else { JOB_OBJECT_LIMIT(0) };
+            let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+            SetInformationJobObject(
+                self.0,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                size,
+            )
+            .map_err(|e| format!("更新作业对象标志失败: {e}"))
+        }
+    }
 }
 
 impl Drop for JobGuard {
@@ -1146,6 +1183,12 @@ struct PowerPointSession {
     /// True only when no user `POWERPNT.EXE` was running in this session before we connected,
     /// so idle/drop may call `Quit()` without ever touching a user's open PowerPoint.
     owned_by_us: bool,
+    /// Unambiguous PID of the `POWERPNT.EXE` process spawned by our `CoCreateInstance` call.
+    tracked_pid: Option<u32>,
+    /// Best-effort Job Object attached to `tracked_pid`; `KILL_ON_JOB_CLOSE` stays disarmed while
+    /// idle and is armed ONLY during active `convert()` calls when `tracked_pid` has zero visible
+    /// top-level windows, preventing both zombie processes on timeout and accidental user kills.
+    job: Option<JobGuard>,
 }
 
 impl PowerPointSession {
@@ -1153,9 +1196,10 @@ impl PowerPointSession {
         let clsid = unsafe { CLSIDFromProgID(w!("PowerPoint.Application")) }
             .map_err(|_| "未检测到 Microsoft PowerPoint 组件".to_string())?;
 
-        // Check whether a user POWERPNT.EXE is ALREADY running before connecting so we never
-        // quit or disrupt an interactive PowerPoint session on idle or worker shutdown.
-        let already_running = is_process_running("POWERPNT.EXE")
+        // Snapshot existing POWERPNT.EXE PIDs before connecting so we never quit or disrupt an
+        // interactive PowerPoint session and can unambiguously track a self-spawned PID.
+        let before_pids = list_process_pids("POWERPNT.EXE");
+        let already_running = !before_pids.is_empty()
             || unsafe {
                 let mut existing: Option<IUnknown> = None;
                 GetActiveObject(&clsid, None, &mut existing).is_ok()
@@ -1175,26 +1219,75 @@ impl PowerPointSession {
         };
 
         let owned_by_us = !already_running;
-        if owned_by_us {
-            // PowerPoint starts hidden under COM automation and rejects `Visible = msoFalse`
-            // with an error; opening with `WithWindow = msoFalse` keeps it completely invisible.
-            let _ = disp_put(&app, "DisplayAlerts", VARIANT::from(PP_ALERTS_NONE));
-            let _ = disp_put(
-                &app,
-                "AutomationSecurity",
-                VARIANT::from(MSO_AUTOMATION_SECURITY_FORCE_DISABLE),
-            );
+        // Identify the newly created POWERPNT.EXE PID only when a single unambiguous PID appeared.
+        let tracked_pid = if owned_by_us {
+            let new_pids: Vec<u32> = list_process_pids("POWERPNT.EXE")
+                .into_iter()
+                .filter(|p| !before_pids.contains(p))
+                .collect();
+            (new_pids.len() == 1).then_some(new_pids[0])
+        } else {
+            None
+        };
+
+        // Best-effort attach our self-spawned POWERPNT.EXE to a JobGuard (initially disarmed so
+        // an idle or user-adopted PowerPoint is never killed; armed strictly during `convert()`).
+        let mut job = None;
+        if let Some(pid) = tracked_pid {
+            if let Ok(hproc) = unsafe {
+                OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
+            } {
+                if let Ok(j) = JobGuard::create_kill_on_close() {
+                    if j.set_kill_on_close(false).is_ok() && j.assign(hproc).is_ok() {
+                        job = Some(j);
+                    }
+                }
+                unsafe {
+                    let _ = CloseHandle(hproc);
+                }
+            }
         }
 
-        Ok(PowerPointSession { app: Some(app), owned_by_us })
+        // Do NOT permanently mutate global DisplayAlerts / AutomationSecurity here: PowerPoint
+        // is single-instance and the user may open a deck while we idle. `convert()` applies and
+        // unconditionally restores those flags via RAII guard for every conversion.
+        Ok(PowerPointSession { app: Some(app), owned_by_us, tracked_pid, job })
     }
 
     fn is_alive(&self) -> bool {
-        self.app.is_some() && is_process_running("POWERPNT.EXE")
+        if self.app.is_none() {
+            return false;
+        }
+        match self.tracked_pid {
+            Some(pid) => list_process_pids("POWERPNT.EXE").contains(&pid),
+            None => is_process_running("POWERPNT.EXE"),
+        }
     }
 
     fn convert(&self, temp_in: &Path, out_tmp_pdf: &Path) -> Result<(), String> {
         let app = self.app.as_ref().ok_or_else(|| "PowerPoint 会话未就绪".to_string())?;
+
+        struct PptJobArmGuard<'a> {
+            job: &'a JobGuard,
+        }
+        impl Drop for PptJobArmGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.job.set_kill_on_close(false);
+            }
+        }
+        // Arm KILL_ON_JOB_CLOSE strictly for this conversion call (only when owned_by_us and
+        // our tracked PID currently has zero visible top-level windows), so if the broker kills
+        // this worker on timeout, the hung headless POWERPNT.EXE is terminated immediately.
+        let _job_arm = if self.owned_by_us
+            && self.tracked_pid.is_some_and(|pid| !pid_has_visible_top_level_window(pid))
+        {
+            self.job
+                .as_ref()
+                .filter(|j| j.set_kill_on_close(true).is_ok())
+                .map(|j| PptJobArmGuard { job: j })
+        } else {
+            None
+        };
 
         struct PptAppStateGuard<'a> {
             app: &'a IDispatch,
@@ -1212,21 +1305,18 @@ impl PowerPointSession {
             }
         }
 
-        // Disable macros and alert popups during conversion; if sharing a user's PowerPoint,
-        // restore their prior settings unconditionally on scope exit.
-        let _state_guard = if self.owned_by_us {
-            PptAppStateGuard { app, restore_security: None, restore_alerts: None }
-        } else {
-            let restore_security = disp_get(app, "AutomationSecurity").ok();
-            let restore_alerts = disp_get(app, "DisplayAlerts").ok();
-            let _ = disp_put(
-                app,
-                "AutomationSecurity",
-                VARIANT::from(MSO_AUTOMATION_SECURITY_FORCE_DISABLE),
-            );
-            let _ = disp_put(app, "DisplayAlerts", VARIANT::from(PP_ALERTS_NONE));
-            PptAppStateGuard { app, restore_security, restore_alerts }
-        };
+        // Disable macros and alert popups strictly during this conversion and unconditionally
+        // restore prior values on scope exit, even when `owned_by_us == true`, so if the user
+        // opens a `.pptx` during idle lifetime PowerPoint keeps normal alerts & security.
+        let restore_security = disp_get(app, "AutomationSecurity").ok();
+        let restore_alerts = disp_get(app, "DisplayAlerts").ok();
+        let _ = disp_put(
+            app,
+            "AutomationSecurity",
+            VARIANT::from(MSO_AUTOMATION_SECURITY_FORCE_DISABLE),
+        );
+        let _ = disp_put(app, "DisplayAlerts", VARIANT::from(PP_ALERTS_NONE));
+        let _state_guard = PptAppStateGuard { app, restore_security, restore_alerts };
 
         let pres_coll_var = disp_get(app, "Presentations")?;
         let pres_coll = unsafe { variant_to_dispatch(&pres_coll_var)? };
@@ -1254,9 +1344,23 @@ impl PowerPointSession {
         }
         let guard = PresCloseGuard(pres);
 
-        // Presentation.SaveAs(FileName, FileFormat = ppSaveAsPDF (32))
-        let save_args = [VARIANT::from(out_str.as_ref()), VARIANT::from(PP_SAVE_AS_PDF)];
-        let save_res = disp_call(guard.0.clone(), "SaveAs", &save_args);
+        // Prefer Presentation.ExportAsFixedFormat with PrintHiddenSlides = msoTrue (-1) so
+        // exported PDF page count matches native slides; fall back to SaveAs(ppSaveAsPDF) if
+        // ExportAsFixedFormat fails.
+        let export_args = [
+            VARIANT::from(out_str.as_ref()),
+            VARIANT::from(PP_FIXED_FORMAT_TYPE_PDF),
+            VARIANT::from(PP_FIXED_FORMAT_INTENT_SCREEN),
+            VARIANT::from(MSO_FALSE),
+            VARIANT::from(PP_PRINT_HANDOUT_VERTICAL_FIRST),
+            VARIANT::from(PP_PRINT_OUTPUT_SLIDES),
+            VARIANT::from(MSO_TRUE),
+        ];
+        let save_res = disp_call(guard.0.clone(), "ExportAsFixedFormat", &export_args).or_else(|_| {
+            let _ = fs::remove_file(out_tmp_pdf);
+            let save_args = [VARIANT::from(out_str.as_ref()), VARIANT::from(PP_SAVE_AS_PDF)];
+            disp_call(guard.0.clone(), "SaveAs", &save_args)
+        });
         drop(guard);
         save_res?;
 
@@ -1269,12 +1373,42 @@ impl PowerPointSession {
     }
 
     fn shutdown(&mut self) {
+        if let Some(j) = self.job.as_ref() {
+            let _ = j.set_kill_on_close(false);
+        }
+        let tracked_pid = self.tracked_pid.take();
+        let owned = self.owned_by_us;
+        self.owned_by_us = false;
+        let mut quit_attempted = false;
         if let Some(app) = self.app.take() {
-            if self.owned_by_us && can_safely_quit_powerpoint(&app) {
+            let no_visible = tracked_pid.is_none_or(|pid| !pid_has_visible_top_level_window(pid));
+            if owned && no_visible && can_safely_quit_powerpoint(&app) {
                 let _ = disp_call(app, "Quit", &[]);
+                quit_attempted = true;
             }
         }
-        self.owned_by_us = false;
+        // Only terminate our tracked PID if we owned it, confirmed safe quit, it did not exit
+        // promptly, AND it still has zero visible top-level windows.
+        if owned && quit_attempted {
+            if let Some(pid) = tracked_pid {
+                if list_process_pids("POWERPNT.EXE").contains(&pid) {
+                    if let Ok(hproc) = unsafe {
+                        OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid)
+                    } {
+                        let exited = unsafe { WaitForSingleObject(hproc, 400) != WAIT_TIMEOUT };
+                        if !exited && !pid_has_visible_top_level_window(pid) {
+                            unsafe {
+                                let _ = TerminateProcess(hproc, 1);
+                            }
+                        }
+                        unsafe {
+                            let _ = CloseHandle(hproc);
+                        }
+                    }
+                }
+            }
+        }
+        self.job.take();
     }
 }
 
@@ -1284,32 +1418,68 @@ impl Drop for PowerPointSession {
     }
 }
 
-/// Returns true only when our COM-owned PowerPoint instance is still hidden and has zero open
-/// presentations (so we never quit an instance the user later started interacting with).
+/// Fail-closed check: returns `true` ONLY when BOTH `Visible == msoFalse` (0) AND
+/// `Presentations.Count == 0` are positively confirmed. Any COM or conversion error returns
+/// `false` so we never quit a busy or user-adopted PowerPoint instance.
 fn can_safely_quit_powerpoint(app: &IDispatch) -> bool {
-    if let Ok(vis_var) = disp_get(app, "Visible") {
-        if i32::try_from(&vis_var).is_ok_and(|v| v != MSO_FALSE) {
-            return false;
-        }
+    let Ok(vis_var) = disp_get(app, "Visible") else {
+        return false;
+    };
+    let Ok(vis) = i32::try_from(&vis_var) else {
+        return false;
+    };
+    if vis != MSO_FALSE {
+        return false;
     }
-    if let Ok(coll_var) = disp_get(app, "Presentations") {
-        if let Ok(coll) = unsafe { variant_to_dispatch(&coll_var) } {
-            if let Ok(cnt_var) = disp_get(&coll, "Count") {
-                if i32::try_from(&cnt_var).is_ok_and(|n| n > 0) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    let Ok(coll_var) = disp_get(app, "Presentations") else {
+        return false;
+    };
+    let Ok(coll) = (unsafe { variant_to_dispatch(&coll_var) }) else {
+        return false;
+    };
+    let Ok(cnt_var) = disp_get(&coll, "Count") else {
+        return false;
+    };
+    let Ok(cnt) = i32::try_from(&cnt_var) else {
+        return false;
+    };
+    cnt == 0
 }
 
-/// Returns true if a process named `exe_name` (ASCII, case-insensitive) is currently running
-/// in the current user session.
-fn is_process_running(exe_name: &str) -> bool {
+struct VisibleWinSearch {
+    target_pid: u32,
+    found: bool,
+}
+
+unsafe extern "system" fn enum_visible_win_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = &mut *(lparam.0 as *mut VisibleWinSearch);
+    let mut owner_pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut owner_pid));
+    if owner_pid == state.target_pid && IsWindowVisible(hwnd).as_bool() {
+        state.found = true;
+        return BOOL(0);
+    }
+    TRUE
+}
+
+fn pid_has_visible_top_level_window(pid: u32) -> bool {
+    let mut search = VisibleWinSearch { target_pid: pid, found: false };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_visible_win_proc),
+            LPARAM(std::ptr::from_mut(&mut search) as isize),
+        );
+    }
+    search.found
+}
+
+/// Lists all PIDs of processes named `exe_name` (ASCII, case-insensitive) running in the
+/// current user session.
+fn list_process_pids(exe_name: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return false;
+            return pids;
         };
         struct SnapshotGuard(HANDLE);
         impl Drop for SnapshotGuard {
@@ -1332,7 +1502,7 @@ fn is_process_running(exe_name: &str) -> bool {
             ..Default::default()
         };
         if Process32FirstW(snapshot, &mut entry).is_err() {
-            return false;
+            return pids;
         }
         loop {
             let len = entry
@@ -1342,21 +1512,28 @@ fn is_process_running(exe_name: &str) -> bool {
                 .unwrap_or(entry.szExeFile.len());
             if wide_eq_ascii_ignore_case(&entry.szExeFile[..len], exe_name) {
                 if !has_our_session {
-                    return true;
-                }
-                let mut proc_session = 0u32;
-                if ProcessIdToSessionId(entry.th32ProcessID, &mut proc_session).is_err()
-                    || proc_session == our_session
-                {
-                    return true;
+                    pids.push(entry.th32ProcessID);
+                } else {
+                    let mut proc_session = 0u32;
+                    if ProcessIdToSessionId(entry.th32ProcessID, &mut proc_session).is_err()
+                        || proc_session == our_session
+                    {
+                        pids.push(entry.th32ProcessID);
+                    }
                 }
             }
             if Process32NextW(snapshot, &mut entry).is_err() {
                 break;
             }
         }
-        false
     }
+    pids
+}
+
+/// Returns true if a process named `exe_name` (ASCII, case-insensitive) is currently running
+/// in the current user session.
+fn is_process_running(exe_name: &str) -> bool {
+    !list_process_pids(exe_name).is_empty()
 }
 
 /// Deterministically binds to our pre-spawned `JobGuard`-owned `WINWORD.EXE` child process
@@ -1915,11 +2092,38 @@ mod tests {
     #[test]
     fn job_object_and_missing_arg_construct_cleanly() {
         let job = JobGuard::create_kill_on_close().expect("JobObject creation");
+        job.set_kill_on_close(false).expect("disarm KILL_ON_JOB_CLOSE");
+        job.set_kill_on_close(true).expect("re-arm KILL_ON_JOB_CLOSE");
+        job.set_kill_on_close(false).expect("disarm again");
         drop(job);
         let m = missing_arg();
         assert_eq!(unsafe { m.as_raw().Anonymous.Anonymous.vt }, VT_ERROR.0);
         assert_eq!(unsafe { m.as_raw().Anonymous.Anonymous.Anonymous.scode }, DISP_E_PARAMNOTFOUND.0);
         assert_eq!(sanitize_line("line1\r\nline2\n"), "line1  line2");
+    }
+
+    #[test]
+    fn copy_main_stream_strips_zone_identifier_ads() {
+        let dir = temp_test_dir("motw_strip");
+        let src = dir.join("downloaded.pptx");
+        let dst = dir.join("clean.pptx");
+        let payload = b"PK\x03\x04pptx-main-stream-payload";
+        fs::write(&src, payload).unwrap();
+
+        let src_ads = format!("{}:Zone.Identifier", src.display());
+        let ads_created = fs::write(&src_ads, "[ZoneTransfer]\r\nZoneId=3\r\n").is_ok();
+
+        copy_main_stream_without_ads(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+        if ads_created {
+            let dst_ads = format!("{}:Zone.Identifier", dst.display());
+            assert!(
+                fs::read(&dst_ads).is_err(),
+                "copied temp file must NOT preserve :Zone.Identifier MotW ADS"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

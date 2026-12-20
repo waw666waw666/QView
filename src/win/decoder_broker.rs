@@ -231,8 +231,10 @@ unsafe fn serve(r: &qlite::handover::DecoderRequest) -> Option<isize> {
 
 // ---- Word COM -> PDF background broker ----------------------------------------------------
 
-/// Hard timeout waiting for `qview.exe --word-worker` to convert one document.
-const WORD_CONVERT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Hard timeout for the first (cold-start) conversion of an Office app on a fresh worker.
+const WORD_COLD_TIMEOUT: Duration = Duration::from_secs(25);
+/// Hard timeout for subsequent (warm) conversions on an already-initialized worker.
+const WORD_WARM_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Persistent background `qview.exe --word-worker` process, respawned lazily if it exited
 /// after its 5-minute idle timeout or was killed after timing out.
@@ -240,6 +242,10 @@ struct WordWorkerProc {
     child: Child,
     stdin: ChildStdin,
     replies: mpsc::Receiver<io::Result<Option<String>>>,
+    /// True once Word has completed a conversion in this worker process.
+    warm_word: bool,
+    /// True once PowerPoint has completed a conversion in this worker process.
+    warm_ppt: bool,
 }
 
 static WORD_WORKER: Mutex<Option<WordWorkerProc>> = Mutex::new(None);
@@ -289,6 +295,15 @@ fn is_allowed_office_ext(path: &Path) -> bool {
     })
 }
 
+fn is_ppt_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm"
+        )
+    })
+}
+
 fn spawn_word_worker() -> Result<WordWorkerProc, String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
@@ -334,7 +349,7 @@ fn spawn_word_worker() -> Result<WordWorkerProc, String> {
         let _ = child.wait();
         return Err("无法启动 Word 转换输出读取线程".to_string());
     }
-    Ok(WordWorkerProc { child, stdin, replies: rx })
+    Ok(WordWorkerProc { child, stdin, replies: rx, warm_word: false, warm_ppt: false })
 }
 
 fn kill_word_worker(mut dead: WordWorkerProc) {
@@ -361,6 +376,14 @@ fn convert_via_worker(docx_path: &Path) -> Result<PathBuf, String> {
             *guard = Some(spawn_word_worker()?);
         }
         let worker = guard.as_mut().expect("worker spawned above");
+        let is_ppt = is_ppt_ext(docx_path);
+        let timeout = if is_ppt {
+            if worker.warm_ppt { WORD_WARM_TIMEOUT } else { WORD_COLD_TIMEOUT }
+        } else if worker.warm_word {
+            WORD_WARM_TIMEOUT
+        } else {
+            WORD_COLD_TIMEOUT
+        };
         let req_line = format!("{}\n", docx_path.display());
         if worker.stdin.write_all(req_line.as_bytes()).is_err() || worker.stdin.flush().is_err() {
             if let Some(dead) = guard.take() {
@@ -371,12 +394,17 @@ fn convert_via_worker(docx_path: &Path) -> Result<PathBuf, String> {
             }
             continue;
         }
-        match worker.replies.recv_timeout(WORD_CONVERT_TIMEOUT) {
+        match worker.replies.recv_timeout(timeout) {
             Ok(Ok(Some(reply))) => {
                 let line = reply.trim_matches(|c| c == '\r' || c == '\n');
                 if let Some(pdf) = line.strip_prefix("OK|") {
                     let p = PathBuf::from(pdf.trim());
                     if !p.as_os_str().is_empty() {
+                        if is_ppt {
+                            worker.warm_ppt = true;
+                        } else {
+                            worker.warm_word = true;
+                        }
                         return Ok(p);
                     }
                     return Err("Word 转换返回了空路径".to_string());
@@ -397,11 +425,11 @@ fn convert_via_worker(docx_path: &Path) -> Result<PathBuf, String> {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Hard timeout: terminate the stuck word-worker (which tears down its JobObject
-                // WINWORD.EXE) and clear WORD_WORKER so the next request spawns a fresh worker.
+                // Office process) and clear WORD_WORKER so the next request spawns a fresh worker.
                 if let Some(dead) = guard.take() {
                     kill_word_worker(dead);
                 }
-                return Err("Word 转换超时（15 秒），已终止后台进程".to_string());
+                return Err(format!("Office 转换超时（{} 秒），已终止后台进程", timeout.as_secs()));
             }
         }
     }
@@ -715,5 +743,9 @@ mod tests {
         ] {
             assert!(!is_allowed_office_ext(Path::new(bad)), "must reject {bad}");
         }
+        assert!(is_ppt_ext(Path::new(r"C:\decks\slides.PPTX")));
+        assert!(!is_ppt_ext(Path::new(r"C:\docs\a.docx")));
+        assert_eq!(WORD_COLD_TIMEOUT, Duration::from_secs(25));
+        assert_eq!(WORD_WARM_TIMEOUT, Duration::from_secs(15));
     }
 }

@@ -14,8 +14,8 @@ use std::{
 };
 
 use pdfium_render::prelude::{
-    PdfDocument, PdfPageIndex, Pdfium, PdfiumLibraryBindings, PdfiumLibraryBindingsAccessor,
-    FPDF_BOOKMARK, FPDF_DOCUMENT, FPDF_PAGE, FS_MATRIX, FS_RECTF,
+    PdfAction, PdfDocument, PdfPageIndex, Pdfium, PdfiumLibraryBindings, PdfiumLibraryBindingsAccessor,
+    FPDF_BOOKMARK, FPDF_DOCUMENT, FPDF_PAGE, FS_RECTF,
 };
 
 use super::{
@@ -49,6 +49,48 @@ const DARK_PAPER: Color = Color::hex(0xEDEDED);
 
 /// Cap on `Ctrl+F` matches scanned across a PDF so single-letter queries on huge files stay snappy.
 const MAX_SEARCH_HITS: usize = 500;
+/// Number of pages whose internal GoTo link rects are cached for hover/click hit-testing.
+const LINK_PAGES: usize = 8;
+/// Cap on links enumerated per page so adversarial PDFs never stall hover/click.
+const MAX_PAGE_LINKS: usize = 512;
+
+#[derive(Clone, Copy, Debug)]
+struct InternalLink {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    target_page: usize,
+}
+
+/// Maps a PDF-space box `(left, top, right, bottom)` (origin bottom-left on unrotated
+/// `(orig_w, orig_h)` page points) to window-pixel `(x0, y0, x1, y1)` inside `page_rect`
+/// under clockwise rotation `rotate_steps & 3` (0°, 90°, 180°, 270°).
+fn pdf_rect_to_screen(
+    page_rect: Rect,
+    orig_w: f32,
+    orig_h: f32,
+    scale: f64,
+    rotate_steps: u8,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) -> (i32, i32, i32, i32) {
+    let (ow, oh) = (orig_w as f64, orig_h as f64);
+    let (l, t, r, b) = (left as f64, top as f64, right as f64, bottom as f64);
+    let (rx0, ry0, rx1, ry1) = match rotate_steps & 3 {
+        0 => (l, oh - t, r, oh - b),
+        1 => (b, l, t, r),
+        2 => (ow - r, b, ow - l, t),
+        _ => (oh - t, ow - r, oh - b, ow - l),
+    };
+    let x0 = page_rect.x + (rx0 * scale).round() as i32;
+    let y0 = page_rect.y + (ry0 * scale).round() as i32;
+    let x1 = page_rect.x + (rx1 * scale).round() as i32;
+    let y1 = page_rect.y + (ry1 * scale).round() as i32;
+    (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+}
 
 #[derive(Clone, Debug)]
 struct PdfMatch {
@@ -72,9 +114,15 @@ pub struct PdfPages {
     pdfium: &'static Pdfium,
     doc: PdfDocument<'static>,
     cache: TileCache,
+    /// Unrotated page sizes `(width, height)` in PDF points, indexed by page.
+    orig_sizes: Vec<(f32, f32)>,
+    /// Clockwise 90-degree rotation steps (`0..=3`: 0°, 90°, 180°, 270°).
+    rotate_steps: u8,
     /// The words of the last few pages whose text was asked for (selecting or copying), by
     /// page. Empty until the user selects.
     words: Vec<(usize, Vec<Word>)>,
+    /// Cached internal GoTo destination links for recently hovered/clicked pages.
+    links: Vec<(usize, Vec<InternalLink>)>,
     /// Last theme mode used for cached tiles; a change clears the tile cache.
     last_dark: bool,
     /// Active `Ctrl+F` query (lowercased, trimmed).
@@ -88,8 +136,8 @@ pub struct PdfPages {
     hl_active: Arc<Bitmap>,
 }
 
-/// Thin wrapper around `PagedDocument<PdfPages>` that exposes extracted PDF bookmarks/outline
-/// without touching `page_stack.rs`.
+/// Thin wrapper around `PagedDocument<PdfPages>` that exposes extracted PDF bookmarks/outline,
+/// 90° clockwise rotation (`R`), and internal GoTo link navigation.
 pub struct PdfDocumentView {
     inner: PagedDocument<PdfPages>,
     outline: Vec<OutlineItem>,
@@ -98,6 +146,38 @@ pub struct PdfDocumentView {
 impl PdfDocumentView {
     pub fn inner(&self) -> &PagedDocument<PdfPages> {
         &self.inner
+    }
+
+    fn link_target_at(&mut self, vp: &Viewport, x: i32, y: i32) -> Option<usize> {
+        let layout = self.inner.stack().layout(vp);
+        let placed = layout.visible.iter().find(|p| {
+            let r = p.rect;
+            x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+        })?;
+        let page_index = placed.index;
+        let page_rect = placed.rect;
+        let page_count = self.inner.stack().len();
+        let src = self.inner.source_mut();
+        let (orig_w, orig_h) = src.orig_size(page_index);
+        let rot = src.rotate_steps;
+        let links = src.links_for_page(page_index, page_count);
+        for lnk in links {
+            let (x0, y0, x1, y1) = pdf_rect_to_screen(
+                page_rect,
+                orig_w,
+                orig_h,
+                layout.scale,
+                rot,
+                lnk.left,
+                lnk.top,
+                lnk.right,
+                lnk.bottom,
+            );
+            if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                return Some(lnk.target_page);
+            }
+        }
+        None
     }
 }
 
@@ -122,16 +202,29 @@ impl Document for PdfDocumentView {
         self.inner.select_tab(index)
     }
 
-    fn click(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
-        self.inner.click(vp, measure, x, y)
+    fn click(&mut self, vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
+        let target = self.link_target_at(vp, x, y)?;
+        let y_scroll = self.inner.page_scroll(vp, target)?;
+        Some(vp.scrolled(0, y_scroll))
     }
 
     fn click_with(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
+        if !ctrl && !shift {
+            return self.click(vp, measure, x, y);
+        }
         self.inner.click_with(vp, measure, x, y, ctrl, shift)
     }
 
-    fn clickable_at(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> bool {
-        self.inner.clickable_at(vp, measure, x, y)
+    fn clickable_at(&mut self, vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32) -> bool {
+        self.link_target_at(vp, x, y).is_some()
+    }
+
+    fn rotate_image_cw(&mut self) -> bool {
+        self.inner.stack_mut().swap_dimensions();
+        let src = self.inner.source_mut();
+        src.rotate_steps = (src.rotate_steps + 1) & 3;
+        src.cache.clear();
+        true
     }
 
     fn selectable(&mut self) -> Selectable<'_> {
@@ -212,17 +305,28 @@ impl Document for PdfDocumentView {
         let count = self.inner.stack().len();
         self.inner.source_mut().run_search(query, count);
         let stack = self.inner.stack();
+        let src = self.inner.source();
         let scale = stack.scale(vp);
+        let rot = src.rotate_steps;
         let top_pad = vp.zoomed(1.0).px(80);
-        self.inner
-            .source()
-            .search_matches
+        src.search_matches
             .iter()
             .map(|m| {
-                let y = if let Some(&(_, top_pt, _, _)) = m.rects.first() {
+                let y = if let Some(&(left, top, right, bottom)) = m.rects.first() {
                     let page_top = stack.page_top_y(vp, m.page).unwrap_or(0.0);
-                    let page_h = stack.page_size(m.page).map_or(0.0, |(_, h)| h as f64);
-                    let match_y = (page_top + (page_h - top_pt as f64) * scale).round() as i32;
+                    let (orig_w, orig_h) = src.orig_size(m.page);
+                    let (_, ry0, _, _) = pdf_rect_to_screen(
+                        Rect::new(0, 0, 0, 0),
+                        orig_w,
+                        orig_h,
+                        scale,
+                        rot,
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    );
+                    let match_y = (page_top + ry0 as f64).round() as i32;
                     (match_y - top_pad).max(0)
                 } else {
                     stack.page_scroll(vp, m.page).unwrap_or(0)
@@ -367,6 +471,58 @@ fn pdfium(ctx: &OpenContext) -> Result<&'static Pdfium, String> {
 }
 
 impl PdfPages {
+    fn orig_size(&self, page_index: usize) -> (f32, f32) {
+        self.orig_sizes.get(page_index).copied().unwrap_or((1.0, 1.0))
+    }
+
+    fn extract_page_links(&self, page_index: usize, page_count: usize) -> Vec<InternalLink> {
+        let Ok(page) = self.doc.pages().get(page_index as PdfPageIndex) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for link in page.links().iter().take(MAX_PAGE_LINKS) {
+            // Only internal GoTo destinations within this document are interactive;
+            // external URIs, launches, and remote/embedded actions are ignored.
+            let target_idx = link
+                .destination()
+                .and_then(|d| d.page_index().ok())
+                .or_else(|| match link.action()? {
+                    PdfAction::LocalDestination(local) => local.destination().ok()?.page_index().ok(),
+                    _ => None,
+                });
+            let Some(target_page) = target_idx
+                .filter(|&p| p >= 0 && (p as usize) < page_count)
+                .map(|p| p as usize)
+            else {
+                continue;
+            };
+            if let Ok(r) = link.rect() {
+                if r.right().value > r.left().value && r.top().value > r.bottom().value {
+                    out.push(InternalLink {
+                        left: r.left().value,
+                        top: r.top().value,
+                        right: r.right().value,
+                        bottom: r.bottom().value,
+                        target_page,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn links_for_page(&mut self, page_index: usize, page_count: usize) -> &[InternalLink] {
+        if let Some(pos) = self.links.iter().position(|(p, _)| *p == page_index) {
+            return &self.links[pos].1;
+        }
+        let extracted = self.extract_page_links(page_index, page_count);
+        if self.links.len() >= LINK_PAGES {
+            self.links.remove(0);
+        }
+        self.links.push((page_index, extracted));
+        &self.links.last().expect("pushed").1
+    }
+
     /// Runs case-insensitive search across PDF pages via PDFium's text layer (cached by query).
     fn run_search(&mut self, query: &str, page_count: usize) {
         let needle = query.trim().to_lowercase();
@@ -565,12 +721,19 @@ pub fn open_from_file(file: File, ctx: &OpenContext) -> Result<Box<dyn Document>
     let doc = pdfium.load_pdf_from_reader(Cursor::new(map), None).map_err(|e| format!("PDF error: {e}"))?;
     // Page sizes come from the page tree without loading or parsing any page.
     let sizes = doc.pages().page_sizes().map_err(|e| format!("PDF error: {e}"))?;
-    let stack = PageStack::new(sizes.iter().map(|r| (r.width().value, r.height().value)));
+    let orig_sizes: Vec<(f32, f32)> = sizes
+        .iter()
+        .map(|r| (r.width().value.max(1.0), r.height().value.max(1.0)))
+        .collect();
+    let stack = PageStack::new(orig_sizes.iter().copied());
     let pages = PdfPages {
         pdfium,
         doc,
         cache: TileCache::new(CACHE_BYTES),
+        orig_sizes,
+        rotate_steps: 0,
         words: Vec::new(),
+        links: Vec::new(),
         last_dark: theme::is_dark(),
         search_query: String::new(),
         search_matches: Vec::new(),
@@ -590,8 +753,20 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     open_from_file(file, ctx)
 }
 
-/// Renders `src` (in page pixels at `scale` pixels per point) of a loaded page.
-fn render_tile(b: &dyn PdfiumLibraryBindings, page: FPDF_PAGE, scale: f64, src: Rect, dark: bool) -> Option<Bitmap> {
+/// Renders `src` (in rotated page pixels) of a loaded page whose full rotated pixel size is
+/// `(page_w, page_h)` at clockwise rotation `rotate_steps & 3`.
+fn render_tile(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    page_w: i32,
+    page_h: i32,
+    rotate_steps: u8,
+    src: Rect,
+    dark: bool,
+) -> Option<Bitmap> {
+    if src.w <= 0 || src.h <= 0 || page_w <= 0 || page_h <= 0 {
+        return None;
+    }
     // SAFETY: `page` is a page handle pdfium-render holds loaded for this call; the bitmap is
     // created here, read within its stride and height, and destroyed before returning.
     let bmp = unsafe { b.FPDFBitmap_Create(src.w, src.h, 0) };
@@ -599,12 +774,18 @@ fn render_tile(b: &dyn PdfiumLibraryBindings, page: FPDF_PAGE, scale: f64, src: 
         return None;
     }
     let _ = unsafe { b.FPDFBitmap_FillRect(bmp, 0, 0, src.w, src.h, 0xFFFF_FFFF) };
-    // pdfium first maps the page to 1 px per point, top-left origin; this scales and
-    // shifts it so the tile's corner lands on the bitmap's.
-    let s = scale as f32;
-    let matrix = FS_MATRIX { a: s, b: 0.0, c: 0.0, d: s, e: -src.x as f32, f: -src.y as f32 };
-    let clip = FS_RECTF { left: 0.0, top: 0.0, right: src.w as f32, bottom: src.h as f32 };
-    unsafe { b.FPDF_RenderPageBitmapWithMatrix(bmp, page, &matrix, &clip, FPDF_ANNOT) };
+    unsafe {
+        b.FPDF_RenderPageBitmap(
+            bmp,
+            page,
+            -src.x,
+            -src.y,
+            page_w,
+            page_h,
+            (rotate_steps & 3) as i32,
+            FPDF_ANNOT,
+        );
+    }
 
     // FPDFBitmap_Create without alpha is BGRx, which is what GDI wants.
     let stride = unsafe { b.FPDFBitmap_GetStride(bmp) } as usize;
@@ -647,20 +828,26 @@ impl PageSource for PdfPages {
         // Paper colour under the page, so a tile that fails or is still missing shows cleanly.
         f.fill(placed.rect, if dark { DARK_PAPER } else { Color::WHITE });
         {
-            let PdfPages { pdfium, doc, cache, .. } = self;
+            let PdfPages { pdfium, doc, cache, rotate_steps, .. } = self;
             let b = pdfium.bindings();
+            let rot = *rotate_steps;
+            let page_w = placed.rect.w;
+            let page_h = placed.rect.h;
             let mut page = None;
             page_stack::draw_tiled(f, cache, placed, window, |src| {
                 // Load (parse) the page once per paint, only if a tile is missing.
                 if page.is_none() {
                     page = doc.pages().get(placed.index as PdfPageIndex).ok();
                 }
-                page.as_ref().and_then(|p| render_tile(b, b.get_handle_from_page(p), scale, src, dark))
+                page.as_ref().and_then(|p| {
+                    render_tile(b, b.get_handle_from_page(p), page_w, page_h, rot, src, dark)
+                })
             });
         }
         if !self.search_matches.is_empty() {
             let r = placed.rect;
-            let page_h = r.h as f64 / scale.max(1e-6);
+            let (orig_w, orig_h) = self.orig_size(placed.index);
+            let rot = self.rotate_steps;
             let win = Rect::new(0, 0, window.width, window.height);
             for (idx, m) in self.search_matches.iter().enumerate() {
                 if m.page != placed.index {
@@ -672,10 +859,8 @@ impl PageSource for PdfPages {
                     self.hl_match.clone()
                 };
                 for &(left, top, right, bottom) in &m.rects {
-                    let x0 = r.x + (left as f64 * scale).round() as i32;
-                    let y0 = r.y + ((page_h - top as f64) * scale).round() as i32;
-                    let x1 = r.x + (right as f64 * scale).round() as i32;
-                    let y1 = r.y + ((page_h - bottom as f64) * scale).round() as i32;
+                    let (x0, y0, x1, y1) =
+                        pdf_rect_to_screen(r, orig_w, orig_h, scale, rot, left, top, right, bottom);
                     let cx0 = x0.max(win.x);
                     let cy0 = y0.max(win.y);
                     let cx1 = x1.min(win.right());
@@ -710,13 +895,32 @@ impl PageSource for PdfPages {
         }
         let Some((_, words)) = self.words.iter().find(|(p, _)| *p == i) else { return };
         let r = placed.rect;
-        let page_h = r.h as f64 / scale;
-        let x = |v: f32| r.x + (v as f64 * scale).round() as i32;
-        let y = |v: f32| r.y + ((page_h - v as f64) * scale).round() as i32;
+        let (orig_w, orig_h) = self.orig_size(i);
+        let rot = self.rotate_steps;
         for w in words {
-            let (x0, y0, x1, y1) = (x(w.left), y(w.top), x(w.right), y(w.bottom));
+            let (x0, y0, x1, y1) =
+                pdf_rect_to_screen(r, orig_w, orig_h, scale, rot, w.left, w.top, w.right, w.bottom);
             let style = TextStyle { size: (y1 - y0).max(1), hidden: true, wrapped: w.wrapped, ..TextStyle::default() };
             f.text(Rect::new(x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)), w.text.clone(), style);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_rect_to_screen_rotates_all_four_orientations_cleanly() {
+        let page_0 = Rect::new(10, 20, 600, 800);
+        let page_90 = Rect::new(10, 20, 800, 600);
+        // Box near top-left of a 600x800 page (origin bottom-left): x=[60..160], y=[700..750].
+        assert_eq!(pdf_rect_to_screen(page_0, 600.0, 800.0, 1.0, 0, 60.0, 750.0, 160.0, 700.0), (70, 70, 170, 120));
+        // 90° CW: top-left moves to top-right: x=[700..750], y=[60..160].
+        assert_eq!(pdf_rect_to_screen(page_90, 600.0, 800.0, 1.0, 1, 60.0, 750.0, 160.0, 700.0), (710, 80, 760, 180));
+        // 180°: top-left moves to bottom-right: x=[440..540], y=[700..750].
+        assert_eq!(pdf_rect_to_screen(page_0, 600.0, 800.0, 1.0, 2, 60.0, 750.0, 160.0, 700.0), (450, 720, 550, 770));
+        // 270° CW: top-left moves to bottom-left: x=[50..100], y=[440..540].
+        assert_eq!(pdf_rect_to_screen(page_90, 600.0, 800.0, 1.0, 3, 60.0, 750.0, 160.0, 700.0), (60, 460, 110, 560));
     }
 }

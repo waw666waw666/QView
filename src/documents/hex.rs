@@ -80,8 +80,12 @@ struct Metrics {
     ascii_x: i32,
     content_w: i32,
     header_h: i32,
+    banner_h: i32,
+    sticky_h: i32,
     content_top: i32,
     pad_bot: i32,
+    max_scroll_rows: usize,
+    truncated: bool,
 }
 
 impl Metrics {
@@ -112,8 +116,15 @@ impl Metrics {
         let content_w = ascii_x + ascii_total_w + pad_x;
 
         let header_h = (lh + vp.px(8)).max(vp.px(28));
-        let content_top = header_h + vp.px(4);
         let pad_bot = vp.px(12);
+        let total_rows = total_bytes.div_ceil(BYTES_PER_ROW);
+        let base_top = header_h + vp.px(4);
+        let plain_max_rows = ((i32::MAX as i64 - base_top as i64 - pad_bot as i64) / lh as i64).max(1) as usize;
+        let truncated = total_rows > plain_max_rows;
+        let banner_h = if truncated { (lh + vp.px(6)).max(vp.px(24)) } else { 0 };
+        let sticky_h = header_h + banner_h;
+        let content_top = sticky_h + vp.px(4);
+        let max_scroll_rows = ((i32::MAX as i64 - content_top as i64 - pad_bot as i64) / lh as i64).max(1) as usize;
 
         Metrics {
             style,
@@ -132,8 +143,12 @@ impl Metrics {
             ascii_x,
             content_w,
             header_h,
+            banner_h,
+            sticky_h,
             content_top,
             pad_bot,
+            max_scroll_rows,
+            truncated,
         }
     }
 
@@ -154,19 +169,26 @@ fn is_printable_ascii(b: u8) -> bool {
     (0x20..=0x7E).contains(&b)
 }
 
-/// Parses a hex byte pattern such as `"89 50 4E 47"`, `"4d5a"`, or `"0x89 0x50"`.
-/// Requires at least 2 bytes and even-length hex tokens so short ASCII queries aren't shadowed.
+/// Parses a hex byte pattern such as `"89 50 4E 47"`, `"89504e47"`, or `"0x4d5a"`.
+/// Requires explicit `0x` prefix, whitespace-separated byte tokens (>= 2 bytes), or >= 6
+/// contiguous hex chars (>= 3 bytes), so short words/years like `"2026"`, `"dead"`, `"cafe"`,
+/// or `"1000"` search ASCII cleanly without being misread as raw hex.
 fn parse_hex_pattern(query: &str) -> Option<Vec<u8>> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return None;
     }
     let mut out = Vec::new();
+    let mut tokens = 0usize;
+    let mut has_0x = false;
     for tok in trimmed.split_whitespace() {
-        let hex = tok
-            .strip_prefix("0x")
-            .or_else(|| tok.strip_prefix("0X"))
-            .unwrap_or(tok);
+        tokens += 1;
+        let hex = if let Some(rest) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+            has_0x = true;
+            rest
+        } else {
+            tok
+        };
         if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
@@ -175,7 +197,13 @@ fn parse_hex_pattern(query: &str) -> Option<Vec<u8>> {
             out.push(u8::from_str_radix(s, 16).ok()?);
         }
     }
-    (out.len() >= 2).then_some(out)
+    if has_0x {
+        (!out.is_empty()).then_some(out)
+    } else if tokens >= 2 {
+        (out.len() >= 2).then_some(out)
+    } else {
+        (out.len() >= 3).then_some(out)
+    }
 }
 
 /// Dual binary search: raw hex byte pattern first (when valid and >= 2 bytes), falling back to
@@ -285,7 +313,7 @@ impl Document for HexDocument {
             .iter()
             .map(|&(offset, _)| {
                 let row = offset / BYTES_PER_ROW;
-                let y = (row as i64 * met.lh as i64).min(i32::MAX as i64) as i32;
+                let y = (met.content_top as i64 + row as i64 * met.lh as i64).min(i32::MAX as i64) as i32;
                 let label = format!("偏移 0x{}", format_offset(offset as u64, met.offset_digits));
                 SearchHit { y, page: None, label: Some(label) }
             })
@@ -325,24 +353,20 @@ impl Document for HexDocument {
         }
 
         let met = Metrics::compute(vp, m, &pal, bytes.len());
-        let total_rows = bytes.len().div_ceil(BYTES_PER_ROW);
+        let total_rows = bytes.len().div_ceil(BYTES_PER_ROW).min(met.max_scroll_rows);
         let extent_h = (met.content_top as i64 + total_rows as i64 * met.lh as i64 + met.pad_bot as i64)
             .min(i32::MAX as i64) as i32;
         let extent_w = met.content_w.max(vp.width);
         let steps = Steps {
             line_x: (met.char_w * 4).max(met.lh),
             line_y: met.lh,
-            page_y: (vp.height - met.header_h - met.lh).max(met.lh),
+            page_y: (vp.height - met.sticky_h - met.lh).max(met.lh),
             wheel_y: 3 * met.lh,
         };
         let mut f = Frame::new(pal.paper, Size { width: extent_w, height: extent_h }, steps);
 
         let scroll_x = vp.scroll_x.max(0);
-        let vis_top_offset = if vp.text_only {
-            vp.scroll_y as i64 - met.content_top as i64
-        } else {
-            vp.scroll_y as i64 + met.header_h as i64 - met.content_top as i64
-        };
+        let vis_top_offset = vp.scroll_y as i64 + met.sticky_h as i64 - met.content_top as i64;
         let first_row = (vis_top_offset.max(0) as u64 / met.lh as u64).min(total_rows as u64) as usize;
         let vis_bot_offset = vp.scroll_y as i64 + vp.height as i64 - met.content_top as i64;
         let end_row = if vis_bot_offset <= 0 {
@@ -379,6 +403,9 @@ impl Document for HexDocument {
             let row_end = (row_start + BYTES_PER_ROW).min(bytes.len());
             let row_bytes = &bytes[row_start..row_end];
             let row_y = met.content_top + (row as i64 * met.lh as i64 - vp.scroll_y as i64) as i32;
+            if vp.text_only && row_y < met.sticky_h {
+                continue;
+            }
             let text_y = row_y + met.text_y_off;
 
             // Subtle zebra striping on odd rows for easier horizontal scanning.
@@ -480,13 +507,28 @@ impl Document for HexDocument {
 
         if !vp.text_only {
             // Subtle 1px vertical dividers between Offset | Hex | ASCII columns.
-            let div_h = (vp.height - met.header_h).max(0);
-            f.fill(Rect::new(met.div1_x - scroll_x, met.header_h, 1, div_h), ui.border);
-            f.fill(Rect::new(met.div2_x - scroll_x, met.header_h, 1, div_h), ui.border);
+            let div_h = (vp.height - met.sticky_h).max(0);
+            f.fill(Rect::new(met.div1_x - scroll_x, met.sticky_h, 1, div_h), ui.border);
+            f.fill(Rect::new(met.div2_x - scroll_x, met.sticky_h, 1, div_h), ui.border);
 
             // Sticky top header row (drawn last so scrolled rows clip cleanly underneath).
             f.fill(Rect::new(0, 0, vp.width, met.header_h), ui.bar_bg);
             f.fill(Rect::new(0, met.header_h - 1, vp.width, 1), ui.border);
+
+            if met.truncated && met.banner_h > 0 {
+                let shown_bytes = (met.max_scroll_rows as u64).saturating_mul(BYTES_PER_ROW as u64);
+                let msg = format!(
+                    "文件超出单视图滚动上限，仅展示前 {}（共 {}）",
+                    super::file_card::size_text_short(shown_bytes),
+                    super::file_card::size_text_short(bytes.len() as u64),
+                );
+                f.fill(Rect::new(0, met.header_h, vp.width, met.banner_h), pal.note_bg);
+                f.fill(Rect::new(0, met.sticky_h - 1, vp.width, 1), ui.border);
+                let note_style = TextStyle { family: Family::Sans, ..TextStyle::sized(vp.px(11)).colored(pal.note_text) };
+                let note_h = m.line_height(&note_style).max(1);
+                let note_y = met.header_h + ((met.banner_h - note_h) / 2).max(0);
+                f.text(Rect::new(met.pad_x, note_y, (vp.width - 2 * met.pad_x).max(0), note_h), msg, note_style);
+            }
 
             let hdr_sans = TextStyle {
                 family: Family::Sans,
@@ -695,8 +737,17 @@ mod tests {
     #[test]
     fn hex_pattern_parser_and_offset_formatting_handle_edge_cases() {
         assert_eq!(parse_hex_pattern("89 50 4E 47"), Some(vec![0x89, 0x50, 0x4E, 0x47]));
-        assert_eq!(parse_hex_pattern("4d5a"), Some(vec![0x4D, 0x5A]));
+        assert_eq!(parse_hex_pattern("89 50"), Some(vec![0x89, 0x50]));
+        assert_eq!(parse_hex_pattern("89504e47"), Some(vec![0x89, 0x50, 0x4E, 0x47]));
+        assert_eq!(parse_hex_pattern("0x4d5a"), Some(vec![0x4D, 0x5A]));
         assert_eq!(parse_hex_pattern("0x4D 0X5A"), Some(vec![0x4D, 0x5A]));
+        assert_eq!(parse_hex_pattern("0xFF"), Some(vec![0xFF]));
+        // 4-char pure alphanumeric words/years stay ASCII instead of matching raw hex.
+        assert_eq!(parse_hex_pattern("2026"), None);
+        assert_eq!(parse_hex_pattern("dead"), None);
+        assert_eq!(parse_hex_pattern("cafe"), None);
+        assert_eq!(parse_hex_pattern("1000"), None);
+        assert_eq!(parse_hex_pattern("4d5a"), None);
         assert_eq!(parse_hex_pattern("FF"), None);
         assert_eq!(parse_hex_pattern("89 5"), None);
         assert_eq!(parse_hex_pattern("PNG"), None);
@@ -704,5 +755,33 @@ mod tests {
 
         assert_eq!(format_offset(0x40, 8), "00000040");
         assert_eq!(format_offset(0x1_0000_0010, 10), "0100000010");
+    }
+
+    #[test]
+    fn search_hit_includes_content_top_and_text_only_skips_sticky_header_rows() {
+        let mut data = vec![b'.'; 16 * 40];
+        data[0..4].copy_from_slice(b"2026");
+        data[16 * 10..16 * 10 + 4].copy_from_slice(b"dead");
+        let mut doc = hex_doc_of(&data);
+        let vp = Viewport::new(900, 320);
+        let pal = theme::palette();
+        let met = Metrics::compute(&vp, &FixedMeasure, &pal, data.len());
+
+        // "2026" and "dead" search ASCII and report y >= content_top (never hidden behind header).
+        let hits = doc.search("2026", &vp, &FixedMeasure);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].y, met.content_top);
+        let hits2 = doc.search("dead", &vp, &FixedMeasure);
+        assert_eq!(hits2.len(), 1);
+        assert_eq!(hits2[0].y, met.content_top + 10 * met.lh);
+
+        // When scrolled down, text_only omits rows covered by the sticky header.
+        let scrolled = vp.scrolled(0, met.lh * 5 + met.lh / 2);
+        let tf = doc.view(&scrolled.text(), &FixedMeasure);
+        for item in &tf.items {
+            if let Item::Text { rect, text, .. } = item {
+                assert!(rect.y >= met.sticky_h, "text_only leaked under sticky header: {text:?} at y={} < {}", rect.y, met.sticky_h);
+            }
+        }
     }
 }

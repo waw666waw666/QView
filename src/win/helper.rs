@@ -33,7 +33,8 @@ use super::container::Delivered;
 use qlite::launch::{self, Kind, Launch, Plan, Reason, Security};
 use qlite::handover::{
     default_app_reply, SiblingRequest, ViewerExit, ViewerPathRequest, DEFAULT_APP_REPLY, HELPER_WINDOW_CLASS,
-    PREVIEW_KEY_CHANGED, RAISE_IF_SHOWING, THEME, UI_SETTINGS_CHANGED, VIEW, VIEWER_MUTEX,
+    PREVIEW_KEY_CHANGED, RAISE_IF_SHOWING, SIBLING_EMPTY, THEME, TOGGLE_MEDIA_PAUSE, UI_SETTINGS_CHANGED, VIEW,
+    VIEWER_MUTEX,
 };
 use qlite::helper::intake::{self, Request};
 use qlite::helper::runtime::{Apply, Clock, Delivery, Inbox, Log, Logged, Runtime, Shell, Tray, ViewerProcess, Wake};
@@ -503,8 +504,9 @@ fn reveal_explorer(req: ViewerPathRequest) -> bool {
 }
 
 /// Windows Explorer-compatible natural case-insensitive filename comparison
-/// (`01_` < `2_` < `10_`, arbitrary-length digit runs without integer overflow,
-/// mathematically guaranteed strict total order).
+/// (`01_` < `2_` < `10_`, deferred leading-zero tie-break matching `StrCmpLogicalW` so
+/// `"1_a.png"` < `"01_z.png"` while `"01.png"` < `"1.png"`, arbitrary-length digit runs
+/// without integer overflow, mathematically guaranteed strict total order).
 pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
@@ -524,9 +526,10 @@ pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 
     let (mut ra, mut rb) = (a, b);
+    let mut zero_tie = Ordering::Equal;
     loop {
         match (next_token(ra), next_token(rb)) {
-            (None, None) => return a.cmp(b),
+            (None, None) => return zero_tie.then_with(|| a.cmp(b)),
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some((ca, ta, na)), Some((cb, tb, nb))) => {
@@ -536,10 +539,11 @@ pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
                 let ord = if ca == 1 {
                     let sa = ta.trim_start_matches('0');
                     let sb = tb.trim_start_matches('0');
-                    sa.len()
-                        .cmp(&sb.len())
-                        .then_with(|| sa.cmp(sb))
-                        .then_with(|| tb.len().cmp(&ta.len()))
+                    let val_ord = sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb));
+                    if val_ord == Ordering::Equal && zero_tie == Ordering::Equal {
+                        zero_tie = tb.len().cmp(&ta.len());
+                    }
+                    val_ord
                 } else {
                     let cha = ta.chars().next().unwrap();
                     let chb = tb.chars().next().unwrap();
@@ -559,14 +563,24 @@ fn is_clutter_name(name_lower: &str) -> bool {
     matches!(name_lower, "desktop.ini" | "thumbs.db" | "$recycle.bin")
 }
 
-/// Finds the previous (`dir < 0`) or next (`dir >= 0`) visible sibling in `canonical`'s parent
+/// Finds the previous (`dir < 0`) or next (`dir >= 0`) visible sibling in `path`'s parent
 /// directory using Windows Explorer natural order, skipping hidden/system clutter and symlinks.
-pub(super) fn find_sibling(canonical: &Path, dir: i8) -> Option<PathBuf> {
+/// Absolutizes relative CLI paths (e.g. `qview.exe photo.png`) before enumerating the parent.
+pub(super) fn find_sibling(path: &Path, dir: i8) -> Option<PathBuf> {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
     const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
 
-    let parent = canonical.parent()?;
+    let abs_path = if path.is_absolute() && path.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+        strip_verbatim(path)
+    } else {
+        let joined = std::env::current_dir().ok()?.join(path);
+        std::fs::canonicalize(&joined)
+            .map(|c| strip_verbatim(&c))
+            .unwrap_or(joined)
+    };
+    let canonical = abs_path.as_path();
+    let parent = canonical.parent().filter(|p| !p.as_os_str().is_empty())?;
     let cur_name_lower = canonical.file_name()?.to_string_lossy().to_lowercase();
     let target_is_dir = std::fs::symlink_metadata(canonical).ok()?.is_dir();
 
@@ -613,8 +627,10 @@ pub(super) fn find_sibling(canonical: &Path, dir: i8) -> Option<PathBuf> {
 }
 
 /// Switches a verified Viewer window to the previous or next sibling file in its current
-/// folder on a background thread (preserving strict AppContainer anchor verification and
-/// updating `note_viewer_shown` + `GIVEN_BY_US` so repeated Prev/Next steps chain seamlessly).
+/// folder on a background thread (preserving strict AppContainer anchor verification,
+/// supporting non-AppContainer CLI/Open-With Viewers verified via `same_exe` + `our_preview_pid`
+/// + `verify_plain_file`, keeping `Helper::shown` synced via `Event::ViewerNavigated`, and
+/// reporting `SIBLING_EMPTY` when no other sibling exists).
 fn navigate_sibling(req: SiblingRequest) -> bool {
     let path_req = ViewerPathRequest {
         pid: req.pid,
@@ -635,16 +651,39 @@ fn navigate_sibling(req: SiblingRequest) -> bool {
         .spawn(move || {
             let pid = prepared.pid;
             let is_contained = prepared.is_contained;
-            let Some(canonical) = verify_shell_action(prepared, false) else {
-                return;
-            };
-            let Some(next_path) = find_sibling(&canonical, dir) else {
-                return;
+            let raw_path = prepared.path.clone();
+            let canonical = if is_contained {
+                let Some(c) = verify_shell_action(prepared, false) else {
+                    return;
+                };
+                c
+            } else {
+                match verify_shell_action(prepared, false) {
+                    Some(c) => c,
+                    None => {
+                        // Non-AppContainer Viewer (including CLI/Open-With standalone Viewers):
+                        // caller identity (`same_exe` + `our_preview_pid`) was verified in
+                        // `prepare_shell_action`; refuse unverified remote UNC probes.
+                        if super::container::is_unc_path(&raw_path) {
+                            return;
+                        }
+                        let Some(c) = super::container::verify_plain_file(&raw_path)
+                            .or_else(|| super::container::verify_plain_under(&raw_path, &raw_path, true))
+                        else {
+                            return;
+                        };
+                        c
+                    }
+                }
             };
             let target_hwnd = HWND(hwnd_raw as *mut _);
             if win_instance::our_preview_pid(target_hwnd, Some(pid)).is_none() {
                 return;
             }
+            let Some(next_path) = find_sibling(&canonical, dir) else {
+                let _ = win_instance::send(target_hwnd, SIBLING_EMPTY, None);
+                return;
+            };
             let delivered = if is_contained {
                 super::container::deliver_to(pid, target_hwnd, How::Show, &next_path)
             } else {
@@ -654,6 +693,9 @@ fn navigate_sibling(req: SiblingRequest) -> bool {
                 super::container::dismiss_asks(pid);
                 super::copy_out::note_shown(pid, &next_path);
                 note_viewer_shown(pid, &next_path);
+                if !win_instance::is_pinned(target_hwnd) {
+                    post(Event::ViewerNavigated(next_path));
+                }
             }
         })
         .is_ok()
@@ -1477,6 +1519,12 @@ impl ViewerProcess for Win32 {
         }
     }
 
+    fn toggle_media_pause(&mut self) {
+        if let Some(hwnd) = win_instance::viewer_window() {
+            let _ = win_instance::send(hwnd, TOGGLE_MEDIA_PAUSE, None);
+        }
+    }
+
     fn raise_pinned(&mut self, path: &Path) -> PinCheck {
         let pinned = win_instance::our_pinned_windows();
         let raised = pinned.iter().any(|&h| win_instance::send(h, RAISE_IF_SHOWING, Some(path)));
@@ -2076,5 +2124,27 @@ mod sibling_tests {
                 "IMG_20.jpg",
             ]
         );
+    }
+
+    #[test]
+    fn natural_sort_defers_leading_zero_tiebreak_like_explorer() {
+        use std::cmp::Ordering;
+        assert_eq!(natural_cmp("01_z.png", "1_a.png"), Ordering::Greater);
+        assert_eq!(natural_cmp("1_a.png", "01_z.png"), Ordering::Less);
+        assert_eq!(natural_cmp("01.png", "1.png"), Ordering::Less);
+        assert_eq!(natural_cmp("001.png", "01.png"), Ordering::Less);
+        assert_eq!(natural_cmp("01_a.png", "1_a.png"), Ordering::Less);
+
+        let samples = ["001.png", "01.png", "1.png", "01_a.png", "1_a.png", "01_z.png", "1_z.png", "02.png", "2.png"];
+        for &x in &samples {
+            for &y in &samples {
+                assert_eq!(natural_cmp(x, y), natural_cmp(y, x).reverse(), "{x} vs {y}");
+                for &z in &samples {
+                    if natural_cmp(x, y) != Ordering::Greater && natural_cmp(y, z) != Ordering::Greater {
+                        assert_ne!(natural_cmp(x, z), Ordering::Greater, "transitivity: {x}, {y}, {z}");
+                    }
+                }
+            }
+        }
     }
 }

@@ -822,14 +822,30 @@ impl Flow<'_> {
                 let btn_h = self.px(22).max(self.m.line_height(&btn_style) + self.px(4)).min((header_h - 4).max(1));
                 let btn_y = y + bw + ((header_h - btn_h) / 2).max(0);
 
+                let btn_gap = self.px(6).max(2);
                 let copy_tw = self.m.text_width("已复制", &btn_style).max(self.m.text_width("复制", &btn_style));
-                let copy_w = copy_tw + self.px(16);
-                let copy_x = (x + width - pad_x - copy_w).max(x + bw + 2);
-                let copy_rect = Rect::new(copy_x, btn_y, copy_w, btn_h);
-
+                let raw_copy_w = copy_tw + self.px(16);
                 let tog_tw = self.m.text_width("源码", &btn_style).max(self.m.text_width("图表", &btn_style));
-                let tog_w = tog_tw + self.px(16);
-                let tog_x = (copy_x - self.px(6) - tog_w).max(x + bw + 2);
+                let raw_tog_w = tog_tw + self.px(16);
+
+                let inner_left = x + bw + 2;
+                let inner_right = x + width - bw - 2;
+                let inner_avail = (inner_right - inner_left).max(2);
+                let (tog_w, copy_w) = if raw_tog_w + btn_gap + raw_copy_w > inner_avail {
+                    let avail_btns = (inner_avail - btn_gap).max(2);
+                    let tw = (avail_btns * raw_tog_w / (raw_tog_w + raw_copy_w).max(1)).max(1);
+                    let cw = (avail_btns - tw).max(1);
+                    (tw, cw)
+                } else {
+                    (raw_tog_w, raw_copy_w)
+                };
+
+                let copy_x = (x + width - pad_x - copy_w)
+                    .min((inner_right - copy_w).max(inner_left))
+                    .max(inner_left + tog_w + btn_gap);
+                let tog_x = (copy_x - btn_gap - tog_w).max(inner_left);
+                let copy_x = copy_x.max(tog_x + tog_w + btn_gap);
+                let copy_rect = Rect::new(copy_x, btn_y, copy_w, btn_h);
                 let tog_rect = Rect::new(tog_x, btn_y, tog_w, btn_h);
 
                 self.hits.push(HitTarget::ToggleDiagram { rect: tog_rect, id });
@@ -849,8 +865,9 @@ impl Flow<'_> {
                     ..TextStyle::default()
                 };
                 let title_lh = self.m.line_height(&title_style);
-                let title_max_w = (tog_x - (x + pad_x) - self.px(8)).max(1);
-                let title_w = self.m.text_width(title_text, &title_style).min(title_max_w);
+                let title_avail = tog_x - (x + pad_x) - self.px(8);
+                let show_title = width >= tog_w + copy_w + 3 * pad_x && title_avail >= self.px(20);
+                let title_w = self.m.text_width(title_text, &title_style).min(title_avail.max(1));
                 let title_rect = Rect::new(x + pad_x, y + bw + ((header_h - title_lh) / 2).max(0), title_w, title_lh);
 
                 let body_top = y + bw + header_h + bw;
@@ -933,7 +950,9 @@ impl Flow<'_> {
                         pen: Some(Pen { color: ui.border_strong, width: stroke, dash: Dash::Solid }),
                     }),
                 }));
-                self.out.push(Placed::UiText { rect: title_rect, text: title_text.to_string(), style: title_style });
+                if show_title {
+                    self.out.push(Placed::UiText { rect: title_rect, text: title_text.to_string(), style: title_style });
+                }
                 self.out.push(Placed::DiagramToggleButton {
                     rect: tog_rect,
                     id,
@@ -1394,6 +1413,8 @@ pub struct FlowView {
     search_active: Option<usize>,
     /// Cached `(item_index, byte_start, byte_end)` in current `Layout::items`.
     search_hits: Vec<(usize, usize, usize)>,
+    /// True when `search_hits` was cleared after layout invalidation while a query is still active.
+    search_hits_dirty: bool,
 }
 
 impl FlowView {
@@ -1417,7 +1438,13 @@ impl FlowView {
             search_query_lower: String::new(),
             search_active: None,
             search_hits: Vec::new(),
+            search_hits_dirty: false,
         }
+    }
+
+    fn invalidate_search_hits(&mut self) {
+        self.search_hits.clear();
+        self.search_hits_dirty = !self.search_query_lower.is_empty();
     }
 
     fn active_copied_code(&self) -> Option<usize> {
@@ -1450,7 +1477,7 @@ impl FlowView {
             self.layout = None;
             self.viewed = false;
             self.hover_hit = None;
-            self.search_hits.clear();
+            self.invalidate_search_hits();
         }
     }
 
@@ -1461,7 +1488,7 @@ impl FlowView {
             self.layout = None;
             self.viewed = false;
             self.hover_hit = None;
-            self.search_hits.clear();
+            self.invalidate_search_hits();
         }
     }
 
@@ -1482,7 +1509,7 @@ impl FlowView {
         self.copied_code = None;
         self.copied_diagram = None;
         self.hover_hit = None;
-        self.search_hits.clear();
+        self.invalidate_search_hits();
         self.pictures.clear();
     }
 
@@ -1499,7 +1526,7 @@ impl FlowView {
         self.copied_code = None;
         self.copied_diagram = None;
         self.hover_hit = None;
-        self.search_hits.clear();
+        self.invalidate_search_hits();
     }
 
     /// Document outline items (laid-out heading positions, falling back to scanning any
@@ -1581,7 +1608,7 @@ impl FlowView {
                     self.copied_code = None;
                     self.copied_diagram = None;
                     self.hover_hit = None;
-                    self.search_hits.clear();
+                    self.invalidate_search_hits();
                 }
                 Some(*vp)
             }
@@ -1590,7 +1617,7 @@ impl FlowView {
                     self.layout = None;
                     self.viewed = false;
                     self.hover_hit = None;
-                    self.search_hits.clear();
+                    self.invalidate_search_hits();
                 }
                 Some(*vp)
             }
@@ -1618,7 +1645,7 @@ impl FlowView {
         if !fresh {
             self.pictures.clear();
             self.hover_hit = None;
-            self.search_hits.clear();
+            self.invalidate_search_hits();
             self.layout = Some(Layout {
                 width: vp.width,
                 factor,
@@ -1715,18 +1742,14 @@ impl FlowView {
         self.layout.as_ref().expect("set above")
     }
 
-    /// In-document text search (`Ctrl+F`): lays out incrementally until all blocks are covered
-    /// or [`SEARCH_MAX_HITS`] matches are found.
-    pub fn search(&mut self, query: &str, vp: &Viewport, m: &dyn Measure) -> Vec<SearchHit> {
+    /// Scans blocks (advancing layout incrementally up to [`SEARCH_MAX_HITS`]) to populate
+    /// `self.search_hits` for the current `self.search_query_lower`.
+    fn collect_search_hits(&mut self, vp: &Viewport, m: &dyn Measure) -> Vec<SearchHit> {
         self.search_hits.clear();
-        if query.is_empty() {
-            self.search_query.clear();
-            self.search_query_lower.clear();
-            self.search_active = None;
+        self.search_hits_dirty = false;
+        if self.search_query_lower.is_empty() {
             return Vec::new();
         }
-        self.search_query = query.to_string();
-        self.search_query_lower = query.to_lowercase();
         let q_lower = self.search_query_lower.clone();
         self.ensure_layout(vp);
 
@@ -1775,7 +1798,24 @@ impl FlowView {
             self.layout_step(vp, m, |_, laid| laid < 64);
         }
         self.search_hits = found;
+        self.search_hits_dirty = false;
         hits
+    }
+
+    /// In-document text search (`Ctrl+F`): lays out incrementally until all blocks are covered
+    /// or [`SEARCH_MAX_HITS`] matches are found.
+    pub fn search(&mut self, query: &str, vp: &Viewport, m: &dyn Measure) -> Vec<SearchHit> {
+        self.search_hits.clear();
+        if query.is_empty() {
+            self.search_query.clear();
+            self.search_query_lower.clear();
+            self.search_active = None;
+            self.search_hits_dirty = false;
+            return Vec::new();
+        }
+        self.search_query = query.to_string();
+        self.search_query_lower = query.to_lowercase();
+        self.collect_search_hits(vp, m)
     }
 
     /// Updates active `Ctrl+F` search highlight state (empty query clears).
@@ -1785,12 +1825,14 @@ impl FlowView {
             self.search_query_lower.clear();
             self.search_active = None;
             self.search_hits.clear();
+            self.search_hits_dirty = false;
             return;
         }
         if self.search_query != query {
             self.search_query = query.to_string();
             self.search_query_lower = query.to_lowercase();
             self.search_hits.clear();
+            self.search_hits_dirty = true;
         }
         self.search_active = active;
     }
@@ -1835,6 +1877,10 @@ impl FlowView {
         if self.busy() && vp.scroll_y.saturating_add(vp.height) >= self.extent(vp) - vp.height {
             self.layout(vp, m, i32::MAX, None);
         }
+        let search_on = !vp.text_only && !self.search_query_lower.is_empty();
+        if search_on && self.search_hits_dirty {
+            let _ = self.collect_search_hits(vp, m);
+        }
         let height = self.extent(vp);
         let mut f = Frame::new(self.pal.paper, Size { width: vp.width, height }, Steps::for_viewport(vp));
         let label_style = RunStyle { size_pt: Some(9.0), ..RunStyle::default() }.text_style_in(vp.factor(), self.pal.text);
@@ -1849,13 +1895,12 @@ impl FlowView {
             self.copied_diagram = None;
         }
         let active_hit = self.search_active.and_then(|i| self.search_hits.get(i).copied());
-        let search_on = !vp.text_only && !self.search_query_lower.is_empty();
         let (hl_normal, hl_active) = if self.pal.dark {
             (Color::hex(0x5C4B16), Color::hex(0x8C6818))
         } else {
             (Color::hex(0xFFF0A6), Color::hex(0xFFBF47))
         };
-        let FlowView { pictures, layout, pal, hover_hit, search_query_lower, .. } = self;
+        let FlowView { pictures, layout, pal, hover_hit, search_query_lower, search_hits, .. } = self;
         let l = layout.as_ref().expect("laid out above");
         let hovered_hit = hover_hit.and_then(|idx| l.hits.get(idx));
         let hovered_code = match hovered_hit {
@@ -1999,10 +2044,16 @@ impl FlowView {
                     f.text(Rect::new(r.x, ty, r.w, lh.min(r.h)), label, text_style);
                 }
                 Placed::DiagramRaw { rect, .. } => {
-                    if search_on && active_hit == Some((item_idx, 0, 0)) {
-                        let r = shift(*rect);
-                        let stroke = (2.0 * vp.factor()).max(1.5);
-                        ui_icons::rounded_box(&mut f, r, 8.0 * vp.factor(), None, Some((hl_active, stroke, Dash::Solid)));
+                    if search_on {
+                        if active_hit == Some((item_idx, 0, 0)) {
+                            let r = shift(*rect);
+                            let stroke = (2.0 * vp.factor()).max(1.5);
+                            ui_icons::rounded_box(&mut f, r, 8.0 * vp.factor(), None, Some((hl_active, stroke, Dash::Solid)));
+                        } else if search_hits.binary_search_by_key(&item_idx, |&(i, _, _)| i).is_ok() {
+                            let r = shift(*rect);
+                            let stroke = (1.5 * vp.factor()).max(1.2);
+                            ui_icons::rounded_box(&mut f, r, 8.0 * vp.factor(), None, Some((hl_normal, stroke, Dash::Solid)));
+                        }
                     }
                 }
                 Placed::ThinkHeader { rect, id, expanded } => {
@@ -2391,5 +2442,40 @@ mod tests {
         // Ctrl+F finds both visible labels and raw LaTeX commands.
         assert!(!view.search("flowchart", &vp, &FixedMeasure).is_empty());
         assert!(!view.search(r"\frac", &vp, &FixedMeasure).is_empty());
+
+        // Inactive DiagramRaw match still paints hl_normal border, and survives viewport resize.
+        view.set_search_highlight(r"\frac", Some(99));
+        let narrow_vp = Viewport::new(620, 900);
+        let hf = view.view(&narrow_vp, &FixedMeasure, &mut |_| None);
+        assert!(
+            hf.items.iter().any(|i| matches!(
+                i,
+                Item::Shape { shape, .. } if shape.pen.is_some_and(|p| p.color == Color::hex(0xFFF0A6))
+            )),
+            "inactive DiagramRaw match must paint normal highlight after layout invalidation"
+        );
+    }
+
+    #[test]
+    fn narrow_mermaid_header_hides_title_and_keeps_pills_non_overlapping() {
+        let blocks = vec![Block::Diagram(DiagramBlock {
+            kind: DiagramKind::Mermaid,
+            title: "Mermaid 流程图".into(),
+            raw: "flowchart TD\n  A --> B".into(),
+            show_source: false,
+        })];
+        let mut view = FlowView::new(blocks, Palette::LIGHT, 12, 12, TEST_HOST);
+        let vp = Viewport::new(150, 600);
+        let f = view.view(&vp, &FixedMeasure, &mut |_| None);
+        assert!(!f.texts().contains(&"Mermaid 流程图"), "narrow card should hide title: {:?}", f.texts());
+        let tog = f.items.iter().find_map(|i| match i {
+            Item::Text { rect, text, .. } if text == "源码" => Some(*rect),
+            _ => None,
+        }).expect("toggle pill");
+        let copy = f.items.iter().find_map(|i| match i {
+            Item::Text { rect, text, .. } if text == "复制" => Some(*rect),
+            _ => None,
+        }).expect("copy pill");
+        assert!(tog.right() <= copy.x, "pills must not overlap on narrow cards: {tog:?} vs {copy:?}");
     }
 }

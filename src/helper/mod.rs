@@ -268,6 +268,9 @@ pub enum Event {
     /// An app sent this on QuickLook's pipe ([`crate::quicklook_pipe`], `[apps] quicklook_apps`):
     /// Toggle is that app's Space, Switch its selection moving.
     Pipe(PipeMessage),
+    /// The live Preview switched itself to a sibling file (`Alt+←/→` or topbar `<`/`>`):
+    /// updates `Helper::shown` so Explorer Spacebar and arrow keys stay in sync.
+    ViewerNavigated(PathBuf),
 }
 
 /// What [`Action::RaisePinned`] found among the pinned windows.
@@ -381,6 +384,9 @@ pub enum Action {
     Show(PathBuf),
     /// Close the Preview; the Viewer exits.
     Close,
+    /// Toggle play/pause on the live Preview's active audio/video player instead of closing
+    /// when `[ui] media_space_pause = true` and Explorer holds focus.
+    ToggleMediaPause,
     /// Report [`Event::Settled`] once this long passes without another key; a later `Wait`
     /// (or any key) restarts it.
     Wait(Duration),
@@ -572,6 +578,12 @@ impl Helper {
                 _ => vec![Action::SaveSetting(change)],
             },
             Event::Pipe(message) => self.piped(message),
+            Event::ViewerNavigated(path) => {
+                if self.shown.is_some() {
+                    self.shown = Some(path);
+                }
+                vec![]
+            }
             Event::PinnedChecked(check) => {
                 self.pins_open = check.any_open;
                 match self.pending_space.take() {
@@ -660,7 +672,7 @@ impl Helper {
             return vec![if path == failed { Action::ShowFailed(path) } else { Action::Show(path) }];
         }
         match &self.shown {
-            Some(shown) if *shown != path => {
+            Some(shown) if !crate::handover::same_file(shown, &path) => {
                 self.shown = Some(path.clone());
                 vec![Action::Show(path)]
             }
@@ -708,11 +720,15 @@ impl Helper {
     }
 
     /// Space toggles: a different single file is shown in the Preview (reusing it if open);
-    /// anything else (including a type switched off in settings) closes an open Preview, and
+    /// pressing Space again on an open audio/video file toggles play/pause when
+    /// `settings.ui.media_space_pause` is enabled; anything else closes an open Preview, and
     /// with none open leaves Explorer alone.
     fn space_on(&mut self, sel: Selection) -> Vec<Action> {
         match sel {
-            Selection::One(path) if self.shown.as_ref() != Some(&path) && self.previews(&path) => {
+            Selection::One(path)
+                if self.shown.as_ref().is_none_or(|s| !crate::handover::same_file(s, &path))
+                    && self.previews(&path) =>
+            {
                 if self.pins_open {
                     // A pinned window already showing it comes forward instead (no duplicate).
                     self.pending_space = Some(path.clone());
@@ -720,6 +736,13 @@ impl Helper {
                 }
                 self.shown = Some(path.clone());
                 vec![Action::Show(path)]
+            }
+            Selection::One(path)
+                if self.settings.ui.media_space_pause
+                    && self.shown.as_ref().is_some_and(|s| crate::handover::same_file(s, &path))
+                    && matches!(crate::documents::type_of(&path), "audio" | "video") =>
+            {
+                vec![Action::ToggleMediaPause]
             }
             _ => self.close(),
         }
@@ -730,5 +753,53 @@ impl Helper {
             Some(_) => vec![Action::Close],
             None => vec![],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn space(h: &mut Helper, path: &str) -> Vec<Action> {
+        assert_eq!(h.handle(Event::Key(Key::Space)), vec![Action::ReadSelection]);
+        h.handle(Event::Selected(Selection::One(PathBuf::from(path))))
+    }
+
+    #[test]
+    fn media_space_pause_toggles_open_audio_or_video_instead_of_closing() {
+        let mut h = Helper::new();
+        h.handle(Event::SettingsLoaded(Settings::parse("[ui]\nmedia_space_pause = true\n")));
+
+        let mp4 = r"C:\Media\clip.mp4";
+        let mp3 = r"C:\Media\song.mp3";
+        let pdf = r"C:\Docs\spec.pdf";
+
+        assert_eq!(space(&mut h, mp4), vec![Action::Show(PathBuf::from(mp4))]);
+        // Pressing Space on the currently open video toggles pause instead of closing.
+        assert_eq!(space(&mut h, mp4), vec![Action::ToggleMediaPause]);
+        // Switching to a different audio file still swaps cleanly, and Space on it pauses.
+        assert_eq!(space(&mut h, mp3), vec![Action::Show(PathBuf::from(mp3))]);
+        assert_eq!(space(&mut h, mp3), vec![Action::ToggleMediaPause]);
+        // Escape still closes an open media preview.
+        assert_eq!(h.handle(Event::Key(Key::Escape)), vec![Action::Close]);
+
+        // Non-media files still close on second Space even when media_space_pause = true.
+        assert_eq!(space(&mut h, pdf), vec![Action::Show(PathBuf::from(pdf))]);
+        assert_eq!(space(&mut h, pdf), vec![Action::Close]);
+    }
+
+    #[test]
+    fn viewer_navigated_syncs_shown_path_for_explorer_spacebar() {
+        let mut h = Helper::new();
+        let a = r"C:\Photos\01.png";
+        let b = r"C:\Photos\02.png";
+        assert_eq!(space(&mut h, a), vec![Action::Show(PathBuf::from(a))]);
+        // Viewer switched itself to sibling `b`.
+        assert_eq!(h.handle(Event::ViewerNavigated(PathBuf::from(b))), vec![]);
+        // Space on `b` now recognizes it as the shown file and closes; Space on `a` switches back.
+        assert_eq!(space(&mut h, b), vec![Action::Close]);
+        // When no live preview is active, a late ViewerNavigated does not resurrect `shown`.
+        assert_eq!(h.handle(Event::ViewerNavigated(PathBuf::from(a))), vec![]);
+        assert_eq!(space(&mut h, a), vec![Action::Show(PathBuf::from(a))]);
     }
 }

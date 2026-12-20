@@ -34,6 +34,146 @@ pub fn from_entries(entries: impl Iterator<Item = Entry> + Send + 'static, ctx: 
     listing::new(Whole(entries), Cost::Cheap, "folder", "此文件夹为空", ctx)
 }
 
+/// Maximum files scanned per on-demand subfolder size pass so giant trees never stall I/O.
+pub(crate) const DIR_SIZE_MAX_FILES: usize = 40_000;
+/// Maximum wall-clock budget per on-demand subfolder size pass.
+pub(crate) const DIR_SIZE_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Recursively sums file bytes for each direct child directory in `dirs` into `sizes`,
+/// skipping symlinks and Windows reparse points, stopping early once `stop` is set or the
+/// bounded file-count / wall-clock budget is reached. Returns `true` if capped early.
+pub(crate) fn compute_dir_sizes(
+    dirs: Vec<std::path::PathBuf>,
+    sizes: &std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>>,
+    stop: &std::sync::atomic::AtomicBool,
+    wake: fn(),
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    let mut files_seen = 0usize;
+    let mut capped = false;
+    let mut last_wake = Instant::now();
+    let direct = super::file_access::by_name();
+
+    for root in dirs {
+        if stop.load(Relaxed) {
+            return capped;
+        }
+        if files_seen >= DIR_SIZE_MAX_FILES || started.elapsed() >= DIR_SIZE_MAX_TIME {
+            capped = true;
+            break;
+        }
+        if direct {
+            let Ok(meta) = std::fs::symlink_metadata(&root) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x0400 != 0 {
+                    continue;
+                }
+            }
+        }
+        let mut subtotal = 0u64;
+        let mut stack = vec![root.clone()];
+        let mut hit_cap = false;
+
+        while let Some(dir) = stack.pop() {
+            if stop.load(Relaxed) {
+                return capped;
+            }
+            if files_seen >= DIR_SIZE_MAX_FILES || started.elapsed() >= DIR_SIZE_MAX_TIME {
+                hit_cap = true;
+                break;
+            }
+            if direct {
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                for entry in rd.flatten() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_dir() {
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::fs::MetadataExt;
+                            if std::fs::symlink_metadata(entry.path())
+                                .map_or(true, |m| m.file_attributes() & 0x0400 != 0)
+                            {
+                                continue;
+                            }
+                        }
+                        stack.push(entry.path());
+                    } else if ft.is_file() {
+                        files_seen += 1;
+                        if let Ok(meta) = entry.metadata() {
+                            subtotal = subtotal.saturating_add(meta.len());
+                        }
+                        if files_seen & 127 == 0 {
+                            if stop.load(Relaxed) {
+                                return capped;
+                            }
+                            if files_seen >= DIR_SIZE_MAX_FILES || started.elapsed() >= DIR_SIZE_MAX_TIME {
+                                hit_cap = true;
+                                break;
+                            }
+                            if last_wake.elapsed() >= Duration::from_millis(120) {
+                                sizes.lock().unwrap_or_else(|p| p.into_inner()).insert(root.clone(), subtotal);
+                                last_wake = Instant::now();
+                                wake();
+                            }
+                        }
+                    }
+                }
+            } else {
+                let Ok(entries) = super::file_access::list_folder(&dir) else { continue };
+                for e in entries {
+                    if e.is_dir {
+                        stack.push(dir.join(&e.name));
+                    } else {
+                        files_seen += 1;
+                        if let Some(n) = e.size {
+                            subtotal = subtotal.saturating_add(n);
+                        }
+                        if files_seen & 127 == 0 {
+                            if stop.load(Relaxed) {
+                                return capped;
+                            }
+                            if files_seen >= DIR_SIZE_MAX_FILES || started.elapsed() >= DIR_SIZE_MAX_TIME {
+                                hit_cap = true;
+                                break;
+                            }
+                            if last_wake.elapsed() >= Duration::from_millis(120) {
+                                sizes.lock().unwrap_or_else(|p| p.into_inner()).insert(root.clone(), subtotal);
+                                last_wake = Instant::now();
+                                wake();
+                            }
+                        }
+                    }
+                }
+            }
+            if hit_cap {
+                break;
+            }
+        }
+
+        sizes.lock().unwrap_or_else(|p| p.into_inner()).insert(root, subtotal);
+        if last_wake.elapsed() >= Duration::from_millis(80) {
+            last_wake = Instant::now();
+            wake();
+        }
+        if hit_cap {
+            capped = true;
+            break;
+        }
+    }
+    capped
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -229,5 +369,47 @@ mod tests {
         assert!(doc.go_back_to(0).is_some());
         assert!(!doc.in_subview());
         assert!(doc.go_back_to(0).is_none());
+    }
+
+    #[test]
+    fn on_demand_dir_size_calculation_populates_and_sorts_subfolder_sizes() {
+        struct ChromeGuard;
+        impl Drop for ChromeGuard {
+            fn drop(&mut self) {
+                documents::page_stack::set_show_label(true);
+            }
+        }
+
+        let dir = TempDir::new("dir-sizes");
+        let small = dir.0.join("small_dir");
+        let big = dir.0.join("big_dir").join("nested");
+        std::fs::create_dir_all(&small).unwrap();
+        std::fs::create_dir_all(&big).unwrap();
+        std::fs::write(small.join("a.bin"), vec![0u8; 2048]).unwrap();
+        std::fs::write(big.join("b.bin"), vec![0u8; 10_240]).unwrap();
+        std::fs::write(dir.0.join("root.txt"), b"hi").unwrap();
+
+        let _guard = ChromeGuard;
+        documents::page_stack::set_show_label(false);
+        let ctx = OpenContext { host: Host::INLINE, ..OpenContext::default() };
+        let vp = Viewport::new(800, 600);
+        let mut doc = documents::open(&dir.0, &ctx);
+
+        let (bx, by) = spot(&mut doc, &vp, "计算目录大小");
+        assert!(doc.clickable_at(&vp, &FixedMeasure, bx, by));
+        assert!(doc.click(&vp, &FixedMeasure, bx, by).is_some());
+
+        let f = doc.view(&vp, &FixedMeasure);
+        let t = f.texts();
+        assert!(t.contains(&"2.0 KB"), "{t:?}");
+        assert!(t.contains(&"10.0 KB"), "{t:?}");
+
+        let (sx, sy) = spot(&mut doc, &vp, "大小");
+        assert!(doc.click(&vp, &FixedMeasure, sx, sy).is_some());
+        let fs = doc.view(&vp, &FixedMeasure);
+        let ts = fs.texts();
+        let pos = |label: &str| ts.iter().position(|&s| s == label).unwrap_or_else(|| panic!("missing {label}: {ts:?}"));
+        assert!(pos("big_dir") < pos("small_dir"), "larger folder first: {ts:?}");
+        assert!(pos("small_dir") < pos("root.txt"), "folders remain above files: {ts:?}");
     }
 }

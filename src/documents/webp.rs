@@ -25,6 +25,10 @@ use super::{
 /// memory cap. WebP allows 16383 x 16383 (1 GB), which would end the Viewer instead.
 const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 
+/// Largest animated WebP canvas decoded (16 MP, matching GIF's animation safety cap while
+/// keeping static WebP at [`MAX_PIXELS`]).
+const MAX_ANIM_PIXELS: u64 = 16_000_000;
+
 /// Maximum animated WebP frames exposed for playback, matching GIF's cap.
 const MAX_ANIM_FRAMES: usize = 600;
 
@@ -44,8 +48,13 @@ struct WebpAnim {
     decoder: WebPDecoder<BufReader<crate::documents::file_access::Opened>>,
     frames: usize,
     current_frame: Option<usize>,
-    current_pixels: Option<Pixels>,
     current_delay: u32,
+    /// Persistent scratch buffer reused by `WebPDecoder::read_frame` (zero per-frame allocation).
+    raw_buf: Vec<u8>,
+    /// Persistent premultiplied BGRA buffer of the decoded frame (zero per-frame allocation).
+    pbgra_buf: Vec<u8>,
+    width: usize,
+    height: usize,
 }
 
 /// A WebP file, opened for decoding at any size.
@@ -64,14 +73,17 @@ impl Webp {
         let decoder = WebPDecoder::new(BufReader::new(crate::documents::file_access::open(path).map_err(|e| e.to_string())?)).map_err(unreadable)?;
         let (w, h) = decoder.dimensions();
         let size = Size { width: w as i32, height: h as i32 };
-        let anim = if decoder.is_animated() && decoder.num_frames() > 1 && (w as u64).saturating_mul(h as u64) <= MAX_PIXELS {
+        let anim = if decoder.is_animated() && decoder.num_frames() > 1 && (w as u64).saturating_mul(h as u64) <= MAX_ANIM_PIXELS {
             let frames = (decoder.num_frames() as usize).min(MAX_ANIM_FRAMES);
             Some(WebpAnim {
                 decoder,
                 frames,
                 current_frame: None,
-                current_pixels: None,
                 current_delay: 100,
+                raw_buf: Vec::new(),
+                pbgra_buf: Vec::new(),
+                width: 0,
+                height: 0,
             })
         } else {
             None
@@ -103,43 +115,49 @@ impl Source for Webp {
             return Ok((b, 100));
         };
         let target_idx = index % anim.frames;
-        if anim.current_frame != Some(target_idx) || anim.current_pixels.is_none() {
+        if anim.current_frame != Some(target_idx) || anim.pbgra_buf.is_empty() {
             if anim.current_frame.is_none() || anim.current_frame.is_some_and(|c| c > target_idx) {
                 anim.decoder.reset_animation();
                 anim.current_frame = None;
             }
             let start = anim.current_frame.map_or(0, |c| c + 1);
             let (w, h) = anim.decoder.dimensions();
-            if (w as u64).saturating_mul(h as u64) > MAX_PIXELS {
+            if (w as u64).saturating_mul(h as u64) > MAX_ANIM_PIXELS {
                 return Err(format!("This WebP picture is too large to preview ({w} x {h})"));
             }
             let has_alpha = anim.decoder.has_alpha();
             let used = anim.decoder.output_buffer_size().ok_or("This WebP picture is too large to preview")?;
-            let mut raw = vec![0u8; used];
+            if (used as u64) > MAX_ANIM_PIXELS.saturating_mul(4) {
+                return Err(format!("This WebP picture is too large to preview ({w} x {h})"));
+            }
+            if anim.raw_buf.len() != used {
+                anim.raw_buf.resize(used, 0);
+            }
             for f in start..=target_idx {
-                let delay_ms = match anim.decoder.read_frame(&mut raw) {
+                let delay_ms = match anim.decoder.read_frame(&mut anim.raw_buf) {
                     Ok(d) => d,
                     Err(image_webp::DecodingError::NoMoreFrames) => {
                         anim.decoder.reset_animation();
-                        anim.decoder.read_frame(&mut raw).map_err(unreadable)?
+                        anim.decoder.read_frame(&mut anim.raw_buf).map_err(unreadable)?
                     }
                     Err(e) => return Err(unreadable(e)),
                 };
                 if f == target_idx {
                     let delay = if delay_ms < 11 { 100 } else { delay_ms };
-                    anim.current_pixels = Some(Pixels::from_raw(w as usize, h as usize, has_alpha, &raw));
+                    fill_pbgra_from_raw(&mut anim.pbgra_buf, w as usize, h as usize, has_alpha, &anim.raw_buf);
+                    anim.width = w as usize;
+                    anim.height = h as usize;
                     anim.current_delay = delay;
                     anim.current_frame = Some(target_idx);
                 }
             }
         }
-        let pixels = anim.current_pixels.as_ref().expect("decoded above");
         let target = fit_within(self.size, max);
         let pbgra = if target == self.size {
-            pixels.pbgra.clone()
+            anim.pbgra_buf.clone()
         } else {
             let all = Rect::new(0, 0, target.width, target.height);
-            pixels.resample(target, all)
+            resample_pbgra(&anim.pbgra_buf, anim.width, anim.height, target, all)
         };
         let bmp = if alpha {
             Bitmap { alpha: true, width: target.width, height: target.height, bgrx: pbgra }
@@ -232,28 +250,6 @@ impl Pixels {
         Ok(Pixels { width, height, pbgra })
     }
 
-    fn from_raw(width: usize, height: usize, alpha: bool, raw: &[u8]) -> Self {
-        let mut pbgra = vec![0u8; width * height * 4];
-        if alpha {
-            for (dst, src) in pbgra.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
-                let a = src[3] as u32;
-                let (r, g, b) = (src[0] as u32, src[1] as u32, src[2] as u32);
-                dst[0] = ((b * a + 127) / 255) as u8;
-                dst[1] = ((g * a + 127) / 255) as u8;
-                dst[2] = ((r * a + 127) / 255) as u8;
-                dst[3] = src[3];
-            }
-        } else {
-            for (dst, src) in pbgra.chunks_exact_mut(4).zip(raw.chunks_exact(3)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 255;
-            }
-        }
-        Pixels { width, height, pbgra }
-    }
-
     fn size(&self) -> Size {
         Size { width: self.width as i32, height: self.height as i32 }
     }
@@ -268,47 +264,78 @@ impl Pixels {
     /// averages the source pixels each output pixel covers; enlarging blends the nearest two
     /// in each direction.
     fn resample(&self, full: Size, rect: Rect) -> Vec<u8> {
-        let (out_w, out_h) = (rect.w.max(0) as usize, rect.h.max(0) as usize);
-        let mut out = vec![0u8; out_w * out_h * 4];
-        if out_w == 0 || out_h == 0 || self.width == 0 || self.height == 0 {
-            return out;
-        }
-        let xs = weights(rect.x, out_w, full.width, self.width);
-        let ys = weights(rect.y, out_h, full.height, self.height);
-        // The source columns the output needs.
-        let x_lo = xs.iter().map(|w| w.0).min().unwrap_or(0);
-        let x_hi = xs.iter().map(|w| w.0 + w.1.len()).max().unwrap_or(0);
-        let mut row = vec![0f32; (x_hi - x_lo) * 4];
-        for (oy, (y0, wy)) in ys.iter().enumerate() {
-            // The source rows under this output row, blended into one.
-            row.fill(0.0);
-            for (k, &w) in wy.iter().enumerate() {
-                let line = &self.pbgra[(y0 + k) * self.width * 4..][x_lo * 4..x_hi * 4];
-                for (acc, &v) in row.iter_mut().zip(line) {
-                    *acc += v as f32 * w;
-                }
-            }
-            let dst = &mut out[oy * out_w * 4..(oy + 1) * out_w * 4];
-            for (px, (x0, wx)) in dst.chunks_exact_mut(4).zip(&xs) {
-                let mut sum = [0f32; 4];
-                for (k, &w) in wx.iter().enumerate() {
-                    let at = (x0 - x_lo + k) * 4;
-                    for c in 0..4 {
-                        sum[c] += row[at + c] * w;
-                    }
-                }
-                for c in 0..4 {
-                    px[c] = sum[c].round().clamp(0.0, 255.0) as u8;
-                }
-                // Premultiplied BGRA invariant for GDI AlphaBlend: channels must never exceed alpha.
-                let a = px[3];
-                for c in 0..3 {
-                    px[c] = px[c].min(a);
-                }
-            }
-        }
-        out
+        resample_pbgra(&self.pbgra, self.width, self.height, full, rect)
     }
+}
+
+/// Converts decoded RGB or RGBA bytes into premultiplied BGRA inside `pbgra_buf`, reusing its
+/// existing allocation whenever the frame dimensions stay unchanged.
+fn fill_pbgra_from_raw(pbgra_buf: &mut Vec<u8>, width: usize, height: usize, alpha: bool, raw: &[u8]) {
+    let needed = width * height * 4;
+    if pbgra_buf.len() != needed {
+        pbgra_buf.resize(needed, 0);
+    }
+    if alpha {
+        for (dst, src) in pbgra_buf.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+            let a = src[3] as u32;
+            let (r, g, b) = (src[0] as u32, src[1] as u32, src[2] as u32);
+            dst[0] = ((b * a + 127) / 255) as u8;
+            dst[1] = ((g * a + 127) / 255) as u8;
+            dst[2] = ((r * a + 127) / 255) as u8;
+            dst[3] = src[3];
+        }
+    } else {
+        for (dst, src) in pbgra_buf.chunks_exact_mut(4).zip(raw.chunks_exact(3)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+    }
+}
+
+/// Resamples `rect` of a `width` x `height` premultiplied BGRA buffer drawn at `full` size.
+fn resample_pbgra(pbgra: &[u8], width: usize, height: usize, full: Size, rect: Rect) -> Vec<u8> {
+    let (out_w, out_h) = (rect.w.max(0) as usize, rect.h.max(0) as usize);
+    let mut out = vec![0u8; out_w * out_h * 4];
+    if out_w == 0 || out_h == 0 || width == 0 || height == 0 {
+        return out;
+    }
+    let xs = weights(rect.x, out_w, full.width, width);
+    let ys = weights(rect.y, out_h, full.height, height);
+    // The source columns the output needs.
+    let x_lo = xs.iter().map(|w| w.0).min().unwrap_or(0);
+    let x_hi = xs.iter().map(|w| w.0 + w.1.len()).max().unwrap_or(0);
+    let mut row = vec![0f32; (x_hi - x_lo) * 4];
+    for (oy, (y0, wy)) in ys.iter().enumerate() {
+        // The source rows under this output row, blended into one.
+        row.fill(0.0);
+        for (k, &w) in wy.iter().enumerate() {
+            let line = &pbgra[(y0 + k) * width * 4..][x_lo * 4..x_hi * 4];
+            for (acc, &v) in row.iter_mut().zip(line) {
+                *acc += v as f32 * w;
+            }
+        }
+        let dst = &mut out[oy * out_w * 4..(oy + 1) * out_w * 4];
+        for (px, (x0, wx)) in dst.chunks_exact_mut(4).zip(&xs) {
+            let mut sum = [0f32; 4];
+            for (k, &w) in wx.iter().enumerate() {
+                let at = (x0 - x_lo + k) * 4;
+                for c in 0..4 {
+                    sum[c] += row[at + c] * w;
+                }
+            }
+            for c in 0..4 {
+                px[c] = sum[c].round().clamp(0.0, 255.0) as u8;
+            }
+            // Premultiplied BGRA invariant for GDI AlphaBlend: channels must never exceed alpha.
+            let a = px[3];
+            for c in 0..3 {
+                px[c] = px[c].min(a);
+            }
+        }
+    }
+    out
 }
 
 /// For output pixels `start..start + n` of a line `full` long, drawn from a source line
@@ -524,17 +551,28 @@ mod tests {
             assert_eq!(d0, 80);
             assert_eq!((f0.width, f0.height), (8, 8));
             assert_eq!(&f0.bgrx[0..3], &[0, 0, 255]);
+            let (raw_ptr0, pbgra_ptr0) = {
+                let anim = w.anim.as_ref().unwrap();
+                (anim.raw_buf.as_ptr(), anim.pbgra_buf.as_ptr())
+            };
 
             let (f1, d1) = w.anim_frame(1, Size { width: 100, height: 100 }, Color::WHITE, true).unwrap();
             assert_eq!(d1, 120);
             assert!(f1.alpha);
             assert_eq!(&f1.bgrx[0..4], &[0, 128, 0, 128]);
+            {
+                let anim = w.anim.as_ref().unwrap();
+                assert_eq!(anim.raw_buf.as_ptr(), raw_ptr0, "raw_buf must be reused without reallocating");
+                assert_eq!(anim.pbgra_buf.as_ptr(), pbgra_ptr0, "pbgra_buf must be reused without reallocating");
+            }
 
             // Rewind to frame 0 and downscale cleanly.
             let (f0_again, d0_again) = w.anim_frame(0, Size { width: 4, height: 4 }, Color::WHITE, false).unwrap();
             assert_eq!(d0_again, 80);
             assert_eq!((f0_again.width, f0_again.height), (4, 4));
         }
+
+        assert_eq!(MAX_ANIM_PIXELS, 16_000_000);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
