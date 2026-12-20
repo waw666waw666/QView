@@ -314,6 +314,8 @@ channel = "stable"
 scheme = "light-classic"
 # Accent colour: "ink", "slate", "pine", "clay".
 accent = "ink"
+# Active external theme extension ID from %APPDATA%\QView\extensions (empty = use built-in scheme).
+custom_theme = ""
 # Floating/docked toolbar placement: "top-left", "left-rail", "top-right", "bottom-center".
 toolbar_pos = "top-left"
 # Outline/TOC sidebar side: "left" or "right".
@@ -560,6 +562,11 @@ pub struct UiSettings {
     pub md_filter_ai: bool,
     pub docx_exact_mode: bool,
     pub media_space_pause: bool,
+    pub custom_theme: String,
+    /// Ephemeral in-memory custom theme handover spec populated by Helper for AppContainer Viewers.
+    pub runtime_theme_colors: Option<String>,
+    /// Ephemeral in-memory enabled plugin routes populated by Helper for AppContainer Viewers.
+    pub runtime_plugin_routes: Vec<crate::extensions::PluginRoute>,
     pub toolbar_outer: Vec<String>,
     pub toolbar_overflow: Vec<String>,
 }
@@ -596,6 +603,9 @@ impl Default for UiSettings {
             md_filter_ai: true,
             docx_exact_mode: true,
             media_space_pause: false,
+            custom_theme: String::new(),
+            runtime_theme_colors: None,
+            runtime_plugin_routes: Vec::new(),
             toolbar_outer: DEFAULT_TOOLBAR_OUTER.iter().map(|s| (*s).to_string()).collect(),
             toolbar_overflow: DEFAULT_TOOLBAR_OVERFLOW.iter().map(|s| (*s).to_string()).collect(),
         }
@@ -762,6 +772,7 @@ impl Settings {
             trusted_servers: self.trusted_servers.clone(),
             md_filter_ai: self.ui.md_filter_ai,
             docx_exact_mode: self.ui.docx_exact_mode,
+            plugin_routes: self.ui.runtime_plugin_routes.clone(),
             ..OpenContext::default()
         }
     }
@@ -795,6 +806,23 @@ impl Settings {
                 continue;
             };
             let (key, value) = (key.trim(), value.trim());
+            if section == "runtime" {
+                let unquoted = value.trim_matches('"');
+                match key {
+                    "theme_colors" => {
+                        if unquoted.is_empty() {
+                            s.ui.runtime_theme_colors = None;
+                        } else {
+                            s.ui.runtime_theme_colors = Some(unquoted.to_string());
+                        }
+                    }
+                    "plugin_routes" => {
+                        s.ui.runtime_plugin_routes = crate::extensions::decode_routes(unquoted);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if section == "window" && matches!(key, "x" | "y" | "width" | "height") {
                 match value.parse::<i32>() {
                     Ok(v) => match key {
@@ -1083,6 +1111,23 @@ const FIELDS: &[Field] = &[
             s.ui.accent = Accent::from_name(v.trim_matches('"'))
                 .ok_or_else(|| "should be \"ink\", \"slate\", \"pine\" or \"clay\"".to_string())?;
             Ok(())
+        },
+    },
+    Field {
+        section: "ui",
+        keys: Keys::One("custom_theme"),
+        write: |s, _| quoted(&s.ui.custom_theme),
+        read: |s, _, v| {
+            let clean = v.trim_matches('"').trim();
+            if clean.is_empty() {
+                s.ui.custom_theme.clear();
+                Ok(())
+            } else if crate::extensions::is_valid_ext_id(clean) {
+                s.ui.custom_theme = clean.to_string();
+                Ok(())
+            } else {
+                Err("should be an empty string or valid extension id".to_string())
+            }
         },
     },
     Field {
@@ -1689,6 +1734,88 @@ pub fn load_text(user: &str, admin: Option<&str>) -> Loaded {
     with_admin(Settings::parse(user), admin)
 }
 
+/// Removes any pre-existing `[runtime]` section (and its key-value lines up to the next
+/// section header) so user-edited `settings.toml` files can never inject or retain runtime
+/// extension handover fields.
+fn strip_runtime_section(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut out = String::with_capacity(text.len());
+    let mut in_runtime = false;
+    for raw in text.lines() {
+        let line = strip_comment(raw).trim();
+        if let Some(name) = header(line) {
+            in_runtime = name.eq_ignore_ascii_case("runtime");
+            if in_runtime {
+                continue;
+            }
+        } else if line.starts_with('[') {
+            in_runtime = false;
+        }
+        if !in_runtime {
+            out.push_str(raw);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Strips any rogue `[runtime]` block from `base` and appends a clean ephemeral `[runtime]`
+/// section containing resolved custom theme hex tokens and active plugin extension routes
+/// (emitting empty strings when none are active), so sandboxed AppContainer Viewers receive
+/// authoritative runtime state without needing read access to `%APPDATA%\QView\extensions`.
+pub fn enrich_handover_text(base: &str, custom_theme_id: &str, ext_root: Option<&Path>) -> String {
+    let cleaned = strip_runtime_section(base);
+    let (theme_spec, routes) = match ext_root {
+        Some(root) => (
+            crate::extensions::active_custom_theme_spec(root, custom_theme_id),
+            crate::extensions::active_plugin_routes(root),
+        ),
+        None => (None, Vec::new()),
+    };
+    let mut out = String::with_capacity(cleaned.len() + 256);
+    out.push_str(&cleaned);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("\n[runtime]\n");
+    out.push_str(&format!("theme_colors = \"{}\"\n", theme_spec.as_deref().unwrap_or("")));
+    out.push_str(&format!("plugin_routes = \"{}\"\n", crate::extensions::encode_routes(&routes)));
+    out
+}
+
+/// Authoritatively overwrites in-memory `runtime_theme_colors` and `runtime_plugin_routes`
+/// directly from `ext_root`, ignoring any rogue `[runtime]` block in a user's `settings.toml`
+/// (used by non-AppContainer standalone Viewers and Settings windows).
+pub fn hydrate_runtime_extensions(settings: &mut Settings, ext_root: Option<&Path>) {
+    match ext_root {
+        Some(root) => {
+            settings.ui.runtime_theme_colors = if settings.ui.custom_theme.is_empty() {
+                None
+            } else {
+                crate::extensions::active_custom_theme_spec(root, &settings.ui.custom_theme)
+            };
+            settings.ui.runtime_plugin_routes = crate::extensions::active_plugin_routes(root);
+        }
+        None => {
+            settings.ui.runtime_theme_colors = None;
+            settings.ui.runtime_plugin_routes.clear();
+        }
+    }
+}
+
+/// Applies `settings`'s active built-in scheme/accent or custom theme colors to this thread's theme state.
+pub fn apply_ui_theme(ui: &UiSettings) {
+    crate::documents::theme::set_scheme(ui.scheme);
+    crate::documents::theme::set_accent(ui.accent);
+    if let Some(ref spec) = ui.runtime_theme_colors {
+        if let Some(custom) = crate::extensions::CustomThemeColors::decode_handover(spec) {
+            crate::documents::theme::set_custom_ui(Some(custom.to_ui_colors()));
+            return;
+        }
+    }
+    crate::documents::theme::set_custom_ui(None);
+}
+
 fn with_admin(mut loaded: Loaded, admin: Option<&str>) -> Loaded {
     if let Some(text) = admin {
         loaded.locked = merge_admin(&mut loaded.settings, &text);
@@ -1845,6 +1972,7 @@ pub fn ui_edits(ui: &UiSettings) -> Vec<Edit> {
         Edit::Set { section: "ui", key: "md_filter_ai", value: ui.md_filter_ai.to_string() },
         Edit::Set { section: "ui", key: "docx_exact_mode", value: ui.docx_exact_mode.to_string() },
         Edit::Set { section: "ui", key: "media_space_pause", value: ui.media_space_pause.to_string() },
+        Edit::Set { section: "ui", key: "custom_theme", value: quoted(&ui.custom_theme) },
         Edit::Set { section: "ui", key: "toolbar_outer", value: write_list(&ui.toolbar_outer) },
         Edit::Set { section: "ui", key: "toolbar_overflow", value: write_list(&ui.toolbar_overflow) },
     ]
@@ -2184,6 +2312,7 @@ mod ui_tests {
             media_space_pause: true,
             toolbar_outer: vec!["toc".into(), "open".into()],
             toolbar_overflow: vec!["pin".into(), "theme".into()],
+            ..UiSettings::default()
         };
         let out = apply_edits(DEFAULT_FILE, &ui_edits(&draft));
         let back = Settings::parse(&out);

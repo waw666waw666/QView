@@ -87,6 +87,7 @@ pub static WINDOWS: Platform = Platform {
     copy_out: super::copy_out::start,
     on_network: |p| super::on_network(p.as_os_str()),
     request_word_pdf,
+    request_plugin_convert: request_plugin_convert_impl,
     open_url,
     trigger_action,
 };
@@ -157,6 +158,9 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// Queued Word exact-print-page PDF request emitted during initial `ShownFile::open`
 /// before `CreateWindowExW` creates the Preview HWND; flushed in [`set_wake_window`].
 static PENDING_WORD_PDF: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Queued converter-plugin request emitted during initial `ShownFile::open` before
+/// `CreateWindowExW` creates the Preview HWND; flushed in [`set_wake_window`].
+static PENDING_PLUGIN_CONVERT: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
 
 /// The window that [`wake`] repaints (one Preview per Viewer process).
 pub fn set_wake_window(hwnd: HWND) {
@@ -165,6 +169,22 @@ pub fn set_wake_window(hwnd: HWND) {
         let pending = PENDING_WORD_PDF.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(path) = pending {
             let _ = super::decoder_broker::request_word_pdf(hwnd, &path);
+        }
+        let pending_plugin = PENDING_PLUGIN_CONVERT.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((plugin_id, path)) = pending_plugin {
+            if !super::decoder_broker::request_plugin_convert(hwnd, &plugin_id, &path) {
+                let err = qlite::handover::plugin_convert_ready(
+                    0,
+                    "",
+                    "插件转换服务繁忙或不可用，请稍后重试",
+                    &path,
+                );
+                let _ = super::instance::send(
+                    hwnd,
+                    qlite::handover::PLUGIN_CONVERT_READY,
+                    Some(Path::new(&err)),
+                );
+            }
         }
     }
 }
@@ -217,5 +237,21 @@ fn request_word_pdf(path: &Path) -> bool {
         return false;
     }
     *PENDING_WORD_PDF.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
+    true
+}
+
+fn request_plugin_convert_impl(plugin_id: &str, path: &Path) -> bool {
+    let hwnd = wake_window();
+    if !hwnd.0.is_null() {
+        *PENDING_PLUGIN_CONVERT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return super::decoder_broker::request_plugin_convert(hwnd, plugin_id, path);
+    }
+    // Cold launch: ShownFile::open runs before CreateWindowExW creates the Viewer HWND.
+    // Queue the request when the Helper's decoder broker is available and flush in set_wake_window.
+    if super::decoder_broker::window().is_none() {
+        return false;
+    }
+    *PENDING_PLUGIN_CONVERT.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((plugin_id.to_string(), path.to_path_buf()));
     true
 }

@@ -529,8 +529,11 @@ pub fn parse_viewer_path_request(data: &str) -> Option<ViewerPathRequest> {
     Some(ViewerPathRequest { pid, hwnd, anchor, path })
 }
 
-/// Viewer -> Helper: launch the QView settings window (no payload).
+/// Viewer -> Helper: launch the QView settings window (optional UTF-16 tab name payload, e.g. `"extensions"`).
 pub const OPEN_SETTINGS: usize = 0x7176_6f73; // "qvos"
+
+/// Helper -> existing Settings window: switch the open settings window to a named tab.
+pub const SWITCH_SETTINGS_TAB: usize = 0x7176_7374; // "qvst"
 
 /// Viewer -> Helper: navigate to previous (`dir = -1`) or next (`dir = 1`) sibling file in the
 /// same folder as the Viewer's currently shown file. Payload is [`sibling_request`]:
@@ -605,6 +608,158 @@ pub const QUERY_DEFAULT_APP: usize = 0x7176_616e; // "qvan"
 /// Helper -> Viewer: reply to [`QUERY_DEFAULT_APP`].
 /// Payload is [`default_app_reply`]: `ext|app_name`.
 pub const DEFAULT_APP_REPLY: usize = 0x7176_6172; // "qvar"
+
+/// Viewer -> Helper: install the `.qview-ext` / `.qview-theme` file currently previewed by the Viewer.
+/// Payload is [`install_ext_request`]: `pid|hwnd|anchor_hex|sha256|path`.
+pub const INSTALL_EXTENSION: usize = 0x7176_6965; // "qvie"
+
+/// What an [`INSTALL_EXTENSION`] message asks the Helper to install (with pinned SHA-256).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallExtRequest {
+    pub pid: u32,
+    pub hwnd: isize,
+    pub anchor: isize,
+    /// 64 lowercase ASCII hex digits of the package bytes inspected by the Viewer.
+    pub sha256: String,
+    pub path: PathBuf,
+}
+
+/// Encodes an [`INSTALL_EXTENSION`] payload: `pid|hwnd|anchor_hex|sha256|path`.
+pub fn install_ext_request(pid: u32, hwnd: isize, anchor: isize, sha256: &str, path: &Path) -> String {
+    format!("{pid}|{hwnd}|{anchor:x}|{}|{}", sha256.trim().to_ascii_lowercase(), path.to_string_lossy())
+}
+
+/// Parses an [`INSTALL_EXTENSION`] payload, validating handles, 64-hex SHA-256, and preview path.
+pub fn parse_install_ext_request(data: &str) -> Option<InstallExtRequest> {
+    let mut parts = data.splitn(5, '|');
+    let pid: u32 = parts.next()?.parse().ok().filter(|&p| p != 0)?;
+    let hwnd: isize = parts.next()?.parse().ok().filter(|&h| h != 0)?;
+    let anchor_str = parts.next()?;
+    let anchor_hex = anchor_str
+        .strip_prefix("0x")
+        .or_else(|| anchor_str.strip_prefix("0X"))
+        .unwrap_or(anchor_str);
+    if anchor_hex.is_empty() || !anchor_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let anchor = isize::from_str_radix(anchor_hex, 16).ok()?;
+    if anchor < 0 || anchor % 4 != 0 {
+        return None;
+    }
+    let sha = parts.next()?.trim().to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let path = crate::helper::intake::preview_path(parts.next()?)?;
+    Some(InstallExtRequest { pid, hwnd, anchor, sha256: sha, path })
+}
+
+/// Helper -> Viewer: result of [`INSTALL_EXTENSION`].
+/// Payload is [`install_extension_done`]: `ok|message` or `err|message`.
+pub const INSTALL_EXTENSION_DONE: usize = 0x7176_6964; // "qvid"
+
+/// Viewer -> DecoderBroker: run a trusted installed format-converter plugin on the previewed file.
+/// Payload is [`plugin_convert_request`]: `pid|hwnd|anchor|plugin_id|path`.
+pub const PLUGIN_CONVERT_REQUEST: usize = 0x7176_7072; // "qvpr"
+
+/// DecoderBroker -> Viewer: result of [`PLUGIN_CONVERT_REQUEST`].
+/// Payload is [`plugin_convert_ready`]: `handle|output_kind|status|path`.
+pub const PLUGIN_CONVERT_READY: usize = 0x7176_7079; // "qvpy"
+
+/// What a [`PLUGIN_CONVERT_REQUEST`] asks the DecoderBroker to execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginConvertRequest {
+    pub pid: u32,
+    pub hwnd: isize,
+    pub anchor: isize,
+    pub plugin_id: String,
+    pub path: PathBuf,
+}
+
+/// Encodes a [`PLUGIN_CONVERT_REQUEST`] payload: `pid|hwnd|anchor|plugin_id|path`.
+pub fn plugin_convert_request(pid: u32, hwnd: isize, anchor: isize, plugin_id: &str, path: &Path) -> String {
+    format!("{pid}|{hwnd}|{anchor}|{plugin_id}|{}", path.to_string_lossy())
+}
+
+/// Parses a [`PLUGIN_CONVERT_REQUEST`] payload, validating handles, extension id, and preview path.
+pub fn parse_plugin_convert_request(data: &str) -> Option<PluginConvertRequest> {
+    let mut parts = data.splitn(5, '|');
+    let pid: u32 = parts.next()?.parse().ok().filter(|&p| p != 0)?;
+    let hwnd: isize = parts.next()?.parse().ok().filter(|&h| h != 0)?;
+    let anchor: isize = parts.next()?.parse().ok().filter(|&a| a >= 0 && a % 4 == 0)?;
+    let plugin_id = parts.next()?.trim();
+    if !crate::extensions::is_valid_ext_id(plugin_id) {
+        return None;
+    }
+    let path = crate::helper::intake::preview_path(parts.next()?)?;
+    Some(PluginConvertRequest { pid, hwnd, anchor, plugin_id: plugin_id.to_string(), path })
+}
+
+/// What a [`PLUGIN_CONVERT_READY`] message delivers from the DecoderBroker back to the Viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginConvertReady {
+    /// Duplicated read-only converted output handle in the Viewer process, or `0` on failure.
+    pub handle: isize,
+    /// Native output kind (`"markdown"`, `"html"`, `"text"`, `"image"`, `"pdf"`), empty on failure.
+    pub output_kind: String,
+    /// `"ok"` when `handle != 0`, otherwise an error description.
+    pub status: String,
+    /// Original source file path to prevent stale swaps after switching files.
+    pub path: PathBuf,
+}
+
+/// Encodes a [`PLUGIN_CONVERT_READY`] payload: `handle|output_kind|status|path`.
+pub fn plugin_convert_ready(handle: isize, output_kind: &str, status: &str, path: &Path) -> String {
+    let clean_status: String = status
+        .chars()
+        .map(|c| if c == '|' || c == '\r' || c == '\n' { ' ' } else { c })
+        .take(500)
+        .collect();
+    let clean_kind = output_kind.trim().to_ascii_lowercase();
+    format!("{handle}|{clean_kind}|{}|{}", clean_status.trim(), path.to_string_lossy())
+}
+
+/// Parses a [`PLUGIN_CONVERT_READY`] payload.
+pub fn parse_plugin_convert_ready(data: &str) -> Option<PluginConvertReady> {
+    let mut parts = data.splitn(4, '|');
+    let handle: isize = parts.next()?.parse().ok()?;
+    let output_kind = parts.next()?.trim().to_ascii_lowercase();
+    let status = parts.next()?.trim();
+    let path = crate::helper::intake::preview_path(parts.next()?)?;
+    if handle == 0 {
+        if status.is_empty() {
+            return None;
+        }
+    } else if handle < 0
+        || handle % 4 != 0
+        || status != "ok"
+        || crate::extensions::PluginOutputKind::from_str(&output_kind).is_none()
+    {
+        return None;
+    }
+    Some(PluginConvertReady { handle, output_kind, status: status.chars().take(500).collect(), path })
+}
+
+/// Encodes an [`INSTALL_EXTENSION_DONE`] payload: `ok|msg` or `err|msg`.
+pub fn install_extension_done(ok: bool, msg: &str) -> String {
+    let clean: String = msg
+        .chars()
+        .map(|c| if c == '|' || c == '\r' || c == '\n' { ' ' } else { c })
+        .take(300)
+        .collect();
+    format!("{}|{}", if ok { "ok" } else { "err" }, clean.trim())
+}
+
+/// Parses an [`INSTALL_EXTENSION_DONE`] payload.
+pub fn parse_install_extension_done(data: &str) -> Option<(bool, String)> {
+    let (tag, msg) = data.split_once('|')?;
+    let ok = match tag {
+        "ok" => true,
+        "err" => false,
+        _ => return None,
+    };
+    Some((ok, msg.trim().chars().take(300).collect()))
+}
 
 /// What a [`WORD_PDF_REQUEST`] message asks for: the Viewer's process id, its window handle
 /// (to receive [`WORD_PDF_READY`]), the anchor handle value in the Viewer (`0` when unsandboxed),

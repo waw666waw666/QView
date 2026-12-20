@@ -1,13 +1,16 @@
 ﻿param(
     [ValidateSet("check", "test", "release", "deploy", "register-open-with")]
     [string]$Mode = "check",
-    [string]$DeployDir = "D:\Softwares\QView",
+    [string]$DeployDir = "",
     [string]$PdfiumPath = ""
 )
 
 $ErrorActionPreference = "Stop"
 
 $repoRoot = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+if (-not $DeployDir) {
+    $DeployDir = if ($env:QVIEW_DEPLOY_DIR) { $env:QVIEW_DEPLOY_DIR } else { Join-Path $repoRoot "dist\QView" }
+}
 
 # Auto-detect Windows SDK x64 bin for rc.exe
 $sdkRoot = "C:\Program Files (x86)\Windows Kits\10\bin"
@@ -157,10 +160,15 @@ try {
                     Copy-Item $PdfiumPath $pdfiumDst -Force
                 }
             } else {
-                $candidates = @(
+                $candidates = @()
+                if ($env:QVIEW_PDFIUM_DLL) {
+                    $candidates += $env:QVIEW_PDFIUM_DLL
+                }
+                $candidates += @(
+                    (Join-Path $repoRoot "third_party\pdfium\pdfium.dll"),
                     (Join-Path $repoRoot "pdfium.dll"),
                     $pdfiumDst,
-                    "D:\Softwares\qlite\pdfium.dll"
+                    (Join-Path $repoRoot "dist\pdfium.dll")
                 )
                 $pdfiumSrc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
                 if ($pdfiumSrc -and ([System.IO.Path]::GetFullPath($pdfiumSrc) -ine [System.IO.Path]::GetFullPath($pdfiumDst))) {

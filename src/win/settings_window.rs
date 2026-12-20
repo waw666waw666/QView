@@ -9,7 +9,9 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
-    path::PathBuf,
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -18,10 +20,12 @@ use qlite::{
     documents::{
         theme::{Accent, Choice, Scheme, UiColors},
         ui_icons::{self, rounded_box, UiIcon},
-        Align, Bitmap, Color, Dash, Family, Frame, Item, Measure, Pen, Rect, Seg, Size, Steps, TextStyle, Vector,
+        Align, Bitmap, Brush, Color, Dash, Family, Frame, Item, Measure, Pen, Rect, Seg, Size, Steps, TextStyle,
+        Vector,
     },
+    extensions::{self, CustomThemeColors, ExtKind, InstalledExt, PackageInspection, StoreItem},
     file_managers::FileManager,
-    handover::RELOAD_SETTINGS,
+    handover::{RELOAD_SETTINGS, SWITCH_SETTINGS_TAB},
     helper::Modifiers,
     host_frame::mix,
     hotkey::{self, Hotkey},
@@ -56,14 +60,15 @@ use windows::{
                 VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
                 VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB,
             },
+            Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::*,
         },
     },
 };
 
 use super::{
-    cursor, instance,
-    paint::{paint_on_canvas, Canvas, Gdi},
+    cursor, ext_store, instance,
+    paint::{paint_composite, paint_on_canvas, Canvas, Gdi},
     theme, tray,
 };
 
@@ -88,6 +93,16 @@ const CARET_BLINK_MS: u32 = 530;
 const FLIP_DURATION: Duration = Duration::from_millis(190);
 const TOAST_DURATION: Duration = Duration::from_millis(2200);
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_EXT_CATALOG_READY: u32 = WM_APP + 21;
+const WM_EXT_INSTALL_DONE: u32 = WM_APP + 22;
+
+const EXT_CAP_H: f32 = 10.0;
+const EXT_CARD_W: f32 = 362.0;
+const EXT_CARD_H: f32 = 104.0;
+const EXT_COL_GAP: f32 = 12.0;
+const EXT_ROW_GAP: f32 = 10.0;
+const EXT_PAD_X: f32 = 14.0;
+const EXT_PAD_Y: f32 = 2.0;
 
 /// Turns on Common Controls 6 for this process (shared with `admin_window`).
 pub(super) unsafe fn common_controls(hinst: HINSTANCE) {
@@ -277,6 +292,97 @@ enum Tab {
     Appearance,
     Preview,
     HotkeysAndFormats,
+    Extensions,
+}
+
+impl Tab {
+    fn from_arg(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "layout" => Some(Tab::Layout),
+            "appearance" => Some(Tab::Appearance),
+            "preview" => Some(Tab::Preview),
+            "hotkeys" | "formats" | "hotkeys_and_formats" | "hotkeys-and-formats" => {
+                Some(Tab::HotkeysAndFormats)
+            }
+            "extensions" | "ext" | "store" => Some(Tab::Extensions),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtSubTab {
+    Installed,
+    Discover,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtFilter {
+    All,
+    Theme,
+    Plugin,
+}
+
+impl ExtFilter {
+    fn matches(self, kind: ExtKind) -> bool {
+        match self {
+            ExtFilter::All => true,
+            ExtFilter::Theme => kind.has_theme(),
+            ExtFilter::Plugin => kind.has_plugin(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum StoreState {
+    Idle,
+    Loading,
+    Loaded(Vec<StoreItem>),
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+enum TrustSource {
+    Local(PathBuf),
+    Store(StoreItem),
+}
+
+#[derive(Clone, Debug)]
+struct PendingTrust {
+    name: String,
+    version: String,
+    extensions: Vec<String>,
+    entry: String,
+    sha256: String,
+    source: TrustSource,
+}
+
+impl PendingTrust {
+    fn from_local(path: PathBuf, info: PackageInspection) -> Self {
+        let (extensions, entry) = match info.manifest.plugin {
+            Some(ref p) => (p.extensions.clone(), p.entry.clone()),
+            None => (Vec::new(), "manifest.toml".to_string()),
+        };
+        PendingTrust {
+            name: info.manifest.name,
+            version: info.manifest.version,
+            extensions,
+            entry,
+            sha256: info.sha256_hex,
+            source: TrustSource::Local(path),
+        }
+    }
+
+    fn from_store(item: StoreItem) -> Self {
+        PendingTrust {
+            name: item.name.clone(),
+            version: item.version.clone(),
+            extensions: item.extensions.clone(),
+            entry: "压缩包内 manifest.toml 声明入口（安装时强制校验 SHA-256）".to_string(),
+            sha256: item.sha256.clone(),
+            source: TrustSource::Store(item),
+        }
+    }
 }
 
 const MOD_NONE: Modifiers = Modifiers {
@@ -408,6 +514,7 @@ fn ui_is_dirty(draft: &UiSettings, committed: &UiSettings, locked: &[(&str, &str
         || (!key_locked(locked, "ui", "docx_exact_mode") && draft.docx_exact_mode != committed.docx_exact_mode)
         || (!key_locked(locked, "ui", "media_space_pause")
             && draft.media_space_pause != committed.media_space_pause)
+        || (!key_locked(locked, "ui", "custom_theme") && draft.custom_theme != committed.custom_theme)
         || (!key_locked(locked, "ui", "toolbar_outer") && draft.toolbar_outer != committed.toolbar_outer)
         || (!key_locked(locked, "ui", "toolbar_overflow")
             && draft.toolbar_overflow != committed.toolbar_overflow)
@@ -503,6 +610,7 @@ enum HoverTarget {
     Close,
     NavTab(Tab),
     ResetDefaults,
+    NavAbout,
     Discard,
     Save,
     ToggleLabels,
@@ -513,6 +621,7 @@ enum HoverTarget {
     Button(Zone, &'static str),
     SchemeCard(Scheme),
     AccentChip(Accent),
+    ExportTheme,
     WinSizeSeg(WinSize),
     WidthSlider,
     WidthDec,
@@ -532,9 +641,27 @@ enum HoverTarget {
     MediaSpacePause,
     EnableAllTypes,
     TypeGroup(usize),
+    ExtSubTab(ExtSubTab),
+    ExtFilter(ExtFilter),
+    ExtImportLocal,
+    ExtOpenFolder,
+    ExtRefreshStore,
+    ExtTrustApprove,
+    ExtTrustCancel,
+    ExtEmptyDiscover,
+    ExtEmptyImport,
+    ExtFilterShowAll,
+    ExtStoreRetry,
+    ExtScrollbar,
+    ExtCardPrimary(usize),
+    ExtCardToggle(usize),
+    ExtCardUninstall(usize),
     ModalCancel,
     ModalDiscard,
     ModalSaveClose,
+    AboutLicense,
+    AboutNotices,
+    AboutClose,
 }
 
 /// Deferred disk write + IPC payload extracted while `APP` is borrowed, then executed strictly
@@ -553,7 +680,27 @@ enum WinAction {
     Capture,
     Save(PendingSave),
     OpenConfig(PathBuf),
+    OpenBundledDoc {
+        candidates: &'static [&'static str],
+        label: &'static str,
+    },
     OpenStartupSettings,
+    ExportTheme {
+        default_name: String,
+        id: String,
+        name: String,
+        ui: UiColors,
+    },
+    PickLocalExtension,
+    OpenExtensionsDir(PathBuf),
+    FetchStoreCatalog,
+    StartStoreInstall(StoreItem),
+    PersistExtensionChange {
+        path: Option<PathBuf>,
+        edits: Vec<Edit>,
+        committed_custom_theme: Option<String>,
+        reload_helper: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -580,6 +727,9 @@ enum DragState {
     },
     WidthSlider,
     HeightSlider,
+    ExtScrollbar {
+        grab_offset_y: f32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -701,7 +851,17 @@ struct Customizer {
     toast: Option<Toast>,
     word_cache: WordCacheStats,
     office: OfficeAvailability,
+    ext_root: Option<PathBuf>,
+    installed_exts: Vec<InstalledExt>,
+    ext_subtab: ExtSubTab,
+    ext_filter: ExtFilter,
+    ext_scroll_y: f32,
+    store_state: StoreState,
+    installing_ids: Vec<String>,
+    pending_trust: Option<PendingTrust>,
+    drag_hover: bool,
     confirm_close: bool,
+    show_about: bool,
     editing: Option<(EditingField, String)>,
     editing_select_all: bool,
     caret_visible: bool,
@@ -719,7 +879,22 @@ thread_local! {
 }
 
 impl Customizer {
+    fn active_custom_theme_ext(&self) -> Option<&InstalledExt> {
+        let id = self.draft.ui.custom_theme.trim();
+        if id.is_empty() {
+            return None;
+        }
+        self.installed_exts
+            .iter()
+            .find(|e| e.manifest.id == id && e.manifest.theme.is_some())
+    }
+
     fn ui_colors(&self) -> UiColors {
+        if let Some(ext) = self.active_custom_theme_ext() {
+            if let Some(colors) = ext.manifest.theme {
+                return colors.to_ui_colors();
+            }
+        }
         UiColors::for_scheme(self.draft.ui.scheme, self.draft.ui.accent)
     }
 
@@ -905,7 +1080,7 @@ impl Customizer {
     }
 
     fn on_char(&mut self, ch: char) {
-        if self.confirm_close || !ch.is_ascii_digit() {
+        if self.confirm_close || self.show_about || !ch.is_ascii_digit() {
             return;
         }
         let changed = if let Some((_, buf)) = &mut self.editing {
@@ -972,11 +1147,29 @@ impl Customizer {
                 self.invalidate();
                 return (false, WinAction::None);
             }
+            if self.show_about {
+                self.show_about = false;
+                self.hover = None;
+                self.invalidate();
+                return (false, WinAction::None);
+            }
+            if self.tab == Tab::Extensions && self.pending_trust.take().is_some() {
+                self.clamp_ext_scroll();
+                self.hover = None;
+                self.invalidate();
+                return (false, WinAction::None);
+            }
             return (false, self.request_close());
         }
         if vk == VK_RETURN.0 {
             if self.confirm_close {
                 return (false, self.prepare_save(true));
+            }
+            if self.show_about {
+                self.show_about = false;
+                self.hover = None;
+                self.invalidate();
+                return (false, WinAction::None);
             }
             if self.editing.is_some() {
                 self.commit_editing();
@@ -984,7 +1177,7 @@ impl Customizer {
             }
             return (false, WinAction::None);
         }
-        if vk == VK_BACK.0 && !self.confirm_close {
+        if vk == VK_BACK.0 && !self.confirm_close && !self.show_about {
             let had_edit = if let Some((_, buf)) = &mut self.editing {
                 if self.editing_select_all {
                     buf.clear();
@@ -1002,7 +1195,7 @@ impl Customizer {
             }
             return (false, WinAction::None);
         }
-        if vk == VK_TAB.0 && !self.confirm_close {
+        if vk == VK_TAB.0 && !self.confirm_close && !self.show_about {
             if let Some(field) = self.editing.as_ref().map(|(f, _)| *f) {
                 let next = match field {
                     EditingField::Width => EditingField::Height,
@@ -1019,6 +1212,7 @@ impl Customizer {
     fn request_close(&mut self) -> WinAction {
         self.commit_editing();
         self.cancel_hotkey_capture();
+        self.show_about = false;
         if self.is_dirty() {
             self.confirm_close = true;
             self.hover = None;
@@ -1027,6 +1221,23 @@ impl Customizer {
         } else {
             WinAction::Close
         }
+    }
+
+    fn switch_to_tab(&mut self, target: Tab) -> bool {
+        self.commit_editing();
+        self.cancel_hotkey_capture();
+        self.hotkey_error = None;
+        self.show_about = false;
+        self.confirm_close = false;
+        self.hover = None;
+        self.tab = target;
+        match target {
+            Tab::Preview => self.word_cache = scan_word_cache(),
+            Tab::Extensions => self.refresh_installed_exts(),
+            _ => {}
+        }
+        self.invalidate();
+        true
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -1137,10 +1348,13 @@ impl Customizer {
             return;
         }
         self.draft.ui.scheme = scheme;
+        if !self.is_locked("ui", "custom_theme") {
+            self.draft.ui.custom_theme.clear();
+        }
         if !self.is_locked("view", "theme") {
             self.draft.theme = if scheme.is_dark() { Choice::Dark } else { Choice::Light };
         }
-        theme::title_bar(self.hwnd, scheme.is_dark());
+        theme::title_bar(self.hwnd, self.ui_colors().dark);
         self.invalidate();
     }
 
@@ -1225,6 +1439,9 @@ impl Customizer {
         if !self.is_locked("ui", "media_space_pause") {
             self.draft.ui.media_space_pause = def_ui.media_space_pause;
         }
+        if !self.is_locked("ui", "custom_theme") {
+            self.draft.ui.custom_theme.clear();
+        }
         if !self.is_locked("ui", "toolbar_outer") && !self.is_locked("ui", "toolbar_overflow") {
             self.draft.ui.toolbar_outer = def_ui.toolbar_outer;
             self.draft.ui.toolbar_overflow = def_ui.toolbar_overflow;
@@ -1253,7 +1470,7 @@ impl Customizer {
                 self.draft.apps.set(fm, false);
             }
         }
-        theme::title_bar(self.hwnd, self.draft.ui.scheme.is_dark());
+        theme::title_bar(self.hwnd, self.ui_colors().dark);
         self.relayout(true);
         self.show_toast("已恢复推荐默认配置（点击右下角「保存并生效」后应用）");
         self.invalidate();
@@ -1300,6 +1517,18 @@ impl Customizer {
                 section: "ui",
                 key: "media_space_pause",
                 value: self.draft.ui.media_space_pause.to_string(),
+            });
+        }
+        if !self.is_locked("ui", "custom_theme")
+            && self.draft.ui.custom_theme != self.committed.ui.custom_theme
+            && !edits
+                .iter()
+                .any(|e| matches!(e, Edit::Set { section: "ui", key: "custom_theme", .. }))
+        {
+            edits.push(Edit::Set {
+                section: "ui",
+                key: "custom_theme",
+                value: format!("\"{}\"", self.draft.ui.custom_theme),
             });
         }
         if !self.is_locked("view", "theme") && (scheme_changed || self.draft.theme != self.committed.theme) {
@@ -1366,6 +1595,575 @@ impl Customizer {
         self.confirm_close = false;
         WinAction::Close
     }
+
+    // -----------------------------------------------------------------------------------------
+    // Extensions Center (Tab 5) Helpers & Actions
+
+    fn refresh_installed_exts(&mut self) {
+        self.installed_exts = self
+            .ext_root
+            .as_deref()
+            .map(extensions::list_installed)
+            .unwrap_or_default();
+        self.clamp_ext_scroll();
+    }
+
+    fn ext_container_rect(&self) -> RectF {
+        tab5_container_rect(self.pending_trust.is_some())
+    }
+
+    fn ext_list_clip_rect(&self) -> RectF {
+        let c = self.ext_container_rect();
+        RectF::new(c.x, c.y + EXT_CAP_H, c.w, (c.h - EXT_CAP_H * 2.0).max(1.0))
+    }
+
+    fn filtered_installed_indices(&self) -> Vec<usize> {
+        self.installed_exts
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| self.ext_filter.matches(e.manifest.kind))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn filtered_store_indices(&self) -> Vec<usize> {
+        match &self.store_state {
+            StoreState::Loaded(items) => items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| self.ext_filter.matches(it.kind))
+                .map(|(i, _)| i)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn ext_visible_count(&self) -> usize {
+        match self.ext_subtab {
+            ExtSubTab::Installed => self.filtered_installed_indices().len(),
+            ExtSubTab::Discover => self.filtered_store_indices().len(),
+        }
+    }
+
+    fn ext_content_height(&self) -> f32 {
+        ext_grid_content_height(self.ext_visible_count())
+    }
+
+    fn ext_max_scroll(&self) -> f32 {
+        let clip_h = self.ext_list_clip_rect().h;
+        (self.ext_content_height() - clip_h).max(0.0)
+    }
+
+    fn clamp_ext_scroll(&mut self) {
+        let max_s = self.ext_max_scroll();
+        self.ext_scroll_y = self.ext_scroll_y.clamp(0.0, max_s);
+    }
+
+    fn ext_card_rect(&self, visible_idx: usize) -> RectF {
+        let clip = self.ext_list_clip_rect();
+        let col = (visible_idx % 2) as f32;
+        let row = (visible_idx / 2) as f32;
+        let x = clip.x + EXT_PAD_X + col * (EXT_CARD_W + EXT_COL_GAP);
+        let y = clip.y + EXT_PAD_Y + row * (EXT_CARD_H + EXT_ROW_GAP) - self.ext_scroll_y;
+        RectF::new(x, y, EXT_CARD_W, EXT_CARD_H)
+    }
+
+    fn ext_scrollbar_rects(&self) -> Option<(RectF, RectF)> {
+        let max_s = self.ext_max_scroll();
+        if max_s <= 0.5 {
+            return None;
+        }
+        let clip = self.ext_list_clip_rect();
+        let track = RectF::new(clip.right() - 10.0, clip.y + 2.0, 6.0, (clip.h - 4.0).max(28.0));
+        let content_h = self.ext_content_height().max(clip.h + 1.0);
+        let thumb_h = ((clip.h / content_h) * track.h).clamp(28.0, track.h);
+        let ratio = (self.ext_scroll_y / max_s).clamp(0.0, 1.0);
+        let thumb_y = track.y + ratio * (track.h - thumb_h);
+        Some((track, RectF::new(track.x, thumb_y, track.w, thumb_h)))
+    }
+
+    fn truncate_text(&self, text: &str, max_logical_w: f32, size_pt: f32, family: Family, bold: bool) -> String {
+        if max_logical_w <= 8.0 || text.is_empty() {
+            return String::new();
+        }
+        let style = TextStyle {
+            size: (size_pt * self.scale).round().max(10.0) as i32,
+            family,
+            bold,
+            ..TextStyle::default()
+        };
+        let max_px = (max_logical_w * self.scale).round() as i32;
+        if self.gdi.text_width(text, &style) <= max_px {
+            return text.to_string();
+        }
+        let ell = "…";
+        let ell_w = self.gdi.text_width(ell, &style);
+        let budget = (max_px - ell_w).max(0);
+        let mut out = String::new();
+        for ch in text.chars() {
+            let prev = out.len();
+            out.push(ch);
+            if self.gdi.text_width(&out, &style) > budget {
+                out.truncate(prev);
+                break;
+            }
+        }
+        out.push_str(ell);
+        out
+    }
+
+    fn persist_custom_theme_action(&mut self, new_id: String, toast_msg: String) -> WinAction {
+        let mut edits = Vec::new();
+        let committed_custom_theme = if !self.is_locked("ui", "custom_theme") {
+            self.draft.ui.custom_theme = new_id.clone();
+            edits.push(Edit::Set {
+                section: "ui",
+                key: "custom_theme",
+                value: format!("\"{new_id}\""),
+            });
+            Some(new_id)
+        } else {
+            None
+        };
+        theme::title_bar(self.hwnd, self.ui_colors().dark);
+        self.show_toast(toast_msg);
+        self.invalidate();
+        WinAction::PersistExtensionChange {
+            path: self.path.clone(),
+            edits: settings::unlocked(edits, &self.locked),
+            committed_custom_theme,
+            reload_helper: true,
+        }
+    }
+
+    fn handle_local_package(&mut self, path: PathBuf) -> WinAction {
+        self.tab = Tab::Extensions;
+        self.ext_subtab = ExtSubTab::Installed;
+        self.confirm_close = false;
+        self.show_about = false;
+        self.hover = None;
+
+        let info = match extensions::inspect_file(&path) {
+            Ok(i) => i,
+            Err(e) => {
+                self.show_toast(format!("无法安装扩展：{e}"));
+                self.invalidate();
+                return WinAction::None;
+            }
+        };
+
+        if !info.manifest.kind.has_plugin() {
+            let Some(root) = self.ext_root.clone() else {
+                self.show_toast("无法定位 QView 扩展目录");
+                self.invalidate();
+                return WinAction::None;
+            };
+            match extensions::install_from_file(&root, &path, Some(&info.sha256_hex)) {
+                Ok(installed) => {
+                    self.pending_trust = None;
+                    self.refresh_installed_exts();
+                    self.ext_scroll_y = 0.0;
+                    if self.is_locked("ui", "custom_theme") {
+                        self.show_toast(format!("已安装主题：{}（外部主题已被管理员锁定）", installed.manifest.name));
+                        self.invalidate();
+                        WinAction::PersistExtensionChange {
+                            path: None,
+                            edits: Vec::new(),
+                            committed_custom_theme: None,
+                            reload_helper: true,
+                        }
+                    } else {
+                        let name = installed.manifest.name.clone();
+                        let id = installed.manifest.id.clone();
+                        self.persist_custom_theme_action(id, format!("已安装并应用主题：{name}"))
+                    }
+                }
+                Err(e) => {
+                    self.show_toast(format!("主题安装失败：{e}"));
+                    self.invalidate();
+                    WinAction::None
+                }
+            }
+        } else {
+            self.pending_trust = Some(PendingTrust::from_local(path, info));
+            self.clamp_ext_scroll();
+            self.invalidate();
+            WinAction::None
+        }
+    }
+
+    fn on_files_dropped(&mut self, paths: Vec<PathBuf>) -> WinAction {
+        if paths.is_empty() {
+            return WinAction::None;
+        }
+        let ext_paths: Vec<PathBuf> = paths.into_iter().filter(|p| is_extension_file(p)).collect();
+        if ext_paths.is_empty() {
+            self.tab = Tab::Extensions;
+            self.show_about = false;
+            self.show_toast("请拖入 .qview-ext、.qview-theme 或 .toml 扩展文件");
+            self.invalidate();
+            return WinAction::None;
+        }
+        if ext_paths.len() == 1 {
+            return self.handle_local_package(ext_paths.into_iter().next().unwrap());
+        }
+
+        // Batch-install all valid pure themes and queue the first plugin for SHA-256 trust confirmation.
+        self.tab = Tab::Extensions;
+        self.ext_subtab = ExtSubTab::Installed;
+        self.confirm_close = false;
+        self.show_about = false;
+        self.hover = None;
+
+        let Some(root) = self.ext_root.clone() else {
+            self.show_toast("无法定位 QView 扩展目录");
+            self.invalidate();
+            return WinAction::None;
+        };
+
+        let mut installed_themes = 0usize;
+        let mut last_theme: Option<(String, String)> = None;
+        let mut first_plugin: Option<PendingTrust> = None;
+        let mut plugin_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut last_err: Option<String> = None;
+
+        for path in ext_paths {
+            let info = match extensions::inspect_file(&path) {
+                Ok(i) => i,
+                Err(e) => {
+                    failed_count += 1;
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            if !info.manifest.kind.has_plugin() {
+                match extensions::install_from_file(&root, &path, Some(&info.sha256_hex)) {
+                    Ok(installed) => {
+                        installed_themes += 1;
+                        last_theme = Some((installed.manifest.id, installed.manifest.name));
+                    }
+                    Err(e) => {
+                        failed_count += 1;
+                        last_err = Some(e);
+                    }
+                }
+            } else {
+                plugin_count += 1;
+                if first_plugin.is_none() {
+                    first_plugin = Some(PendingTrust::from_local(path, info));
+                }
+            }
+        }
+
+        if let Some(pt) = first_plugin {
+            self.pending_trust = Some(pt);
+        } else if installed_themes > 0 {
+            self.pending_trust = None;
+        }
+
+        if installed_themes > 0 {
+            self.refresh_installed_exts();
+            self.ext_scroll_y = 0.0;
+            let plugin_note = match plugin_count {
+                0 => String::new(),
+                1 => "；另有 1 个插件待上方确认".to_string(),
+                n => format!("；另有 {n} 个插件，首个已待确认"),
+            };
+            let fail_note = if failed_count > 0 {
+                format!("（{failed_count} 个无效文件已跳过）")
+            } else {
+                String::new()
+            };
+            if self.is_locked("ui", "custom_theme") {
+                self.show_toast(format!(
+                    "已批量安装 {installed_themes} 个主题（外部主题已被管理员锁定）{plugin_note}{fail_note}"
+                ));
+                self.clamp_ext_scroll();
+                self.invalidate();
+                return WinAction::PersistExtensionChange {
+                    path: None,
+                    edits: Vec::new(),
+                    committed_custom_theme: None,
+                    reload_helper: true,
+                };
+            }
+            let (last_id, last_name) = last_theme.unwrap();
+            self.clamp_ext_scroll();
+            return self.persist_custom_theme_action(
+                last_id,
+                format!("已批量安装 {installed_themes} 个主题并应用「{last_name}」{plugin_note}{fail_note}"),
+            );
+        }
+
+        if plugin_count > 0 {
+            self.clamp_ext_scroll();
+            if plugin_count > 1 || failed_count > 0 {
+                let fail_note = if failed_count > 0 {
+                    format!("，跳过 {failed_count} 个无效文件")
+                } else {
+                    String::new()
+                };
+                self.show_toast(format!("已载入首个插件待信任确认（共 {plugin_count} 个插件{fail_note}）"));
+            }
+            self.invalidate();
+            return WinAction::None;
+        }
+
+        let err = last_err.unwrap_or_else(|| "未检测到有效扩展包".to_string());
+        self.show_toast(format!("无法安装扩展：{err}"));
+        self.invalidate();
+        WinAction::None
+    }
+
+    fn approve_pending_trust(&mut self) -> WinAction {
+        let Some(pt) = self.pending_trust.take() else {
+            return WinAction::None;
+        };
+        self.clamp_ext_scroll();
+        match pt.source {
+            TrustSource::Local(path) => {
+                let Some(root) = self.ext_root.clone() else {
+                    self.show_toast("无法定位 QView 扩展目录");
+                    self.invalidate();
+                    return WinAction::None;
+                };
+                match extensions::install_from_file(&root, &path, Some(&pt.sha256)) {
+                    Ok(installed) => {
+                        self.refresh_installed_exts();
+                        if installed.manifest.kind.has_theme() && !self.is_locked("ui", "custom_theme") {
+                            let id = installed.manifest.id.clone();
+                            let name = installed.manifest.name.clone();
+                            self.persist_custom_theme_action(id, format!("已信任并安装扩展：{name}"))
+                        } else {
+                            self.show_toast(format!("已信任并安装插件：{}", installed.manifest.name));
+                            self.invalidate();
+                            WinAction::PersistExtensionChange {
+                                path: None,
+                                edits: Vec::new(),
+                                committed_custom_theme: None,
+                                reload_helper: true,
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("插件安装失败：{e}"));
+                        self.invalidate();
+                        WinAction::None
+                    }
+                }
+            }
+            TrustSource::Store(item) => {
+                if !self.installing_ids.contains(&item.id) {
+                    self.installing_ids.push(item.id.clone());
+                }
+                self.show_toast(format!("正在下载并校验：{}...", item.name));
+                self.invalidate();
+                WinAction::StartStoreInstall(item)
+            }
+        }
+    }
+
+    fn on_store_install_done(&mut self, id: String, res: Result<InstalledExt, String>) -> WinAction {
+        self.installing_ids.retain(|x| x != &id);
+        match res {
+            Ok(installed) => {
+                self.refresh_installed_exts();
+                if installed.manifest.kind.has_theme() && !self.is_locked("ui", "custom_theme") {
+                    let ext_id = installed.manifest.id.clone();
+                    let name = installed.manifest.name.clone();
+                    let msg = if installed.manifest.kind.has_plugin() {
+                        format!("已安装扩展并应用主题：{name}")
+                    } else {
+                        format!("已安装并应用主题：{name}")
+                    };
+                    self.persist_custom_theme_action(ext_id, msg)
+                } else {
+                    self.show_toast(format!("已安装扩展：{}", installed.manifest.name));
+                    self.invalidate();
+                    WinAction::PersistExtensionChange {
+                        path: None,
+                        edits: Vec::new(),
+                        committed_custom_theme: None,
+                        reload_helper: true,
+                    }
+                }
+            }
+            Err(e) => {
+                self.show_toast(format!("安装失败：{e}"));
+                self.invalidate();
+                WinAction::None
+            }
+        }
+    }
+
+    fn apply_or_clear_installed_theme(&mut self, installed_idx: usize) -> WinAction {
+        let Some(ext) = self.installed_exts.get(installed_idx).cloned() else {
+            return WinAction::None;
+        };
+        if self.is_locked("ui", "custom_theme") {
+            self.show_toast("外部主题切换已被管理员锁定");
+            self.invalidate();
+            return WinAction::None;
+        }
+        if self.draft.ui.custom_theme == ext.manifest.id {
+            self.persist_custom_theme_action(String::new(), "已切回内置配色方案".to_string())
+        } else {
+            let id = ext.manifest.id.clone();
+            let name = ext.manifest.name.clone();
+            self.persist_custom_theme_action(id, format!("已应用主题：{name}"))
+        }
+    }
+
+    fn toggle_installed_plugin(&mut self, installed_idx: usize) -> WinAction {
+        let Some(ext) = self.installed_exts.get(installed_idx).cloned() else {
+            return WinAction::None;
+        };
+        let Some(root) = self.ext_root.clone() else {
+            self.show_toast("无法定位 QView 扩展目录");
+            self.invalidate();
+            return WinAction::None;
+        };
+        let next = !ext.enabled;
+        match extensions::set_enabled(&root, &ext.manifest.id, next) {
+            Ok(()) => {
+                self.refresh_installed_exts();
+                let msg = if next {
+                    format!("已启用插件：{}", ext.manifest.name)
+                } else {
+                    format!("已停用插件：{}", ext.manifest.name)
+                };
+                self.show_toast(msg);
+                self.invalidate();
+                WinAction::PersistExtensionChange {
+                    path: None,
+                    edits: Vec::new(),
+                    committed_custom_theme: None,
+                    reload_helper: true,
+                }
+            }
+            Err(e) => {
+                self.show_toast(format!("切换插件状态失败：{e}"));
+                self.invalidate();
+                WinAction::None
+            }
+        }
+    }
+
+    fn uninstall_installed_ext(&mut self, installed_idx: usize) -> WinAction {
+        let Some(ext) = self.installed_exts.get(installed_idx).cloned() else {
+            return WinAction::None;
+        };
+        let was_active_theme = self.draft.ui.custom_theme == ext.manifest.id
+            || self.committed.ui.custom_theme == ext.manifest.id;
+        if was_active_theme && self.is_locked("ui", "custom_theme") {
+            self.show_toast("当前外部主题已被管理员锁定，无法卸载");
+            self.invalidate();
+            return WinAction::None;
+        }
+        let Some(root) = self.ext_root.clone() else {
+            self.show_toast("无法定位 QView 扩展目录");
+            self.invalidate();
+            return WinAction::None;
+        };
+        match extensions::uninstall(&root, &ext.manifest.id) {
+            Ok(()) => {
+                self.refresh_installed_exts();
+                if was_active_theme && !self.is_locked("ui", "custom_theme") {
+                    self.persist_custom_theme_action(
+                        String::new(),
+                        format!("已卸载主题「{}」并切回内置配色", ext.manifest.name),
+                    )
+                } else {
+                    self.show_toast(format!("已卸载扩展：{}", ext.manifest.name));
+                    self.invalidate();
+                    WinAction::PersistExtensionChange {
+                        path: None,
+                        edits: Vec::new(),
+                        committed_custom_theme: None,
+                        reload_helper: true,
+                    }
+                }
+            }
+            Err(e) => {
+                self.show_toast(format!("卸载失败：{e}"));
+                self.invalidate();
+                WinAction::None
+            }
+        }
+    }
+
+    fn trigger_store_install(&mut self, store_idx: usize) -> WinAction {
+        let item = match &self.store_state {
+            StoreState::Loaded(items) => items.get(store_idx).cloned(),
+            _ => None,
+        };
+        let Some(item) = item else { return WinAction::None };
+        if self.installing_ids.contains(&item.id) {
+            return WinAction::None;
+        }
+        if let Some(inst) = self.installed_exts.iter().find(|e| e.manifest.id == item.id) {
+            if inst.manifest.version == item.version {
+                return WinAction::None;
+            }
+        }
+        if item.kind.has_plugin() {
+            self.pending_trust = Some(PendingTrust::from_store(item));
+            self.clamp_ext_scroll();
+            self.invalidate();
+            WinAction::None
+        } else {
+            self.installing_ids.push(item.id.clone());
+            self.show_toast(format!("正在下载主题：{}...", item.name));
+            self.invalidate();
+            WinAction::StartStoreInstall(item)
+        }
+    }
+
+    fn build_export_theme_action(&self) -> WinAction {
+        let ui = self.ui_colors();
+        let (default_name, id, name) = if let Some(ext) = self.active_custom_theme_ext() {
+            (
+                format!("{}-export.qview-theme", ext.manifest.id),
+                format!("{}-export", ext.manifest.id),
+                format!("{} (导出)", ext.manifest.name),
+            )
+        } else {
+            (
+                format!("qview-{}-{}.qview-theme", self.draft.ui.scheme.name(), self.draft.ui.accent.name()),
+                format!("qview-{}-{}", self.draft.ui.scheme.name(), self.draft.ui.accent.name()),
+                format!("{} · {}", self.draft.ui.scheme.label(), self.draft.ui.accent.label()),
+            )
+        };
+        WinAction::ExportTheme { default_name, id, name, ui }
+    }
+}
+
+fn is_extension_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("qview-ext")
+                || e.eq_ignore_ascii_case("qview-theme")
+                || e.eq_ignore_ascii_case("toml")
+        })
+}
+
+unsafe fn extract_dropped_paths(hdrop: HDROP) -> Vec<PathBuf> {
+    let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+    let mut out = Vec::with_capacity(count.min(32) as usize);
+    for i in 0..count.min(32) {
+        let len = DragQueryFileW(hdrop, i, None);
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+        if written > 0 {
+            out.push(PathBuf::from(OsString::from_wide(&buf[..written as usize])));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1384,7 +2182,11 @@ fn nav_tab_rect(idx: usize) -> RectF {
 }
 
 fn nav_reset_rect() -> RectF {
-    RectF::new(12.0, LOGICAL_H - FOOTER_H - 46.0, NAV_W - 24.0, 34.0)
+    RectF::new(12.0, LOGICAL_H - FOOTER_H - 74.0, NAV_W - 24.0, 34.0)
+}
+
+fn nav_about_rect() -> RectF {
+    RectF::new(6.0, LOGICAL_H - FOOTER_H - 32.0, NAV_W - 12.0, 24.0)
 }
 
 fn footer_discard_rect() -> RectF {
@@ -1403,6 +2205,10 @@ fn tab1_dock_preset_rect(idx: usize) -> RectF {
     let gap = 10.0;
     let w = (768.0 - gap * 3.0) / 4.0;
     RectF::new(190.0 + idx as f32 * (w + gap), 96.0, w, 34.0)
+}
+
+fn tab2_export_btn_rect() -> RectF {
+    RectF::new(842.0, 56.0, 116.0, 26.0)
 }
 
 fn tab2_scheme_card_rect(idx: usize) -> RectF {
@@ -1496,6 +2302,25 @@ fn modal_save_rect() -> RectF {
     RectF::new(c.x + 252.0, c.y + 122.0, 132.0, 34.0)
 }
 
+fn about_modal_rect() -> RectF {
+    RectF::new((LOGICAL_W - 500.0) * 0.5, (LOGICAL_H - 278.0) * 0.5, 500.0, 278.0)
+}
+
+fn about_license_rect() -> RectF {
+    let c = about_modal_rect();
+    RectF::new(c.x + 24.0, c.bottom() - 54.0, 142.0, 34.0)
+}
+
+fn about_notices_rect() -> RectF {
+    let c = about_modal_rect();
+    RectF::new(c.x + 176.0, c.bottom() - 54.0, 142.0, 34.0)
+}
+
+fn about_close_rect() -> RectF {
+    let c = about_modal_rect();
+    RectF::new(c.right() - 108.0, c.bottom() - 54.0, 84.0, 34.0)
+}
+
 fn slider_thumb_x(val: i32, track: RectF, min: i32, max: i32) -> f32 {
     let t = ((val.clamp(min, max) - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0);
     track.x + t * track.w
@@ -1587,6 +2412,97 @@ fn tab4_type_group_rect(idx: usize) -> RectF {
         cell_w,
         cell_h,
     )
+}
+
+fn tab5_seg_track_rect() -> RectF {
+    RectF::new(190.0, 92.0, 198.0, 34.0)
+}
+
+fn tab5_subtab_rect(sub: ExtSubTab) -> RectF {
+    match sub {
+        ExtSubTab::Installed => RectF::new(193.0, 95.0, 98.0, 28.0),
+        ExtSubTab::Discover => RectF::new(293.0, 95.0, 92.0, 28.0),
+    }
+}
+
+fn tab5_filter_rect(idx: usize) -> RectF {
+    RectF::new(402.0 + idx as f32 * 54.0, 94.0, 48.0, 30.0)
+}
+
+fn tab5_refresh_btn_rect() -> RectF {
+    RectF::new(704.0, 94.0, 60.0, 30.0)
+}
+
+fn tab5_import_btn_rect() -> RectF {
+    RectF::new(772.0, 94.0, 96.0, 30.0)
+}
+
+fn tab5_folder_btn_rect() -> RectF {
+    RectF::new(876.0, 94.0, 82.0, 30.0)
+}
+
+fn tab5_trust_banner_rect() -> RectF {
+    RectF::new(190.0, 136.0, 768.0, 82.0)
+}
+
+fn tab5_trust_approve_rect() -> RectF {
+    RectF::new(776.0, 161.0, 100.0, 32.0)
+}
+
+fn tab5_trust_cancel_rect() -> RectF {
+    RectF::new(884.0, 161.0, 60.0, 32.0)
+}
+
+fn tab5_container_rect(has_trust: bool) -> RectF {
+    if has_trust {
+        RectF::new(190.0, 228.0, 768.0, 386.0)
+    } else {
+        RectF::new(190.0, 136.0, 768.0, 478.0)
+    }
+}
+
+fn ext_grid_content_height(count: usize) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let rows = (count + 1) / 2;
+    EXT_PAD_Y * 2.0 + rows as f32 * EXT_CARD_H + rows.saturating_sub(1) as f32 * EXT_ROW_GAP
+}
+
+fn ext_card_theme_btn_rect(card: RectF) -> RectF {
+    RectF::new(card.right() - 146.0, card.y + 73.0, 76.0, 24.0)
+}
+
+fn ext_card_plugin_toggle_rect(card: RectF, is_bundle: bool) -> RectF {
+    if is_bundle {
+        RectF::new(card.x + 12.0, card.y + 75.0, 36.0, 20.0)
+    } else {
+        RectF::new(card.right() - 110.0, card.y + 75.0, 38.0, 20.0)
+    }
+}
+
+fn ext_card_uninstall_btn_rect(card: RectF) -> RectF {
+    RectF::new(card.right() - 64.0, card.y + 73.0, 52.0, 24.0)
+}
+
+fn ext_card_store_btn_rect(card: RectF) -> RectF {
+    RectF::new(card.right() - 100.0, card.y + 73.0, 88.0, 24.0)
+}
+
+fn tab5_empty_discover_rect(clip: RectF) -> RectF {
+    RectF::new(clip.cx() - 134.0, clip.cy() + 34.0, 136.0, 32.0)
+}
+
+fn tab5_empty_import_rect(clip: RectF) -> RectF {
+    RectF::new(clip.cx() + 12.0, clip.cy() + 34.0, 122.0, 32.0)
+}
+
+fn tab5_filter_show_all_rect(clip: RectF) -> RectF {
+    RectF::new(clip.cx() - 48.0, clip.cy() + 18.0, 96.0, 30.0)
+}
+
+fn tab5_store_retry_rect(clip: RectF) -> RectF {
+    RectF::new(clip.cx() - 52.0, clip.cy() + 26.0, 104.0, 30.0)
 }
 
 fn compute_layout_geom(ui: &UiSettings) -> LayoutGeom {
@@ -2125,6 +3041,91 @@ fn draw_keyboard_icon(frame: &mut Frame, r: RectF, scale: f32, color: Color) {
     );
 }
 
+/// Crisp 4-block extensions grid vector icon matching the 1.35px stroke style of the nav icons.
+fn draw_extensions_icon(frame: &mut Frame, r: RectF, scale: f32, color: Color) {
+    let tile = (r.w * 0.35).clamp(4.5, 6.2);
+    let rad = 1.4;
+    let pen = Some((color, 1.35, Dash::Solid));
+    draw_rbox(frame, RectF::new(r.x + 1.5, r.y + 2.2, tile, tile), scale, rad, None, pen);
+    draw_rbox(frame, RectF::new(r.x + 1.5, r.bottom() - tile - 1.5, tile, tile), scale, rad, None, pen);
+    draw_rbox(
+        frame,
+        RectF::new(r.right() - tile - 2.0, r.bottom() - tile - 1.5, tile, tile),
+        scale,
+        rad,
+        None,
+        pen,
+    );
+    // Top-right tile subtly offset outward to suggest modular add-ons / plugins.
+    draw_rbox(frame, RectF::new(r.right() - tile - 1.0, r.y + 1.2, tile, tile), scale, rad, None, pen);
+}
+
+/// Clean vector drop-zone icon for the Extensions empty state.
+fn draw_drop_zone_icon(frame: &mut Frame, r: RectF, scale: f32, color: Color) {
+    draw_rbox(frame, r, scale, 10.0, None, Some((color, 1.4, Dash::Dash)));
+    let pr = r.to_px(scale);
+    let cx = pr.w as f32 * 0.5;
+    let cy = pr.h as f32 * 0.5;
+    let arm = 7.5 * scale;
+    let segs = vec![
+        Seg::Move(cx, cy - arm),
+        Seg::Line(cx, cy + arm * 0.7),
+        Seg::Move(cx - arm * 0.65, cy + arm * 0.1),
+        Seg::Line(cx, cy + arm * 0.75),
+        Seg::Line(cx + arm * 0.65, cy + arm * 0.1),
+    ];
+    frame.shape(
+        pr,
+        Arc::new(Vector {
+            segs,
+            fill: None,
+            pen: Some(Pen { color, width: (1.6 * scale).max(1.2), dash: Dash::Solid }),
+        }),
+    );
+}
+
+/// Top half-rounded fill strip (`y..y+h`, flat bottom) used to frame the clipped Tab 5 card viewport.
+fn draw_top_rounded_cap(frame: &mut Frame, rect_px: Rect, radius_px: f32, fill: Color) {
+    if rect_px.w <= 0 || rect_px.h <= 0 {
+        return;
+    }
+    let w = rect_px.w as f32;
+    let h = rect_px.h as f32;
+    let r = radius_px.min(w * 0.5).min(h);
+    let k = r * 0.552_284_8;
+    let segs = vec![
+        Seg::Move(0.0, h),
+        Seg::Line(0.0, r),
+        Seg::Cubic([0.0, r - k, r - k, 0.0, r, 0.0]),
+        Seg::Line(w - r, 0.0),
+        Seg::Cubic([w - r + k, 0.0, w, r - k, w, r]),
+        Seg::Line(w, h),
+        Seg::Close,
+    ];
+    frame.shape(rect_px, Arc::new(Vector { segs, fill: Some(Brush::Solid(fill)), pen: None }));
+}
+
+/// Bottom half-rounded fill strip (`y..y+h`, flat top) used to frame the clipped Tab 5 card viewport.
+fn draw_bottom_rounded_cap(frame: &mut Frame, rect_px: Rect, radius_px: f32, fill: Color) {
+    if rect_px.w <= 0 || rect_px.h <= 0 {
+        return;
+    }
+    let w = rect_px.w as f32;
+    let h = rect_px.h as f32;
+    let r = radius_px.min(w * 0.5).min(h);
+    let k = r * 0.552_284_8;
+    let segs = vec![
+        Seg::Move(0.0, 0.0),
+        Seg::Line(w, 0.0),
+        Seg::Line(w, h - r),
+        Seg::Cubic([w, h - r + k, w - r + k, h, w - r, h]),
+        Seg::Line(r, h),
+        Seg::Cubic([r - k, h, 0.0, h - r + k, 0.0, h - r]),
+        Seg::Close,
+    ];
+    frame.shape(rect_px, Arc::new(Vector { segs, fill: Some(Brush::Solid(fill)), pen: None }));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Frame Builder
 
@@ -2148,31 +3149,254 @@ impl Customizer {
             Tab::Appearance => self.paint_tab_appearance(&mut frame, &ui, sc),
             Tab::Preview => self.paint_tab_preview(&mut frame, &ui, sc),
             Tab::HotkeysAndFormats => self.paint_tab_hotkeys_formats(&mut frame, &ui, sc),
+            Tab::Extensions => {}
         }
 
+        self.paint_window_overlays(&mut frame, client_w, client_h, &ui, sc, now);
+        frame
+    }
+
+    /// Composite builder for Tab 5 (`扩展中心`): renders the clipped scrollable card viewport
+    /// into `doc_frame` (`doc_rect`) and outer chrome + rounded caps + scrollbar + overlays into
+    /// `chrome_frame` for hardware-clipped, tear-free rendering via `paint_composite`.
+    fn build_ext_composite(&self, client_w: i32, client_h: i32) -> (Color, Frame, Rect, Frame) {
+        let now = Instant::now();
+        let ui = self.ui_colors();
+        let sc = self.scale;
+
+        let container = self.ext_container_rect();
+        let c_px = container.to_px(sc);
+        let cap_px = (EXT_CAP_H * sc).round().max(1.0) as i32;
+        let doc_rect = Rect::new(
+            c_px.x,
+            c_px.y + cap_px,
+            c_px.w.max(1),
+            (c_px.h - cap_px * 2).max(1),
+        );
+
+        let doc_frame = self.build_ext_list_frame(&ui, sc, doc_rect.w, doc_rect.h);
+
+        let mut chrome = Frame::new(
+            ui.win_bg,
+            Size { width: client_w, height: client_h },
+            Steps { line_x: 1, line_y: 1, page_y: 1, wheel_y: 1 },
+        );
+        self.paint_topbar(&mut chrome, &ui, sc);
+        self.paint_nav(&mut chrome, &ui, sc);
+        self.paint_footer(&mut chrome, &ui, sc);
+        self.paint_tab_extensions_chrome(&mut chrome, c_px, cap_px, &ui, sc);
+        self.paint_window_overlays(&mut chrome, client_w, client_h, &ui, sc, now);
+
+        (ui.win_bg, doc_frame, doc_rect, chrome)
+    }
+
+    fn paint_window_overlays(
+        &self,
+        frame: &mut Frame,
+        client_w: i32,
+        client_h: i32,
+        ui: &UiColors,
+        sc: f32,
+        now: Instant,
+    ) {
         // Crisp 1px outer border around entire borderless window.
         let outer = Rect::new(0, 0, client_w, client_h);
-        rounded_box(&mut frame, outer, 0.0, None, Some((ui.border_strong, 1.0, Dash::Solid)));
+        rounded_box(frame, outer, 0.0, None, Some((ui.border_strong, 1.0, Dash::Solid)));
 
-        // Floating toast overlay if active.
+        // Centered themed About & GPL-3.0 §5(d) disclosure modal overlay.
+        if self.show_about && !self.confirm_close {
+            self.paint_about_modal(frame, outer, ui, sc);
+        }
+
+        // Centered themed draft-loss confirmation modal overlay on Esc / × when dirty.
+        if self.confirm_close {
+            self.paint_confirm_modal(frame, outer, ui, sc);
+        }
+
+        // Floating toast overlay if active (drawn above modals so file/save errors remain visible).
         if let Some(toast) = &self.toast {
             if now < toast.until {
                 let text_style = TextStyle::sized((12.0 * sc).round() as i32);
                 let tw = (self.gdi.text_width(&toast.text, &text_style) as f32 / sc).clamp(180.0, 560.0);
                 let pill_w = tw + 30.0;
                 let pill_h = 30.0;
-                let tr = RectF::new(190.0 + (768.0 - pill_w) * 0.5, LOGICAL_H - FOOTER_H - pill_h - 14.0, pill_w, pill_h);
-                draw_rbox(&mut frame, tr, sc, 15.0, Some(ui.tip_bg), None);
-                draw_text(&mut frame, tr, sc, &toast.text, 12.0, ui.tip_text, false, Align::Center);
+                let tr = RectF::new(
+                    190.0 + (768.0 - pill_w) * 0.5,
+                    LOGICAL_H - FOOTER_H - pill_h - 14.0,
+                    pill_w,
+                    pill_h,
+                );
+                draw_rbox(frame, tr, sc, 15.0, Some(ui.tip_bg), None);
+                draw_text(frame, tr, sc, &toast.text, 12.0, ui.tip_text, false, Align::Center);
             }
         }
+    }
 
-        // Centered themed draft-loss confirmation modal overlay on Esc / × when dirty.
-        if self.confirm_close {
-            self.paint_confirm_modal(&mut frame, outer, &ui, sc);
-        }
+    fn paint_about_modal(&self, frame: &mut Frame, outer: Rect, ui: &UiColors, sc: f32) {
+        let scrim_a: u8 = if ui.dark { 0x84 } else { 0x52 };
+        frame.items.push(Item::Bitmap {
+            rect: outer,
+            bitmap: Arc::new(Bitmap {
+                alpha: true,
+                width: 1,
+                height: 1,
+                bgrx: vec![0, 0, 0, scrim_a],
+            }),
+        });
 
-        frame
+        let card = about_modal_rect();
+        draw_rbox(
+            frame,
+            RectF::new(card.x + 2.0, card.y + 6.0, card.w, card.h),
+            sc,
+            12.0,
+            Some(ui.paper_shadow),
+            None,
+        );
+        draw_rbox(
+            frame,
+            card,
+            sc,
+            12.0,
+            Some(ui.popover_bg),
+            Some((ui.border_strong, 1.2, Dash::Solid)),
+        );
+
+        draw_text(
+            frame,
+            RectF::new(card.x + 24.0, card.y + 20.0, 260.0, 26.0),
+            sc,
+            "关于与开源许可",
+            15.5,
+            ui.text,
+            true,
+            Align::Left,
+        );
+        let gpl_badge = RectF::new(card.right() - 134.0, card.y + 22.0, 110.0, 22.0);
+        draw_rbox(frame, gpl_badge, sc, 11.0, Some(ui.accent_soft), None);
+        draw_text(frame, gpl_badge, sc, "GPL-3.0-or-later", 10.6, ui.accent, true, Align::Center);
+
+        let version_line = format!(
+            "QView v{} — 基于 DavidMoffatt-web/qlite (v0.3.0) 修改开发（2026-12）",
+            qlite::update::CURRENT
+        );
+        draw_text(
+            frame,
+            RectF::new(card.x + 24.0, card.y + 54.0, card.w - 48.0, 22.0),
+            sc,
+            &version_line,
+            12.0,
+            ui.text,
+            true,
+            Align::Left,
+        );
+        draw_text(
+            frame,
+            RectF::new(card.x + 24.0, card.y + 78.0, card.w - 48.0, 20.0),
+            sc,
+            "轻量级 Windows 空格极速预览工具 · 遵循 GNU GPL v3.0 或更高版本开源协议",
+            11.0,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+
+        let info_box = RectF::new(card.x + 24.0, card.y + 108.0, card.w - 48.0, 88.0);
+        draw_rbox(
+            frame,
+            info_box,
+            sc,
+            8.0,
+            Some(ui.stage_bg),
+            Some((ui.border, 1.0, Dash::Solid)),
+        );
+        draw_text(
+            frame,
+            RectF::new(info_box.x + 14.0, info_box.y + 10.0, info_box.w - 28.0, 20.0),
+            sc,
+            "开源协议：GNU GPL v3.0 or later",
+            11.8,
+            ui.text,
+            true,
+            Align::Left,
+        );
+        draw_text(
+            frame,
+            RectF::new(info_box.x + 14.0, info_box.y + 34.0, info_box.w - 28.0, 20.0),
+            sc,
+            "本软件按「现状」免费提供，不附带任何明示或默示担保 / NO WARRANTY",
+            11.2,
+            ui.text_2,
+            false,
+            Align::Left,
+        );
+        draw_text(
+            frame,
+            RectF::new(info_box.x + 14.0, info_box.y + 58.0, info_box.w - 28.0, 20.0),
+            sc,
+            "保留上游版权及修改声明，完整条款与第三方组件许可请查看随附文件。",
+            10.6,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+
+        frame.fill(
+            RectF::new(card.x + 20.0, card.bottom() - 68.0, card.w - 40.0, 1.0).to_px(sc),
+            ui.border,
+        );
+
+        let lic_r = about_license_rect();
+        let lic_hot = self.hover == Some(HoverTarget::AboutLicense);
+        draw_rbox(
+            frame,
+            lic_r,
+            sc,
+            7.0,
+            Some(if lic_hot { ui.surface_hover } else { ui.surface }),
+            Some((if lic_hot { ui.accent } else { ui.border_strong }, 1.0, Dash::Solid)),
+        );
+        draw_text(
+            frame,
+            lic_r,
+            sc,
+            "查看 LICENSE.txt",
+            11.8,
+            if lic_hot { ui.accent } else { ui.text },
+            lic_hot,
+            Align::Center,
+        );
+
+        let not_r = about_notices_rect();
+        let not_hot = self.hover == Some(HoverTarget::AboutNotices);
+        draw_rbox(
+            frame,
+            not_r,
+            sc,
+            7.0,
+            Some(if not_hot { ui.surface_hover } else { ui.surface }),
+            Some((if not_hot { ui.accent } else { ui.border_strong }, 1.0, Dash::Solid)),
+        );
+        draw_text(
+            frame,
+            not_r,
+            sc,
+            "查看第三方声明",
+            11.8,
+            if not_hot { ui.accent } else { ui.text },
+            not_hot,
+            Align::Center,
+        );
+
+        let close_r = about_close_rect();
+        let close_hot = self.hover == Some(HoverTarget::AboutClose);
+        let close_bg = if close_hot {
+            mix(ui.accent, if ui.dark { Color::WHITE } else { Color::BLACK }, 0.12)
+        } else {
+            ui.accent
+        };
+        draw_rbox(frame, close_r, sc, 7.0, Some(close_bg), None);
+        draw_text(frame, close_r, sc, "关闭", 12.2, ui.accent_fg, true, Align::Center);
     }
 
     fn paint_confirm_modal(&self, frame: &mut Frame, outer: Rect, ui: &UiColors, sc: f32) {
@@ -2356,6 +3580,7 @@ impl Customizer {
             (Tab::Appearance, Some(UiIcon::Theme), "外观与尺寸"),
             (Tab::Preview, Some(UiIcon::DocMode), "预览与格式"),
             (Tab::HotkeysAndFormats, None, "热键与格式"),
+            (Tab::Extensions, None, "扩展中心"),
         ];
         for (i, (tab, icon, label)) in tabs.into_iter().enumerate() {
             let r = nav_tab_rect(i);
@@ -2377,9 +3602,10 @@ impl Customizer {
             let fg = if active { ui.text } else { ui.text_2 };
             let ic = if active { ui.accent } else { ui.text_muted };
             let icon_r = RectF::new(r.x + 12.0, r.cy() - 8.5, 17.0, 17.0);
-            match icon {
-                Some(kind) => ui_icons::draw(frame, icon_r.to_px(sc), kind, ic, 1.35 * sc),
-                None => draw_keyboard_icon(frame, icon_r, sc, ic),
+            match (tab, icon) {
+                (_, Some(kind)) => ui_icons::draw(frame, icon_r.to_px(sc), kind, ic, 1.35 * sc),
+                (Tab::Extensions, None) => draw_extensions_icon(frame, icon_r, sc, ic),
+                (_, None) => draw_keyboard_icon(frame, icon_r, sc, ic),
             }
             draw_text(
                 frame,
@@ -2420,6 +3646,24 @@ impl Customizer {
             ui.text_2,
             false,
             Align::Left,
+        );
+
+        // Compact GPL-3.0 §5(d) About & License disclosure link below Reset Defaults.
+        let about_r = nav_about_rect();
+        let about_hot = self.hover == Some(HoverTarget::NavAbout);
+        if about_hot {
+            draw_rbox(frame, about_r, sc, 6.0, Some(ui.surface_hover), None);
+        }
+        let about_label = format!("关于 QView v{} · GPL-3.0", qlite::update::CURRENT);
+        draw_text(
+            frame,
+            about_r,
+            sc,
+            &about_label,
+            9.8,
+            if about_hot { ui.accent } else { ui.text_muted },
+            about_hot,
+            Align::Center,
         );
     }
 
@@ -2934,7 +4178,7 @@ impl Customizer {
         }
 
         // Wireframe brick hover tooltip pill (drawn above wireframe controls when not dragging).
-        if self.drag.is_none() && !self.confirm_close {
+        if self.drag.is_none() && !self.confirm_close && !self.show_about {
             let tip_info: Option<(RectF, &str)> = match self.hover {
                 Some(HoverTarget::Button(_, id)) => {
                     let anchor = self
@@ -3100,13 +4344,35 @@ impl Customizer {
         draw_text(frame, RectF::new(190.0, 54.0, 200.0, 30.0), sc, "外观与尺寸", 15.0, ui.text, true, Align::Left);
         draw_text(
             frame,
-            RectF::new(280.0, 56.0, 660.0, 28.0),
+            RectF::new(280.0, 56.0, 550.0, 28.0),
             sc,
             "点击配色卡片与强调色即可在本窗口实时预览，保存后同步生效到所有预览窗",
             11.5,
             ui.text_muted,
             false,
             Align::Left,
+        );
+
+        // Sleek compact "导出当前配色" button on the right of Tab 2 header.
+        let exp_r = tab2_export_btn_rect();
+        let exp_hot = self.hover == Some(HoverTarget::ExportTheme);
+        draw_rbox(
+            frame,
+            exp_r,
+            sc,
+            7.0,
+            Some(if exp_hot { ui.surface_hover } else { ui.win_bg }),
+            Some((if exp_hot { ui.accent } else { ui.border_strong }, 1.0, Dash::Solid)),
+        );
+        draw_text(
+            frame,
+            exp_r,
+            sc,
+            "导出当前配色",
+            11.2,
+            if exp_hot { ui.accent } else { ui.text_2 },
+            exp_hot,
+            Align::Center,
         );
 
         // Section 1: 5 native scheme preview cards (y: 92..246, cards 118..244).
@@ -3116,14 +4382,57 @@ impl Customizer {
         let width_locked = winsize_locked || self.is_locked("ui", "custom_width");
         let height_locked = winsize_locked || self.is_locked("ui", "custom_height");
         let remember_locked = self.is_locked("ui", "remember_window_size");
+        let has_custom_theme = !self.draft.ui.custom_theme.trim().is_empty();
 
         draw_text(frame, RectF::new(190.0, 92.0, 96.0, 20.0), sc, "界面配色方案", 12.5, ui.text, true, Align::Left);
+        let mut badge_x = 286.0;
         if scheme_locked {
-            draw_lock_badge(frame, RectF::new(284.0, 93.5, 64.0, 17.0), sc, "管理员锁定", ui);
+            draw_lock_badge(frame, RectF::new(badge_x, 93.5, 64.0, 17.0), sc, "管理员锁定", ui);
+            badge_x += 72.0;
+        }
+        if has_custom_theme {
+            let ext_name = self
+                .active_custom_theme_ext()
+                .map(|e| e.manifest.name.as_str())
+                .unwrap_or(self.draft.ui.custom_theme.as_str());
+            let badge_text = format!("当前使用外部主题：{ext_name}");
+            let badge_style = TextStyle {
+                size: (10.6 * sc).round().max(10.0) as i32,
+                family: Family::Sans,
+                bold: true,
+                ..TextStyle::default()
+            };
+            let max_pill_w = (958.0 - badge_x).clamp(80.0, 380.0);
+            let pill_label = self.truncate_text(&badge_text, max_pill_w - 18.0, 10.6, Family::Sans, true);
+            let measured = self.gdi.text_width(&pill_label, &badge_style) as f32 / sc;
+            let pill_w = (measured + 18.0).min(max_pill_w);
+            let pill_r = RectF::new(badge_x, 91.5, pill_w, 21.0);
+            draw_rbox(
+                frame,
+                pill_r,
+                sc,
+                10.5,
+                Some(ui.accent_soft),
+                Some((mix(ui.border, ui.accent, 0.55), 1.0, Dash::Solid)),
+            );
+            draw_text(frame, pill_r, sc, &pill_label, 10.6, ui.accent, true, Align::Center);
+            let hint_x = pill_r.right() + 10.0;
+            if 958.0 - hint_x >= 120.0 {
+                draw_text(
+                    frame,
+                    RectF::new(hint_x, 92.0, 958.0 - hint_x, 20.0),
+                    sc,
+                    "点击下方任意内置方案即可切回内置配色",
+                    10.8,
+                    ui.text_muted,
+                    false,
+                    Align::Left,
+                );
+            }
         }
         for (i, scheme) in Scheme::ALL.into_iter().enumerate() {
             let r = tab2_scheme_card_rect(i);
-            let active = self.draft.ui.scheme == scheme;
+            let active = !has_custom_theme && self.draft.ui.scheme == scheme;
             let hovered = !scheme_locked && self.hover == Some(HoverTarget::SchemeCard(scheme));
             let pal = UiColors::for_scheme(scheme, self.draft.ui.accent);
 
@@ -3214,7 +4523,7 @@ impl Customizer {
         ];
         for (i, (acc, label)) in accents.into_iter().enumerate() {
             let r = tab2_accent_chip_rect(i);
-            let active = self.draft.ui.accent == acc;
+            let active = !has_custom_theme && self.draft.ui.accent == acc;
             let hovered = !accent_locked && self.hover == Some(HoverTarget::AccentChip(acc));
             let fill = if accent_locked {
                 ui.surface
@@ -4421,6 +5730,982 @@ impl Customizer {
             }
         }
     }
+
+    // -----------------------------------------------------------------------------------------
+    // Tab 5: Extensions Center (`扩展中心`)
+
+    fn paint_tab_extensions_chrome(
+        &self,
+        frame: &mut Frame,
+        c_px: Rect,
+        cap_px: i32,
+        ui: &UiColors,
+        sc: f32,
+    ) {
+        // Header (y: 54..84, aligned with Tabs 1-4).
+        draw_text(
+            frame,
+            RectF::new(190.0, 54.0, 88.0, 30.0),
+            sc,
+            "扩展中心",
+            15.0,
+            ui.text,
+            true,
+            Align::Left,
+        );
+        draw_text(
+            frame,
+            RectF::new(274.0, 56.0, 684.0, 28.0),
+            sc,
+            "统一管理主题包与格式插件；支持直接拖入 .qview-ext / .qview-theme 安装",
+            11.5,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+
+        // Control toolbar (y: 92..126).
+        let seg_track = tab5_seg_track_rect();
+        draw_rbox(
+            frame,
+            seg_track,
+            sc,
+            8.0,
+            Some(ui.stage_bg),
+            Some((ui.border, 1.0, Dash::Solid)),
+        );
+        let inst_label = format!("已安装 ({})", self.installed_exts.len());
+        let subtabs = [
+            (ExtSubTab::Installed, inst_label.as_str()),
+            (ExtSubTab::Discover, "发现商店"),
+        ];
+        for (sub, label) in subtabs {
+            let r = tab5_subtab_rect(sub);
+            let active = self.ext_subtab == sub;
+            let hovered = !active && self.hover == Some(HoverTarget::ExtSubTab(sub));
+            if active {
+                draw_rbox(
+                    frame,
+                    r,
+                    sc,
+                    6.0,
+                    Some(ui.win_bg),
+                    Some((ui.border_strong, 1.0, Dash::Solid)),
+                );
+            } else if hovered {
+                draw_rbox(frame, r, sc, 6.0, Some(ui.surface_hover), None);
+            }
+            draw_text(
+                frame,
+                r,
+                sc,
+                label,
+                11.8,
+                if active { ui.text } else { ui.text_2 },
+                active,
+                Align::Center,
+            );
+        }
+
+        // Middle filter pills: 全部 | 主题 | 插件.
+        let filters = [
+            (ExtFilter::All, "全部"),
+            (ExtFilter::Theme, "主题"),
+            (ExtFilter::Plugin, "插件"),
+        ];
+        for (i, (flt, label)) in filters.into_iter().enumerate() {
+            let r = tab5_filter_rect(i);
+            let active = self.ext_filter == flt;
+            let hovered = !active && self.hover == Some(HoverTarget::ExtFilter(flt));
+            let fill = if active {
+                ui.accent_soft
+            } else if hovered {
+                ui.surface_hover
+            } else {
+                ui.bar_bg
+            };
+            let border = if active {
+                (ui.accent, 1.3, Dash::Solid)
+            } else {
+                (ui.border_strong, 1.0, Dash::Solid)
+            };
+            draw_rbox(frame, r, sc, 7.0, Some(fill), Some(border));
+            draw_text(
+                frame,
+                r,
+                sc,
+                label,
+                11.4,
+                if active { ui.accent } else { ui.text_2 },
+                active,
+                Align::Center,
+            );
+        }
+
+        // Right toolbar actions: [刷新 in Discover] + 导入本地包 + 打开目录.
+        if self.ext_subtab == ExtSubTab::Discover {
+            let loading = matches!(self.store_state, StoreState::Loading);
+            let rf = tab5_refresh_btn_rect();
+            let rf_hot = !loading && self.hover == Some(HoverTarget::ExtRefreshStore);
+            draw_rbox(
+                frame,
+                rf,
+                sc,
+                7.0,
+                Some(if loading {
+                    ui.surface
+                } else if rf_hot {
+                    ui.surface_hover
+                } else {
+                    ui.win_bg
+                }),
+                Some((
+                    if rf_hot { ui.accent } else { ui.border_strong },
+                    1.0,
+                    Dash::Solid,
+                )),
+            );
+            draw_text(
+                frame,
+                rf,
+                sc,
+                if loading { "加载中" } else { "刷新" },
+                11.2,
+                if loading {
+                    ui.text_muted
+                } else if rf_hot {
+                    ui.accent
+                } else {
+                    ui.text_2
+                },
+                false,
+                Align::Center,
+            );
+        }
+
+        let imp = tab5_import_btn_rect();
+        let imp_hot = self.hover == Some(HoverTarget::ExtImportLocal);
+        draw_rbox(
+            frame,
+            imp,
+            sc,
+            7.0,
+            Some(if imp_hot { ui.surface_hover } else { ui.win_bg }),
+            Some((if imp_hot { ui.accent } else { ui.border_strong }, 1.0, Dash::Solid)),
+        );
+        draw_text(
+            frame,
+            imp,
+            sc,
+            "导入本地包",
+            11.4,
+            if imp_hot { ui.accent } else { ui.text },
+            imp_hot,
+            Align::Center,
+        );
+
+        let fld = tab5_folder_btn_rect();
+        let fld_hot = self.hover == Some(HoverTarget::ExtOpenFolder);
+        draw_rbox(
+            frame,
+            fld,
+            sc,
+            7.0,
+            Some(if fld_hot { ui.surface_hover } else { ui.win_bg }),
+            Some((if fld_hot { ui.accent } else { ui.border_strong }, 1.0, Dash::Solid)),
+        );
+        draw_text(
+            frame,
+            fld,
+            sc,
+            "打开目录",
+            11.4,
+            if fld_hot { ui.accent } else { ui.text_2 },
+            false,
+            Align::Center,
+        );
+
+        // Optional inline Plugin SHA-256 Trust Confirmation Banner (y: 136..218).
+        if let Some(pt) = &self.pending_trust {
+            let b = tab5_trust_banner_rect();
+            let (bg, border, title_col, body_col, btn_bg, btn_hover) = if ui.dark {
+                (
+                    Color::hex(0x2B2314),
+                    Color::hex(0xD97706),
+                    Color::hex(0xFBBF24),
+                    Color::hex(0xE5C07B),
+                    Color::hex(0xD97706),
+                    Color::hex(0xB45309),
+                )
+            } else {
+                (
+                    Color::hex(0xFFFBEB),
+                    Color::hex(0xD97706),
+                    Color::hex(0x92400E),
+                    Color::hex(0x78350F),
+                    Color::hex(0xB45309),
+                    Color::hex(0x92400E),
+                )
+            };
+            draw_rbox(frame, b, sc, 9.0, Some(bg), Some((border, 1.3, Dash::Solid)));
+            draw_rbox(
+                frame,
+                RectF::new(b.x + 1.0, b.y + 8.0, 4.0, b.h - 16.0),
+                sc,
+                2.0,
+                Some(border),
+                None,
+            );
+
+            let line1_raw = format!("安全确认 · 格式插件将执行本地转换脚本：{} (v{})", pt.name, pt.version);
+            let line1 = self.truncate_text(&line1_raw, 554.0, 12.2, Family::Sans, true);
+            draw_text(
+                frame,
+                RectF::new(b.x + 16.0, b.y + 8.0, 556.0, 20.0),
+                sc,
+                &line1,
+                12.2,
+                title_col,
+                true,
+                Align::Left,
+            );
+
+            let exts_str = if pt.extensions.is_empty() {
+                "无声明后缀".to_string()
+            } else {
+                pt.extensions.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ")
+            };
+            let line2_raw = format!("声明后缀：{exts_str}   ·   入口文件：{}", pt.entry);
+            let line2 = self.truncate_text(&line2_raw, 554.0, 11.0, Family::Sans, false);
+            draw_text(
+                frame,
+                RectF::new(b.x + 16.0, b.y + 31.0, 556.0, 18.0),
+                sc,
+                &line2,
+                11.0,
+                body_col,
+                false,
+                Align::Left,
+            );
+
+            let sha_raw = format!("SHA-256: {}", pt.sha256);
+            let sha_line = self.truncate_text(&sha_raw, 554.0, 10.2, Family::Mono, false);
+            draw_mono_text(
+                frame,
+                RectF::new(b.x + 16.0, b.y + 53.0, 556.0, 18.0),
+                sc,
+                &sha_line,
+                10.2,
+                body_col,
+                false,
+                Align::Left,
+            );
+
+            let ok_r = tab5_trust_approve_rect();
+            let ok_hot = self.hover == Some(HoverTarget::ExtTrustApprove);
+            draw_rbox(
+                frame,
+                ok_r,
+                sc,
+                7.0,
+                Some(if ok_hot { btn_hover } else { btn_bg }),
+                None,
+            );
+            draw_text(frame, ok_r, sc, "信任并安装", 11.8, Color::WHITE, true, Align::Center);
+
+            let can_r = tab5_trust_cancel_rect();
+            let can_hot = self.hover == Some(HoverTarget::ExtTrustCancel);
+            draw_rbox(
+                frame,
+                can_r,
+                sc,
+                7.0,
+                Some(if can_hot { ui.surface_hover } else { ui.win_bg }),
+                Some((ui.border_strong, 1.0, Dash::Solid)),
+            );
+            draw_text(frame, can_r, sc, "取消", 11.6, ui.text_2, false, Align::Center);
+        }
+
+        // Complete the rounded card container around the clipped `doc_rect` viewport.
+        draw_top_rounded_cap(frame, Rect::new(c_px.x, c_px.y, c_px.w, cap_px), cap_px as f32, ui.stage_bg);
+        draw_bottom_rounded_cap(
+            frame,
+            Rect::new(c_px.x, c_px.bottom() - cap_px, c_px.w, cap_px),
+            cap_px as f32,
+            ui.stage_bg,
+        );
+        let (outline_col, outline_w, outline_dash) = if self.drag_hover {
+            (ui.accent, (2.0 * sc).max(1.5), Dash::Dash)
+        } else {
+            (ui.border_strong, (1.0 * sc).max(1.0), Dash::Solid)
+        };
+        rounded_box(frame, c_px, EXT_CAP_H * sc, None, Some((outline_col, outline_w, outline_dash)));
+
+        // Clean 6px rounded scrollbar thumb ONLY when card count exceeds viewport height.
+        if let Some((_, thumb)) = self.ext_scrollbar_rects() {
+            let hot = self.hover == Some(HoverTarget::ExtScrollbar)
+                || matches!(self.drag, Some(DragState::ExtScrollbar { .. }));
+            draw_rbox(
+                frame,
+                thumb,
+                sc,
+                3.0,
+                Some(if hot { ui.scroll_thumb_hover } else { ui.scroll_thumb }),
+                None,
+            );
+        }
+    }
+
+    fn build_ext_list_frame(&self, ui: &UiColors, sc: f32, doc_w: i32, doc_h: i32) -> Frame {
+        let mut frame = Frame::new(
+            ui.stage_bg,
+            Size { width: doc_w, height: doc_h },
+            Steps { line_x: 1, line_y: 1, page_y: 1, wheel_y: 1 },
+        );
+        let clip = self.ext_list_clip_rect();
+        let local_clip = RectF::new(0.0, 0.0, clip.w, clip.h);
+
+        match self.ext_subtab {
+            ExtSubTab::Installed => {
+                if self.installed_exts.is_empty() {
+                    self.paint_ext_empty_installed(&mut frame, local_clip, ui, sc);
+                    return frame;
+                }
+                let indices = self.filtered_installed_indices();
+                if indices.is_empty() {
+                    self.paint_ext_filtered_empty(&mut frame, local_clip, true, ui, sc);
+                    return frame;
+                }
+                for (vis_idx, real_idx) in indices.into_iter().enumerate() {
+                    let card_win = self.ext_card_rect(vis_idx);
+                    let card = RectF::new(card_win.x - clip.x, card_win.y - clip.y, card_win.w, card_win.h);
+                    if card.bottom() < -4.0 || card.y > local_clip.h + 4.0 {
+                        continue;
+                    }
+                    if let Some(ext) = self.installed_exts.get(real_idx) {
+                        self.paint_installed_ext_card(&mut frame, card, real_idx, ext, ui, sc);
+                    }
+                }
+            }
+            ExtSubTab::Discover => match &self.store_state {
+                StoreState::Idle | StoreState::Loading => {
+                    draw_text(
+                        &mut frame,
+                        RectF::new(40.0, local_clip.cy() - 24.0, local_clip.w - 80.0, 24.0),
+                        sc,
+                        "正在连接在线扩展商店...",
+                        13.5,
+                        ui.text,
+                        true,
+                        Align::Center,
+                    );
+                    draw_text(
+                        &mut frame,
+                        RectF::new(40.0, local_clip.cy() + 6.0, local_clip.w - 80.0, 20.0),
+                        sc,
+                        "依次尝试 GitHub Raw 与 jsDelivr CDN 镜像源（仅 HTTPS 传输）",
+                        11.4,
+                        ui.text_muted,
+                        false,
+                        Align::Center,
+                    );
+                }
+                StoreState::Error(err) => {
+                    draw_text(
+                        &mut frame,
+                        RectF::new(40.0, local_clip.cy() - 52.0, local_clip.w - 80.0, 24.0),
+                        sc,
+                        "暂时无法加载在线扩展商店",
+                        13.8,
+                        ui.text,
+                        true,
+                        Align::Center,
+                    );
+                    let err_line = self.truncate_text(err, local_clip.w - 120.0, 11.2, Family::Sans, false);
+                    draw_text(
+                        &mut frame,
+                        RectF::new(60.0, local_clip.cy() - 22.0, local_clip.w - 120.0, 20.0),
+                        sc,
+                        &err_line,
+                        11.2,
+                        ui.text_muted,
+                        false,
+                        Align::Center,
+                    );
+                    draw_text(
+                        &mut frame,
+                        RectF::new(60.0, local_clip.cy() + 1.0, local_clip.w - 120.0, 18.0),
+                        sc,
+                        "您仍可直接拖入本地 .qview-ext 或 .qview-theme 文件安装",
+                        10.8,
+                        ui.text_muted,
+                        false,
+                        Align::Center,
+                    );
+                    let retry_r = tab5_store_retry_rect(local_clip);
+                    let retry_hot = self.hover == Some(HoverTarget::ExtStoreRetry);
+                    let retry_bg = if retry_hot {
+                        mix(ui.accent, if ui.dark { Color::WHITE } else { Color::BLACK }, 0.12)
+                    } else {
+                        ui.accent
+                    };
+                    draw_rbox(&mut frame, retry_r, sc, 7.0, Some(retry_bg), None);
+                    draw_text(&mut frame, retry_r, sc, "重试加载", 11.8, ui.accent_fg, true, Align::Center);
+                }
+                StoreState::Loaded(items) => {
+                    let indices = self.filtered_store_indices();
+                    if indices.is_empty() {
+                        self.paint_ext_filtered_empty(&mut frame, local_clip, false, ui, sc);
+                        return frame;
+                    }
+                    for (vis_idx, real_idx) in indices.into_iter().enumerate() {
+                        let card_win = self.ext_card_rect(vis_idx);
+                        let card = RectF::new(card_win.x - clip.x, card_win.y - clip.y, card_win.w, card_win.h);
+                        if card.bottom() < -4.0 || card.y > local_clip.h + 4.0 {
+                            continue;
+                        }
+                        if let Some(item) = items.get(real_idx) {
+                            self.paint_store_item_card(&mut frame, card, real_idx, item, ui, sc);
+                        }
+                    }
+                }
+            },
+        }
+        frame
+    }
+
+    fn paint_ext_empty_installed(&self, frame: &mut Frame, local_clip: RectF, ui: &UiColors, sc: f32) {
+        let icon_r = RectF::new(local_clip.cx() - 24.0, local_clip.cy() - 86.0, 48.0, 48.0);
+        draw_drop_zone_icon(frame, icon_r, sc, ui.text_muted);
+
+        draw_text(
+            frame,
+            RectF::new(40.0, local_clip.cy() - 28.0, local_clip.w - 80.0, 24.0),
+            sc,
+            "暂无已安装扩展",
+            14.0,
+            ui.text,
+            true,
+            Align::Center,
+        );
+        draw_text(
+            frame,
+            RectF::new(40.0, local_clip.cy() + 2.0, local_clip.w - 80.0, 22.0),
+            sc,
+            "将 .qview-ext 或 .qview-theme 拖入此处，或切换到「发现商店」一键安装",
+            11.6,
+            ui.text_muted,
+            false,
+            Align::Center,
+        );
+
+        let cta = tab5_empty_discover_rect(local_clip);
+        let cta_hot = self.hover == Some(HoverTarget::ExtEmptyDiscover);
+        let cta_bg = if cta_hot {
+            mix(ui.accent, if ui.dark { Color::WHITE } else { Color::BLACK }, 0.12)
+        } else {
+            ui.accent
+        };
+        draw_rbox(frame, cta, sc, 7.0, Some(cta_bg), None);
+        draw_text(frame, cta, sc, "浏览发现商店", 12.0, ui.accent_fg, true, Align::Center);
+
+        let imp = tab5_empty_import_rect(local_clip);
+        let imp_hot = self.hover == Some(HoverTarget::ExtEmptyImport);
+        draw_rbox(
+            frame,
+            imp,
+            sc,
+            7.0,
+            Some(if imp_hot { ui.surface_hover } else { ui.win_bg }),
+            Some((if imp_hot { ui.accent } else { ui.border_strong }, 1.0, Dash::Solid)),
+        );
+        draw_text(
+            frame,
+            imp,
+            sc,
+            "导入本地扩展",
+            11.8,
+            if imp_hot { ui.accent } else { ui.text },
+            false,
+            Align::Center,
+        );
+    }
+
+    fn paint_ext_filtered_empty(
+        &self,
+        frame: &mut Frame,
+        local_clip: RectF,
+        is_installed: bool,
+        ui: &UiColors,
+        sc: f32,
+    ) {
+        let msg = if is_installed {
+            "当前筛选分类下暂无已安装扩展"
+        } else {
+            "当前筛选分类下暂无可发现的扩展"
+        };
+        draw_text(
+            frame,
+            RectF::new(40.0, local_clip.cy() - 18.0, local_clip.w - 80.0, 24.0),
+            sc,
+            msg,
+            13.0,
+            ui.text_muted,
+            false,
+            Align::Center,
+        );
+        let btn = tab5_filter_show_all_rect(local_clip);
+        let hot = self.hover == Some(HoverTarget::ExtFilterShowAll);
+        draw_rbox(
+            frame,
+            btn,
+            sc,
+            7.0,
+            Some(if hot { ui.surface_hover } else { ui.win_bg }),
+            Some((if hot { ui.accent } else { ui.border_strong }, 1.0, Dash::Solid)),
+        );
+        draw_text(
+            frame,
+            btn,
+            sc,
+            "查看全部",
+            11.6,
+            if hot { ui.accent } else { ui.text },
+            false,
+            Align::Center,
+        );
+    }
+
+    fn paint_ext_swatches(&self, frame: &mut Frame, start_x: f32, cy: f32, swatches: &[Color], ui: &UiColors, sc: f32) {
+        for (i, &col) in swatches.iter().take(5).enumerate() {
+            let cx = start_x + i as f32 * 14.0;
+            let dot = RectF::new(cx - 5.5, cy - 5.5, 11.0, 11.0);
+            draw_rbox(
+                frame,
+                dot,
+                sc,
+                5.5,
+                Some(col),
+                Some((ui.border_strong, 0.9, Dash::Solid)),
+            );
+        }
+    }
+
+    fn paint_ext_chips(
+        &self,
+        frame: &mut Frame,
+        mut x: f32,
+        y: f32,
+        max_right: f32,
+        exts: &[String],
+        ui: &UiColors,
+        sc: f32,
+    ) {
+        let style = TextStyle {
+            size: (9.8 * sc).round().max(9.0) as i32,
+            family: Family::Mono,
+            ..TextStyle::default()
+        };
+        let mut shown = 0usize;
+        for ext in exts.iter().take(4) {
+            let lbl = format!(".{ext}");
+            let w = ((self.gdi.text_width(&lbl, &style) as f32 / sc) + 10.0).clamp(28.0, 74.0);
+            if x + w > max_right {
+                break;
+            }
+            let chip = RectF::new(x, y, w, 18.0);
+            draw_rbox(frame, chip, sc, 5.0, Some(ui.surface), Some((ui.border, 0.9, Dash::Solid)));
+            draw_mono_text(frame, chip, sc, &lbl, 9.8, ui.text_2, false, Align::Center);
+            x += w + 5.0;
+            shown += 1;
+        }
+        let remain = exts.len().saturating_sub(shown);
+        if remain > 0 && x + 28.0 <= max_right {
+            let more = RectF::new(x, y, 28.0, 18.0);
+            draw_rbox(frame, more, sc, 5.0, Some(ui.surface), None);
+            draw_mono_text(frame, more, sc, &format!("+{remain}"), 9.6, ui.text_muted, false, Align::Center);
+        }
+    }
+
+    fn paint_installed_ext_card(
+        &self,
+        frame: &mut Frame,
+        card: RectF,
+        real_idx: usize,
+        ext: &InstalledExt,
+        ui: &UiColors,
+        sc: f32,
+    ) {
+        let is_active_theme = ext.manifest.theme.is_some() && self.draft.ui.custom_theme == ext.manifest.id;
+        let is_bundle = ext.manifest.kind == ExtKind::Bundle;
+        let has_theme = ext.manifest.theme.is_some();
+        let has_plugin = ext.manifest.plugin.is_some();
+        let theme_locked = self.is_locked("ui", "custom_theme");
+
+        let border = if is_active_theme {
+            (ui.accent, 1.6, Dash::Solid)
+        } else {
+            (ui.border_strong, 1.0, Dash::Solid)
+        };
+        draw_rbox(frame, card, sc, 9.0, Some(ui.win_bg), Some(border));
+
+        // Top row (y + 10..28): palette swatches or plugin pill + extension chips.
+        if let Some(colors) = ext.manifest.theme {
+            let sw = colors.swatches();
+            self.paint_ext_swatches(frame, card.x + 17.5, card.y + 19.0, &sw, ui, sc);
+            if let Some(ref spec) = ext.manifest.plugin {
+                self.paint_ext_chips(frame, card.x + 92.0, card.y + 10.0, card.right() - 72.0, &spec.extensions, ui, sc);
+            }
+            let tag = if is_bundle { "组合扩展" } else { "主题包" };
+            let tag_r = RectF::new(card.right() - 66.0, card.y + 10.0, 54.0, 18.0);
+            draw_rbox(
+                frame,
+                tag_r,
+                sc,
+                9.0,
+                Some(if is_active_theme { ui.accent_soft } else { ui.surface }),
+                None,
+            );
+            draw_text(
+                frame,
+                tag_r,
+                sc,
+                tag,
+                9.8,
+                if is_active_theme { ui.accent } else { ui.text_muted },
+                is_active_theme,
+                Align::Center,
+            );
+        } else {
+            let pill_r = RectF::new(card.x + 12.0, card.y + 10.0, 56.0, 18.0);
+            draw_rbox(frame, pill_r, sc, 9.0, Some(ui.accent_soft), None);
+            draw_text(frame, pill_r, sc, "格式插件", 9.8, ui.accent, true, Align::Center);
+            if let Some(ref spec) = ext.manifest.plugin {
+                self.paint_ext_chips(frame, card.x + 74.0, card.y + 10.0, card.right() - 12.0, &spec.extensions, ui, sc);
+            }
+        }
+
+        // Middle row: Name + vX.Y · Author.
+        let meta_raw = format!("v{} · {}", ext.manifest.version, ext.manifest.author);
+        let meta = self.truncate_text(&meta_raw, 132.0, 10.4, Family::Sans, false);
+        let name = self.truncate_text(&ext.manifest.name, 204.0, 12.8, Family::Sans, true);
+        let name_col = if has_plugin && !has_theme && !ext.enabled {
+            ui.text_muted
+        } else {
+            ui.text
+        };
+        draw_text(
+            frame,
+            RectF::new(card.x + 12.0, card.y + 31.0, 206.0, 20.0),
+            sc,
+            &name,
+            12.8,
+            name_col,
+            true,
+            Align::Left,
+        );
+        draw_text(
+            frame,
+            RectF::new(card.right() - 144.0, card.y + 32.0, 132.0, 18.0),
+            sc,
+            &meta,
+            10.4,
+            ui.text_muted,
+            false,
+            Align::Right,
+        );
+
+        // Description row.
+        let desc_src = if ext.manifest.description.trim().is_empty() {
+            if has_plugin {
+                "本地格式转换插件扩展"
+            } else {
+                "自定义界面配色主题扩展"
+            }
+        } else {
+            ext.manifest.description.as_str()
+        };
+        let desc = self.truncate_text(desc_src, card.w - 24.0, 11.0, Family::Sans, false);
+        draw_text(
+            frame,
+            RectF::new(card.x + 12.0, card.y + 52.0, card.w - 24.0, 17.0),
+            sc,
+            &desc,
+            11.0,
+            ui.text_2,
+            false,
+            Align::Left,
+        );
+
+        // Bottom row: Status / toggles / Apply + Uninstall.
+        if has_theme {
+            if is_bundle && has_plugin {
+                let sw_r = ext_card_plugin_toggle_rect(card, true);
+                draw_toggle_state(
+                    frame,
+                    sw_r,
+                    sc,
+                    if ext.enabled { GroupState::AllOn } else { GroupState::AllOff },
+                    false,
+                    ui,
+                );
+                draw_text(
+                    frame,
+                    RectF::new(sw_r.right() + 6.0, card.y + 75.0, 120.0, 20.0),
+                    sc,
+                    if ext.enabled { "插件已启用" } else { "插件已停用" },
+                    10.4,
+                    ui.text_muted,
+                    false,
+                    Align::Left,
+                );
+            } else {
+                let mode_tag = if ext.manifest.theme.is_some_and(|c| c.dark) {
+                    "深色主题 · 纯配色"
+                } else {
+                    "浅色主题 · 纯配色"
+                };
+                draw_text(
+                    frame,
+                    RectF::new(card.x + 12.0, card.y + 75.0, 196.0, 20.0),
+                    sc,
+                    mode_tag,
+                    10.4,
+                    ui.text_muted,
+                    false,
+                    Align::Left,
+                );
+            }
+
+            let apply_r = ext_card_theme_btn_rect(card);
+            let apply_hot = !theme_locked && self.hover == Some(HoverTarget::ExtCardPrimary(real_idx));
+            if is_active_theme {
+                let fill = if theme_locked {
+                    ui.surface
+                } else if apply_hot {
+                    mix(ui.accent, if ui.dark { Color::WHITE } else { Color::BLACK }, 0.12)
+                } else {
+                    ui.accent
+                };
+                draw_rbox(frame, apply_r, sc, 6.0, Some(fill), None);
+                draw_text(
+                    frame,
+                    apply_r,
+                    sc,
+                    "当前使用",
+                    11.0,
+                    if theme_locked { ui.text_muted } else { ui.accent_fg },
+                    true,
+                    Align::Center,
+                );
+            } else {
+                let fill = if theme_locked {
+                    ui.surface
+                } else if apply_hot {
+                    ui.accent_soft
+                } else {
+                    ui.surface
+                };
+                let brd = if theme_locked {
+                    (ui.border, 1.0, Dash::Solid)
+                } else if apply_hot {
+                    (ui.accent, 1.2, Dash::Solid)
+                } else {
+                    (ui.border_strong, 1.0, Dash::Solid)
+                };
+                draw_rbox(frame, apply_r, sc, 6.0, Some(fill), Some(brd));
+                draw_text(
+                    frame,
+                    apply_r,
+                    sc,
+                    "应用",
+                    11.2,
+                    if theme_locked {
+                        ui.text_muted
+                    } else if apply_hot {
+                        ui.accent
+                    } else {
+                        ui.text
+                    },
+                    apply_hot,
+                    Align::Center,
+                );
+            }
+        } else if has_plugin {
+            let status_txt = if ext.trusted_entry_sha256.is_none() {
+                "缺少信任指纹，请重新安装".to_string()
+            } else if ext.enabled {
+                let out_lbl = ext
+                    .manifest
+                    .plugin
+                    .as_ref()
+                    .map(|p| p.output.label())
+                    .unwrap_or("文档");
+                format!("已启用 · 输出 {out_lbl}")
+            } else {
+                "已停用".to_string()
+            };
+            let status_col = if ext.trusted_entry_sha256.is_none() {
+                if ui.dark { Color::hex(0xFBBF24) } else { Color::hex(0xB45309) }
+            } else {
+                ui.text_muted
+            };
+            draw_text(
+                frame,
+                RectF::new(card.x + 12.0, card.y + 75.0, 224.0, 20.0),
+                sc,
+                &status_txt,
+                10.4,
+                status_col,
+                false,
+                Align::Left,
+            );
+            let sw_r = ext_card_plugin_toggle_rect(card, false);
+            draw_toggle_state(
+                frame,
+                sw_r,
+                sc,
+                if ext.enabled { GroupState::AllOn } else { GroupState::AllOff },
+                false,
+                ui,
+            );
+        }
+
+        // Bottom-right "卸载" button.
+        let un_r = ext_card_uninstall_btn_rect(card);
+        let un_hot = self.hover == Some(HoverTarget::ExtCardUninstall(real_idx));
+        let danger_fg = if un_hot {
+            Color::WHITE
+        } else {
+            ui.text_muted
+        };
+        let un_fill = if un_hot { ui.danger_hover } else { ui.win_bg };
+        let un_border = if un_hot { ui.danger_hover } else { ui.border_strong };
+        draw_rbox(frame, un_r, sc, 6.0, Some(un_fill), Some((un_border, 1.0, Dash::Solid)));
+        draw_text(frame, un_r, sc, "卸载", 11.0, danger_fg, un_hot, Align::Center);
+    }
+
+    fn paint_store_item_card(
+        &self,
+        frame: &mut Frame,
+        card: RectF,
+        real_idx: usize,
+        item: &StoreItem,
+        ui: &UiColors,
+        sc: f32,
+    ) {
+        let installed = self.installed_exts.iter().find(|e| e.manifest.id == item.id);
+        let installing = self.installing_ids.contains(&item.id);
+        let is_up_to_date = installed.is_some_and(|e| e.manifest.version == item.version);
+
+        draw_rbox(
+            frame,
+            card,
+            sc,
+            9.0,
+            Some(ui.win_bg),
+            Some((ui.border_strong, 1.0, Dash::Solid)),
+        );
+
+        // Top row: swatches (theme) or plugin pill + extension chips.
+        if item.kind.has_theme() && !item.swatches.is_empty() {
+            self.paint_ext_swatches(frame, card.x + 17.5, card.y + 19.0, &item.swatches, ui, sc);
+            if !item.extensions.is_empty() {
+                self.paint_ext_chips(frame, card.x + 92.0, card.y + 10.0, card.right() - 72.0, &item.extensions, ui, sc);
+            }
+            let tag_r = RectF::new(card.right() - 66.0, card.y + 10.0, 54.0, 18.0);
+            draw_rbox(frame, tag_r, sc, 9.0, Some(ui.surface), None);
+            draw_text(frame, tag_r, sc, item.kind.label(), 9.8, ui.text_muted, false, Align::Center);
+        } else {
+            let pill_r = RectF::new(card.x + 12.0, card.y + 10.0, 56.0, 18.0);
+            draw_rbox(frame, pill_r, sc, 9.0, Some(ui.accent_soft), None);
+            draw_text(frame, pill_r, sc, item.kind.label(), 9.8, ui.accent, true, Align::Center);
+            self.paint_ext_chips(frame, card.x + 74.0, card.y + 10.0, card.right() - 12.0, &item.extensions, ui, sc);
+        }
+
+        // Middle row: Name + vX.Y · Author.
+        let meta_raw = format!("v{} · {}", item.version, item.author);
+        let meta = self.truncate_text(&meta_raw, 132.0, 10.4, Family::Sans, false);
+        let name = self.truncate_text(&item.name, 204.0, 12.8, Family::Sans, true);
+        draw_text(
+            frame,
+            RectF::new(card.x + 12.0, card.y + 31.0, 206.0, 20.0),
+            sc,
+            &name,
+            12.8,
+            ui.text,
+            true,
+            Align::Left,
+        );
+        draw_text(
+            frame,
+            RectF::new(card.right() - 144.0, card.y + 32.0, 132.0, 18.0),
+            sc,
+            &meta,
+            10.4,
+            ui.text_muted,
+            false,
+            Align::Right,
+        );
+
+        // Description row.
+        let desc = self.truncate_text(&item.description, card.w - 24.0, 11.0, Family::Sans, false);
+        draw_text(
+            frame,
+            RectF::new(card.x + 12.0, card.y + 52.0, card.w - 24.0, 17.0),
+            sc,
+            &desc,
+            11.0,
+            ui.text_2,
+            false,
+            Align::Left,
+        );
+
+        // Bottom row: size & security note + Install / Installed / Downloading button.
+        let size_part = if item.size_bytes > 0 {
+            format!("{} · ", format_bytes(item.size_bytes))
+        } else {
+            String::new()
+        };
+        let sec_hint = if item.kind.has_plugin() {
+            format!("{size_part}需 SHA-256 信任确认")
+        } else {
+            format!("{size_part}纯配色免执行")
+        };
+        draw_text(
+            frame,
+            RectF::new(card.x + 12.0, card.y + 75.0, 240.0, 20.0),
+            sc,
+            &sec_hint,
+            10.4,
+            ui.text_muted,
+            false,
+            Align::Left,
+        );
+
+        let btn = ext_card_store_btn_rect(card);
+        let hot = self.hover == Some(HoverTarget::ExtCardPrimary(real_idx));
+        if installing {
+            draw_rbox(frame, btn, sc, 6.0, Some(ui.surface), Some((ui.border, 1.0, Dash::Solid)));
+            draw_text(frame, btn, sc, "下载中...", 11.0, ui.text_muted, false, Align::Center);
+        } else if is_up_to_date {
+            draw_rbox(frame, btn, sc, 6.0, Some(ui.surface), Some((ui.border, 1.0, Dash::Solid)));
+            draw_text(frame, btn, sc, "已安装", 11.0, ui.text_muted, false, Align::Center);
+        } else if installed.is_some() {
+            let fill = if hot { ui.accent } else { ui.accent_soft };
+            let fg = if hot { ui.accent_fg } else { ui.accent };
+            draw_rbox(frame, btn, sc, 6.0, Some(fill), Some((ui.accent, 1.1, Dash::Solid)));
+            draw_text(frame, btn, sc, "更新扩展", 11.2, fg, true, Align::Center);
+        } else {
+            let fill = if hot {
+                mix(ui.accent, if ui.dark { Color::WHITE } else { Color::BLACK }, 0.12)
+            } else {
+                ui.accent
+            };
+            draw_rbox(frame, btn, sc, 6.0, Some(fill), None);
+            draw_text(frame, btn, sc, "一键安装", 11.2, ui.accent_fg, true, Align::Center);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4440,6 +6725,18 @@ impl Customizer {
             }
             return None;
         }
+        if self.show_about {
+            if about_license_rect().contains(x, y) {
+                return Some(HoverTarget::AboutLicense);
+            }
+            if about_notices_rect().contains(x, y) {
+                return Some(HoverTarget::AboutNotices);
+            }
+            if about_close_rect().contains(x, y) {
+                return Some(HoverTarget::AboutClose);
+            }
+            return None;
+        }
         if topbar_close_rect().contains(x, y) {
             return Some(HoverTarget::Close);
         }
@@ -4455,7 +6752,19 @@ impl Customizer {
         if nav_reset_rect().contains(x, y) {
             return Some(HoverTarget::ResetDefaults);
         }
-        for (i, tab) in [Tab::Layout, Tab::Appearance, Tab::Preview, Tab::HotkeysAndFormats].into_iter().enumerate() {
+        if nav_about_rect().contains(x, y) {
+            return Some(HoverTarget::NavAbout);
+        }
+        for (i, tab) in [
+            Tab::Layout,
+            Tab::Appearance,
+            Tab::Preview,
+            Tab::HotkeysAndFormats,
+            Tab::Extensions,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if nav_tab_rect(i).contains(x, y) {
                 return Some(HoverTarget::NavTab(tab));
             }
@@ -4497,6 +6806,9 @@ impl Customizer {
                 None
             }
             Tab::Appearance => {
+                if tab2_export_btn_rect().contains(x, y) {
+                    return Some(HoverTarget::ExportTheme);
+                }
                 for (i, s) in Scheme::ALL.into_iter().enumerate() {
                     if tab2_scheme_card_rect(i).contains(x, y) {
                         return Some(HoverTarget::SchemeCard(s));
@@ -4582,6 +6894,115 @@ impl Customizer {
                 }
                 None
             }
+            Tab::Extensions => {
+                if tab5_subtab_rect(ExtSubTab::Installed).contains(x, y) {
+                    return Some(HoverTarget::ExtSubTab(ExtSubTab::Installed));
+                }
+                if tab5_subtab_rect(ExtSubTab::Discover).contains(x, y) {
+                    return Some(HoverTarget::ExtSubTab(ExtSubTab::Discover));
+                }
+                for (i, flt) in [ExtFilter::All, ExtFilter::Theme, ExtFilter::Plugin].into_iter().enumerate() {
+                    if tab5_filter_rect(i).contains(x, y) {
+                        return Some(HoverTarget::ExtFilter(flt));
+                    }
+                }
+                if self.ext_subtab == ExtSubTab::Discover && tab5_refresh_btn_rect().contains(x, y) {
+                    return Some(HoverTarget::ExtRefreshStore);
+                }
+                if tab5_import_btn_rect().contains(x, y) {
+                    return Some(HoverTarget::ExtImportLocal);
+                }
+                if tab5_folder_btn_rect().contains(x, y) {
+                    return Some(HoverTarget::ExtOpenFolder);
+                }
+                if self.pending_trust.is_some() {
+                    if tab5_trust_approve_rect().contains(x, y) {
+                        return Some(HoverTarget::ExtTrustApprove);
+                    }
+                    if tab5_trust_cancel_rect().contains(x, y) {
+                        return Some(HoverTarget::ExtTrustCancel);
+                    }
+                }
+                if let Some((track, _)) = self.ext_scrollbar_rects() {
+                    if track.inflate(4.0).contains(x, y) {
+                        return Some(HoverTarget::ExtScrollbar);
+                    }
+                }
+                let clip = self.ext_list_clip_rect();
+                if !clip.contains(x, y) {
+                    return None;
+                }
+                match self.ext_subtab {
+                    ExtSubTab::Installed => {
+                        if self.installed_exts.is_empty() {
+                            if tab5_empty_discover_rect(clip).contains(x, y) {
+                                return Some(HoverTarget::ExtEmptyDiscover);
+                            }
+                            if tab5_empty_import_rect(clip).contains(x, y) {
+                                return Some(HoverTarget::ExtEmptyImport);
+                            }
+                            return None;
+                        }
+                        let indices = self.filtered_installed_indices();
+                        if indices.is_empty() {
+                            if tab5_filter_show_all_rect(clip).contains(x, y) {
+                                return Some(HoverTarget::ExtFilterShowAll);
+                            }
+                            return None;
+                        }
+                        for (vis_idx, real_idx) in indices.into_iter().enumerate() {
+                            let card = self.ext_card_rect(vis_idx);
+                            if card.bottom() < clip.y || card.y > clip.bottom() || !card.contains(x, y) {
+                                continue;
+                            }
+                            let Some(ext) = self.installed_exts.get(real_idx) else { continue };
+                            if ext_card_uninstall_btn_rect(card).contains(x, y) {
+                                return Some(HoverTarget::ExtCardUninstall(real_idx));
+                            }
+                            if ext.manifest.theme.is_some() && ext_card_theme_btn_rect(card).contains(x, y) {
+                                return Some(HoverTarget::ExtCardPrimary(real_idx));
+                            }
+                            if ext.manifest.plugin.is_some() {
+                                let is_bundle = ext.manifest.kind == ExtKind::Bundle;
+                                if ext_card_plugin_toggle_rect(card, is_bundle).inflate(3.0).contains(x, y) {
+                                    return Some(HoverTarget::ExtCardToggle(real_idx));
+                                }
+                            }
+                            return None;
+                        }
+                        None
+                    }
+                    ExtSubTab::Discover => match &self.store_state {
+                        StoreState::Error(_) => {
+                            if tab5_store_retry_rect(clip).contains(x, y) {
+                                return Some(HoverTarget::ExtStoreRetry);
+                            }
+                            None
+                        }
+                        StoreState::Loaded(_) => {
+                            let indices = self.filtered_store_indices();
+                            if indices.is_empty() {
+                                if tab5_filter_show_all_rect(clip).contains(x, y) {
+                                    return Some(HoverTarget::ExtFilterShowAll);
+                                }
+                                return None;
+                            }
+                            for (vis_idx, real_idx) in indices.into_iter().enumerate() {
+                                let card = self.ext_card_rect(vis_idx);
+                                if card.bottom() < clip.y || card.y > clip.bottom() || !card.contains(x, y) {
+                                    continue;
+                                }
+                                if ext_card_store_btn_rect(card).contains(x, y) {
+                                    return Some(HoverTarget::ExtCardPrimary(real_idx));
+                                }
+                                return None;
+                            }
+                            None
+                        }
+                        _ => None,
+                    },
+                }
+            }
         }
     }
 
@@ -4598,6 +7019,32 @@ impl Customizer {
                     WinAction::None
                 }
                 _ => WinAction::None,
+            };
+        }
+        if self.show_about {
+            return match hit {
+                Some(HoverTarget::AboutLicense) => WinAction::OpenBundledDoc {
+                    candidates: &["LICENSE.txt", "LICENSE"],
+                    label: "LICENSE.txt",
+                },
+                Some(HoverTarget::AboutNotices) => WinAction::OpenBundledDoc {
+                    candidates: &["THIRD-PARTY-NOTICES.txt"],
+                    label: "THIRD-PARTY-NOTICES.txt",
+                },
+                Some(HoverTarget::AboutClose) => {
+                    self.show_about = false;
+                    self.hover = None;
+                    self.invalidate();
+                    WinAction::None
+                }
+                _ => {
+                    if !about_modal_rect().contains(x, y) {
+                        self.show_about = false;
+                        self.hover = None;
+                        self.invalidate();
+                    }
+                    WinAction::None
+                }
             };
         }
 
@@ -4635,6 +7082,8 @@ impl Customizer {
                     self.hotkey_error = None;
                     if t == Tab::Preview {
                         self.word_cache = scan_word_cache();
+                    } else if t == Tab::Extensions {
+                        self.refresh_installed_exts();
                     }
                     self.invalidate();
                 }
@@ -4642,6 +7091,12 @@ impl Customizer {
             }
             Some(HoverTarget::ResetDefaults) => {
                 self.reset_defaults();
+                WinAction::None
+            }
+            Some(HoverTarget::NavAbout) => {
+                self.show_about = true;
+                self.hover = None;
+                self.invalidate();
                 WinAction::None
             }
             Some(HoverTarget::ToggleLabels) => {
@@ -4702,10 +7157,27 @@ impl Customizer {
                 WinAction::None
             }
             Some(HoverTarget::AccentChip(accent)) => {
+                if !self.draft.ui.custom_theme.trim().is_empty() {
+                    if self.is_locked("ui", "custom_theme") {
+                        self.show_toast("外部主题已被管理员锁定，无法切回内置强调色");
+                        self.invalidate();
+                        return WinAction::None;
+                    }
+                    self.draft.ui.custom_theme.clear();
+                    if !self.is_locked("view", "theme") {
+                        self.draft.theme = if self.draft.ui.scheme.is_dark() {
+                            Choice::Dark
+                        } else {
+                            Choice::Light
+                        };
+                    }
+                }
                 self.draft.ui.accent = accent;
+                theme::title_bar(self.hwnd, self.ui_colors().dark);
                 self.invalidate();
                 WinAction::None
             }
+            Some(HoverTarget::ExportTheme) => self.build_export_theme_action(),
             Some(HoverTarget::WinSizeSeg(ws)) => {
                 match ws {
                     WinSize::Custom => {
@@ -4878,9 +7350,113 @@ impl Customizer {
                 }
                 WinAction::None
             }
-            Some(HoverTarget::ModalCancel | HoverTarget::ModalDiscard | HoverTarget::ModalSaveClose) | None => {
+            Some(HoverTarget::ExtSubTab(sub)) => {
+                if self.ext_subtab != sub {
+                    self.ext_subtab = sub;
+                    self.ext_scroll_y = 0.0;
+                    if sub == ExtSubTab::Installed {
+                        self.refresh_installed_exts();
+                        self.invalidate();
+                        return WinAction::None;
+                    }
+                    // Lazily fetch online store catalog ONLY when Discover is opened while Idle.
+                    if matches!(self.store_state, StoreState::Idle) {
+                        self.store_state = StoreState::Loading;
+                        self.invalidate();
+                        return WinAction::FetchStoreCatalog;
+                    }
+                    self.clamp_ext_scroll();
+                    self.invalidate();
+                }
                 WinAction::None
             }
+            Some(HoverTarget::ExtFilter(flt)) => {
+                if self.ext_filter != flt {
+                    self.ext_filter = flt;
+                    self.ext_scroll_y = 0.0;
+                    self.clamp_ext_scroll();
+                    self.invalidate();
+                }
+                WinAction::None
+            }
+            Some(HoverTarget::ExtFilterShowAll) => {
+                self.ext_filter = ExtFilter::All;
+                self.ext_scroll_y = 0.0;
+                self.clamp_ext_scroll();
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::ExtImportLocal | HoverTarget::ExtEmptyImport) => WinAction::PickLocalExtension,
+            Some(HoverTarget::ExtOpenFolder) => match &self.ext_root {
+                Some(dir) => WinAction::OpenExtensionsDir(dir.clone()),
+                None => {
+                    self.show_toast("无法定位 QView 扩展目录");
+                    self.invalidate();
+                    WinAction::None
+                }
+            },
+            Some(HoverTarget::ExtRefreshStore | HoverTarget::ExtStoreRetry) => {
+                if !matches!(self.store_state, StoreState::Loading) {
+                    self.store_state = StoreState::Loading;
+                    self.ext_scroll_y = 0.0;
+                    self.invalidate();
+                    WinAction::FetchStoreCatalog
+                } else {
+                    WinAction::None
+                }
+            }
+            Some(HoverTarget::ExtEmptyDiscover) => {
+                self.ext_subtab = ExtSubTab::Discover;
+                self.ext_scroll_y = 0.0;
+                if matches!(self.store_state, StoreState::Idle | StoreState::Error(_)) {
+                    self.store_state = StoreState::Loading;
+                    self.invalidate();
+                    WinAction::FetchStoreCatalog
+                } else {
+                    self.clamp_ext_scroll();
+                    self.invalidate();
+                    WinAction::None
+                }
+            }
+            Some(HoverTarget::ExtTrustApprove) => self.approve_pending_trust(),
+            Some(HoverTarget::ExtTrustCancel) => {
+                self.pending_trust = None;
+                self.clamp_ext_scroll();
+                self.invalidate();
+                WinAction::None
+            }
+            Some(HoverTarget::ExtScrollbar) => {
+                if let Some((track, thumb)) = self.ext_scrollbar_rects() {
+                    let grab_offset_y = if y >= thumb.y && y <= thumb.bottom() {
+                        y - thumb.y
+                    } else {
+                        let max_s = self.ext_max_scroll();
+                        let travel = (track.h - thumb.h).max(1.0);
+                        let new_top = (y - thumb.h * 0.5 - track.y).clamp(0.0, travel);
+                        self.ext_scroll_y = (new_top / travel * max_s).clamp(0.0, max_s);
+                        thumb.h * 0.5
+                    };
+                    self.drag = Some(DragState::ExtScrollbar { grab_offset_y });
+                    self.invalidate();
+                    return WinAction::Capture;
+                }
+                WinAction::None
+            }
+            Some(HoverTarget::ExtCardPrimary(real_idx)) => match self.ext_subtab {
+                ExtSubTab::Installed => self.apply_or_clear_installed_theme(real_idx),
+                ExtSubTab::Discover => self.trigger_store_install(real_idx),
+            },
+            Some(HoverTarget::ExtCardToggle(real_idx)) => self.toggle_installed_plugin(real_idx),
+            Some(HoverTarget::ExtCardUninstall(real_idx)) => self.uninstall_installed_ext(real_idx),
+            Some(
+                HoverTarget::ModalCancel
+                | HoverTarget::ModalDiscard
+                | HoverTarget::ModalSaveClose
+                | HoverTarget::AboutLicense
+                | HoverTarget::AboutNotices
+                | HoverTarget::AboutClose,
+            )
+            | None => WinAction::None,
         }
     }
 
@@ -4974,6 +7550,15 @@ impl Customizer {
                 let next_h = slider_value_from_x(x, tab2_height_track_rect(), WIN_H_MIN, WIN_H_MAX, WIN_SIZE_STEP);
                 self.set_custom_height(next_h);
                 DragState::HeightSlider
+            }
+            DragState::ExtScrollbar { grab_offset_y } => {
+                if let Some((track, thumb)) = self.ext_scrollbar_rects() {
+                    let max_s = self.ext_max_scroll();
+                    let travel = (track.h - thumb.h).max(1.0);
+                    let top = (y - grab_offset_y - track.y).clamp(0.0, travel);
+                    self.ext_scroll_y = (top / travel * max_s).clamp(0.0, max_s);
+                }
+                DragState::ExtScrollbar { grab_offset_y }
             }
         }
     }
@@ -5113,7 +7698,7 @@ impl Customizer {
     fn update_cursor(&self) {
         let hcursor = unsafe {
             match &self.drag {
-                Some(DragState::WidthSlider | DragState::HeightSlider) => {
+                Some(DragState::WidthSlider | DragState::HeightSlider | DragState::ExtScrollbar { .. }) => {
                     LoadCursorW(None, IDC_HAND).unwrap_or_default()
                 }
                 Some(_) => cursor::closed_hand(),
@@ -5133,6 +7718,12 @@ impl Customizer {
                     Some(HoverTarget::EnableAllTypes) if !self.can_enable_all_types() => {
                         LoadCursorW(None, IDC_ARROW).unwrap_or_default()
                     }
+                    Some(HoverTarget::ExtRefreshStore) if matches!(self.store_state, StoreState::Loading) => {
+                        LoadCursorW(None, IDC_ARROW).unwrap_or_default()
+                    }
+                    Some(HoverTarget::ExtCardPrimary(idx)) if !self.ext_primary_clickable(idx) => {
+                        LoadCursorW(None, IDC_ARROW).unwrap_or_default()
+                    }
                     Some(_) => LoadCursorW(None, IDC_HAND).unwrap_or_default(),
                     None => LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 },
@@ -5140,6 +7731,24 @@ impl Customizer {
         };
         unsafe {
             SetCursor(hcursor);
+        }
+    }
+
+    fn ext_primary_clickable(&self, real_idx: usize) -> bool {
+        match self.ext_subtab {
+            ExtSubTab::Installed => !self.is_locked("ui", "custom_theme"),
+            ExtSubTab::Discover => match &self.store_state {
+                StoreState::Loaded(items) => items.get(real_idx).is_some_and(|item| {
+                    if self.installing_ids.contains(&item.id) {
+                        return false;
+                    }
+                    !self
+                        .installed_exts
+                        .iter()
+                        .any(|e| e.manifest.id == item.id && e.manifest.version == item.version)
+                }),
+                _ => false,
+            },
         }
     }
 }
@@ -5188,11 +7797,14 @@ unsafe fn scale_and_res_for_rect(dpi: u32, rect: &RECT) -> (f32, (i32, i32)) {
 }
 
 /// Runs QView's modern zero-scroll Visual Layout Customizer (`qview.exe --settings`).
-pub fn run(_updated_from: Option<&str>) {
+pub fn run(_updated_from: Option<&str>, initial_tab: Option<&str>) {
     unsafe {
-        // Single instance: bring an already-open Settings window forward.
+        // Single instance: bring an already-open Settings window forward (switching tab if asked).
         if let Ok(open) = FindWindowW(CLASS, PCWSTR::null()) {
             if !open.0.is_null() {
+                if let Some(tab_name) = initial_tab.map(str::trim).filter(|s| !s.is_empty()) {
+                    let _ = instance::send(open, SWITCH_SETTINGS_TAB, Some(Path::new(tab_name)));
+                }
                 let _ = ShowWindow(open, SW_RESTORE);
                 let _ = SetForegroundWindow(open);
                 return;
@@ -5262,7 +7874,20 @@ pub fn run(_updated_from: Option<&str>) {
             std::ptr::from_ref(&corner_pref).cast(),
             std::mem::size_of::<u32>() as u32,
         );
-        theme::title_bar(hwnd, draft.ui.scheme.is_dark());
+        let ext_root = extensions::extensions_dir();
+        let installed_exts = ext_root
+            .as_deref()
+            .map(extensions::list_installed)
+            .unwrap_or_default();
+        let init_dark = installed_exts
+            .iter()
+            .find(|e| !draft.ui.custom_theme.is_empty() && e.manifest.id == draft.ui.custom_theme)
+            .and_then(|e| e.manifest.theme)
+            .map(|c| c.dark)
+            .unwrap_or_else(|| draft.ui.scheme.is_dark());
+        theme::title_bar(hwnd, init_dark);
+
+        let start_tab = initial_tab.and_then(Tab::from_arg).unwrap_or(Tab::Layout);
 
         let mut app = Customizer {
             hwnd,
@@ -5277,7 +7902,7 @@ pub fn run(_updated_from: Option<&str>) {
             draft,
             autostart_committed: autostart,
             autostart_draft: autostart,
-            tab: Tab::Layout,
+            tab: start_tab,
             hover: None,
             drag: None,
             flips: HashMap::new(),
@@ -5285,7 +7910,17 @@ pub fn run(_updated_from: Option<&str>) {
             toast: None,
             word_cache: scan_word_cache(),
             office: detect_office_availability(),
+            ext_root,
+            installed_exts,
+            ext_subtab: ExtSubTab::Installed,
+            ext_filter: ExtFilter::All,
+            ext_scroll_y: 0.0,
+            store_state: StoreState::Idle,
+            installing_ids: Vec::new(),
+            pending_trust: None,
+            drag_hover: false,
             confirm_close: false,
+            show_about: false,
             editing: None,
             editing_select_all: false,
             caret_visible: false,
@@ -5325,6 +7960,29 @@ fn lparam_xy(lparam: LPARAM, scale: f32) -> (f32, f32) {
     (x / scale, y / scale)
 }
 
+fn resolve_bundled_doc(candidates: &[&str]) -> Option<PathBuf> {
+    let exe_dir = super::exe_dir();
+    let mut dirs = Vec::with_capacity(3);
+    if !exe_dir.as_os_str().is_empty() {
+        dirs.push(exe_dir.clone());
+        if let Some(p1) = exe_dir.parent() {
+            dirs.push(p1.to_path_buf());
+            if let Some(p2) = p1.parent() {
+                dirs.push(p2.to_path_buf());
+            }
+        }
+    }
+    for dir in dirs {
+        for &name in candidates {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// Runs side-effectful Win32/disk/IPC actions strictly AFTER `APP.borrow_mut()` has been dropped,
 /// eliminating RefCell reentrancy during `SendMessageTimeoutW` (`RELOAD_SETTINGS`) or `DestroyWindow`.
 unsafe fn execute_win_action(hwnd: HWND, action: WinAction) {
@@ -5342,8 +8000,91 @@ unsafe fn execute_win_action(hwnd: HWND, action: WinAction) {
         WinAction::OpenConfig(path) => {
             tray::open_in_notepad(&path);
         }
+        WinAction::OpenBundledDoc { candidates, label } => {
+            if let Some(path) = resolve_bundled_doc(candidates) {
+                tray::open_in_notepad(&path);
+            } else {
+                with_app(|a| {
+                    a.show_toast(format!("未在程序目录找到 {label}"));
+                    a.invalidate();
+                });
+            }
+        }
         WinAction::OpenStartupSettings => {
             super::package::open_startup_settings();
+        }
+        WinAction::ExportTheme { default_name, id, name, ui } => {
+            if let Some(dest) = ext_store::pick_export_theme_file(hwnd, &default_name) {
+                let file_id = dest
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&id);
+                let toml = CustomThemeColors::export_toml(file_id, &name, "QView User", &ui);
+                match std::fs::write(&dest, toml) {
+                    Ok(()) => {
+                        with_app(|a| {
+                            a.show_toast("已导出主题包");
+                            a.invalidate();
+                        });
+                    }
+                    Err(e) => {
+                        with_app(|a| {
+                            a.show_toast(format!("导出主题包失败：{e}"));
+                            a.invalidate();
+                        });
+                    }
+                }
+            }
+        }
+        WinAction::PickLocalExtension => {
+            if let Some(path) = ext_store::pick_extension_file(hwnd) {
+                let next_action = with_app(|a| a.handle_local_package(path)).unwrap_or(WinAction::None);
+                execute_win_action(hwnd, next_action);
+            }
+        }
+        WinAction::OpenExtensionsDir(dir) => {
+            ext_store::open_folder(&dir);
+        }
+        WinAction::FetchStoreCatalog => {
+            ext_store::spawn_fetch_catalog(hwnd, WM_EXT_CATALOG_READY);
+        }
+        WinAction::StartStoreInstall(item) => {
+            ext_store::spawn_install_store_item(hwnd, WM_EXT_INSTALL_DONE, item);
+        }
+        WinAction::PersistExtensionChange {
+            path,
+            edits,
+            committed_custom_theme,
+            reload_helper,
+        } => {
+            let mut saved_ok = true;
+            if !edits.is_empty() {
+                if let Some(cfg_path) = &path {
+                    if let Err(e) = super::settings_save::locked(|| settings::save_edits(cfg_path, &edits)) {
+                        with_app(|a| {
+                            a.show_toast(format!("保存扩展配置失败：{e}"));
+                            a.invalidate();
+                        });
+                        return;
+                    }
+                } else {
+                    saved_ok = false;
+                }
+            }
+            if saved_ok {
+                if let Some(new_id) = committed_custom_theme {
+                    with_app(|a| {
+                        a.committed.ui.custom_theme = new_id;
+                        a.invalidate();
+                    });
+                }
+            }
+            if reload_helper {
+                if let Some(helper) = instance::helper_window() {
+                    instance::send(helper, RELOAD_SETTINGS, None);
+                }
+            }
         }
         WinAction::Save(pending) => {
             if !pending.edits.is_empty() {
@@ -5392,6 +8133,89 @@ unsafe fn execute_win_action(hwnd: HWND, action: WinAction) {
 extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_CREATE => {
+                DragAcceptFiles(hwnd, true);
+                LRESULT(0)
+            }
+            WM_COPYDATA => {
+                let Some((tag, data)) = instance::received(lparam) else {
+                    return LRESULT(0);
+                };
+                if tag == SWITCH_SETTINGS_TAB {
+                    let tab_str = data.as_ref().map(|p| p.to_string_lossy());
+                    let switched = tab_str
+                        .as_deref()
+                        .and_then(Tab::from_arg)
+                        .is_some_and(|target| with_app(|a| a.switch_to_tab(target)).unwrap_or(false));
+                    if switched {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    return LRESULT(switched as isize);
+                }
+                LRESULT(0)
+            }
+            WM_DROPFILES => {
+                let hdrop = HDROP(wparam.0 as *mut std::ffi::c_void);
+                let paths = extract_dropped_paths(hdrop);
+                DragFinish(hdrop);
+                let action = with_app(|a| {
+                    a.drag_hover = false;
+                    a.on_files_dropped(paths)
+                })
+                .unwrap_or(WinAction::None);
+                execute_win_action(hwnd, action);
+                LRESULT(0)
+            }
+            WM_EXT_CATALOG_READY => {
+                if lparam.0 != 0 {
+                    let res = *Box::from_raw(lparam.0 as *mut Result<Vec<StoreItem>, String>);
+                    with_app(|a| {
+                        match res {
+                            Ok(items) => {
+                                a.store_state = StoreState::Loaded(items);
+                            }
+                            Err(err) => {
+                                a.store_state = StoreState::Error(err);
+                            }
+                        }
+                        a.clamp_ext_scroll();
+                        a.invalidate();
+                    });
+                }
+                LRESULT(0)
+            }
+            WM_EXT_INSTALL_DONE => {
+                if lparam.0 != 0 {
+                    let (id, res) = *Box::from_raw(lparam.0 as *mut (String, Result<InstalledExt, String>));
+                    let action = with_app(|a| a.on_store_install_done(id, res)).unwrap_or(WinAction::None);
+                    execute_win_action(hwnd, action);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as i16) as f32;
+                with_app(|a| {
+                    if a.tab == Tab::Extensions && !a.confirm_close && !a.show_about {
+                        let max_s = a.ext_max_scroll();
+                        if max_s > 0.5 {
+                            let next = (a.ext_scroll_y - (delta / 120.0) * 52.0).clamp(0.0, max_s);
+                            if (next - a.ext_scroll_y).abs() > 0.1 {
+                                a.ext_scroll_y = next;
+                                let mut pt = POINT::default();
+                                if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                                    let lx = pt.x as f32 / a.scale;
+                                    let ly = pt.y as f32 / a.scale;
+                                    a.hover = a.hit_test(lx, ly);
+                                    a.update_cursor();
+                                }
+                                a.invalidate();
+                            }
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
             // Remove standard non-client borders while keeping native Win11 DWM shadow & rounded corners.
             WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
             WM_NCACTIVATE => LRESULT(1),
@@ -5403,7 +8227,7 @@ extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 };
                 let _ = ScreenToClient(hwnd, &mut pt);
                 let is_caption = with_app(|a| {
-                    if a.drag.is_some() || a.confirm_close {
+                    if a.drag.is_some() || a.confirm_close || a.show_about {
                         return false;
                     }
                     let lx = pt.x as f32 / a.scale;
@@ -5617,8 +8441,13 @@ extern "system" fn customizer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let cw = (rc.right - rc.left).max(1);
                 let ch = (rc.bottom - rc.top).max(1);
                 with_app(|a| {
-                    let frame = a.build_frame(cw, ch);
-                    paint_on_canvas(hdc, &mut a.canvas, &a.gdi, &frame, rc);
+                    if a.tab == Tab::Extensions {
+                        let (bg, doc_frame, doc_rect, chrome_frame) = a.build_ext_composite(cw, ch);
+                        paint_composite(hdc, &mut a.canvas, &a.gdi, bg, &doc_frame, doc_rect, &chrome_frame, rc, None);
+                    } else {
+                        let frame = a.build_frame(cw, ch);
+                        paint_on_canvas(hdc, &mut a.canvas, &a.gdi, &frame, rc);
+                    }
                 });
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
@@ -6045,5 +8874,75 @@ mod tests {
         let clear_btn = tab3_clear_cache_btn_rect();
         assert!(open_btn.y >= c3.y && open_btn.bottom() < clear_btn.y);
         assert!(clear_btn.bottom() <= c3.bottom());
+    }
+
+    #[test]
+    fn tab5_geometry_and_custom_theme_dirty_tracking() {
+        let footer_y = LOGICAL_H - FOOTER_H;
+        // 5th nav tab fits well above Reset Defaults button.
+        let nav4 = nav_tab_rect(4);
+        assert!(nav4.bottom() < nav_reset_rect().y - 100.0);
+
+        // Toolbar buttons sit strictly within 190..958 without horizontal overlap.
+        let seg = tab5_seg_track_rect();
+        let flt0 = tab5_filter_rect(0);
+        let flt2 = tab5_filter_rect(2);
+        let rf = tab5_refresh_btn_rect();
+        let imp = tab5_import_btn_rect();
+        let fld = tab5_folder_btn_rect();
+        assert!(seg.right() < flt0.x);
+        assert!(flt2.right() < rf.x);
+        assert!(rf.right() < imp.x);
+        assert!(imp.right() < fld.x);
+        assert!((fld.right() - 958.0).abs() < 0.01);
+
+        // Container bounds with and without inline trust banner stay cleanly above footer.
+        let c_normal = tab5_container_rect(false);
+        let trust = tab5_trust_banner_rect();
+        let c_trust = tab5_container_rect(true);
+        assert_eq!((c_normal.y, c_normal.bottom()), (136.0, 614.0));
+        assert!(trust.bottom() < c_trust.y);
+        assert_eq!(c_trust.bottom(), 614.0);
+        assert!(c_normal.bottom() <= footer_y - 16.0);
+
+        // 2-column card grid fits inside container width and 8 cards fit with zero scrollbar.
+        let clip_h = c_normal.h - EXT_CAP_H * 2.0;
+        assert!(EXT_PAD_X + EXT_CARD_W * 2.0 + EXT_COL_GAP <= c_normal.w - 14.0);
+        assert!(ext_grid_content_height(8) <= clip_h);
+        assert!(ext_grid_content_height(9) > clip_h);
+
+        // `ui.custom_theme` participates in dirty tracking and respects admin locks.
+        let committed = Settings::default();
+        let mut draft = committed.clone();
+        draft.ui.custom_theme = "nord-frost".to_string();
+        assert!(settings_is_dirty(&draft, &committed, &[]));
+        assert!(!settings_is_dirty(&draft, &committed, &[("ui", "custom_theme")]));
+    }
+
+    #[test]
+    fn about_modal_and_tab_arg_geometry() {
+        assert_eq!(Tab::from_arg("layout"), Some(Tab::Layout));
+        assert_eq!(Tab::from_arg("Appearance"), Some(Tab::Appearance));
+        assert_eq!(Tab::from_arg("preview"), Some(Tab::Preview));
+        assert_eq!(Tab::from_arg("hotkeys"), Some(Tab::HotkeysAndFormats));
+        assert_eq!(Tab::from_arg("  extensions  "), Some(Tab::Extensions));
+        assert_eq!(Tab::from_arg("unknown"), None);
+
+        let footer_y = LOGICAL_H - FOOTER_H;
+        let reset = nav_reset_rect();
+        let about = nav_about_rect();
+        assert!(reset.bottom() < about.y);
+        assert!(about.bottom() <= footer_y - 4.0);
+        assert!(about.x >= 0.0 && about.right() < NAV_W);
+
+        let modal = about_modal_rect();
+        let lic = about_license_rect();
+        let not = about_notices_rect();
+        let cls = about_close_rect();
+        assert!(modal.x > 0.0 && modal.right() < LOGICAL_W);
+        assert!(modal.y > 0.0 && modal.bottom() < LOGICAL_H);
+        assert!(lic.x >= modal.x && lic.right() < not.x);
+        assert!(not.right() < cls.x && cls.right() <= modal.right());
+        assert!(lic.bottom() <= modal.bottom() && cls.bottom() <= modal.bottom());
     }
 }

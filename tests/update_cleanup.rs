@@ -8,7 +8,7 @@ use support::TempDir;
 #[test]
 fn only_the_two_old_files_go() {
     let dir = TempDir::new("cleanup");
-    let keep = ["qlite.exe", "pdfium.dll", "settings.toml", "LICENSE.txt", "other.old", "qlite.exe.new", "qlite.exe.old.bak", "notes.txt"];
+    let keep = ["qview.exe", "pdfium.dll", "settings.toml", "LICENSE.txt", "other.old", "qview.exe.new", "qview.exe.old.bak", "notes.txt"];
     for name in keep.iter().chain(STALE.iter()) {
         std::fs::write(dir.join(name), "x").unwrap();
     }

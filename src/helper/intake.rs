@@ -13,12 +13,14 @@ use std::path::{Path, PathBuf};
 
 use super::Event;
 use crate::handover::{
-    parse_copy_out, parse_decoder_request, parse_file_request, parse_query_default_app, parse_save,
-    parse_sibling_request, parse_viewer_path_request, parse_word_pdf_request, virustotal_url, CopyOutRequest,
-    DecoderRequest, FileRequest, SiblingRequest, ViewerPathRequest, WordPdfRequest, COPY_OUT, COPY_TEXT,
-    FILE_REQUEST, LOOK_UP_HASH, NAVIGATE_SIBLING, OPEN_EXTERNAL, OPEN_SETTINGS, PINNED, PIN_REFUSED,
-    QUERY_DEFAULT_APP, RELOAD_SETTINGS, RETIRED, REVEAL_EXPLORER, SAVE_SETTING, SPAWN_DECODER, UNPINNED,
-    WORD_PDF_REQUEST,
+    parse_copy_out, parse_decoder_request, parse_file_request, parse_install_ext_request,
+    parse_plugin_convert_request, parse_query_default_app, parse_save, parse_sibling_request,
+    parse_viewer_path_request, parse_word_pdf_request, virustotal_url, CopyOutRequest,
+    DecoderRequest, FileRequest, InstallExtRequest, PluginConvertRequest, SiblingRequest,
+    ViewerPathRequest, WordPdfRequest, COPY_OUT, COPY_TEXT, FILE_REQUEST, INSTALL_EXTENSION,
+    LOOK_UP_HASH, NAVIGATE_SIBLING, OPEN_EXTERNAL, OPEN_SETTINGS, PINNED, PIN_REFUSED,
+    PLUGIN_CONVERT_REQUEST, QUERY_DEFAULT_APP, RELOAD_SETTINGS, RETIRED, REVEAL_EXPLORER,
+    SAVE_SETTING, SPAWN_DECODER, UNPINNED, WORD_PDF_REQUEST,
 };
 
 /// Which of the Helper's windows the message reached.
@@ -50,8 +52,10 @@ pub enum Request {
     RevealExplorer(ViewerPathRequest),
     /// Navigate to previous or next sibling file in the same folder (verified caller + anchor).
     NavigateSibling(SiblingRequest),
-    /// Open the QView settings and layout customizer window.
-    OpenSettings,
+    /// Open the QView settings and layout customizer window (optional target tab name).
+    OpenSettings(Option<String>),
+    /// Install an extension package currently previewed by the Viewer (verified caller + anchor + SHA-256).
+    InstallExtension(InstallExtRequest),
     /// Query the friendly default application name for an extension and reply to `hwnd`.
     QueryDefaultApp { hwnd: isize, ext: String },
     /// Start a photo decoder. Which process the handles may come from is the broker's check.
@@ -60,6 +64,8 @@ pub enum Request {
     File(FileRequest),
     /// Convert a Word document to an exact print-page PDF in the background.
     WordPdf(WordPdfRequest),
+    /// Convert a file through a trusted installed extension plugin in the background.
+    PluginConvert(PluginConvertRequest),
 }
 
 /// The request in a message with `tag` and `data` that reached `window`, or None to refuse it.
@@ -69,6 +75,7 @@ pub fn read(window: Window, tag: usize, data: Option<&str>) -> Option<Request> {
             SPAWN_DECODER => parse_decoder_request(data?).map(Request::SpawnDecoder),
             FILE_REQUEST => parse_file_request(data?).map(Request::File),
             WORD_PDF_REQUEST => parse_word_pdf_request(data?).map(Request::WordPdf),
+            PLUGIN_CONVERT_REQUEST => parse_plugin_convert_request(data?).map(Request::PluginConvert),
             _ => None,
         },
         Window::Helper => match tag {
@@ -84,7 +91,15 @@ pub fn read(window: Window, tag: usize, data: Option<&str>) -> Option<Request> {
             OPEN_EXTERNAL => parse_viewer_path_request(data?).map(Request::OpenExternal),
             REVEAL_EXPLORER => parse_viewer_path_request(data?).map(Request::RevealExplorer),
             NAVIGATE_SIBLING => parse_sibling_request(data?).map(Request::NavigateSibling),
-            OPEN_SETTINGS => Some(Request::OpenSettings),
+            OPEN_SETTINGS => {
+                let tab = data.map(str::trim).filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 24
+                        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+                });
+                Some(Request::OpenSettings(tab.map(str::to_string)))
+            }
+            INSTALL_EXTENSION => parse_install_ext_request(data?).map(Request::InstallExtension),
             QUERY_DEFAULT_APP => parse_query_default_app(data?).map(|(hwnd, ext)| Request::QueryDefaultApp { hwnd, ext }),
             _ => None,
         },
@@ -216,8 +231,12 @@ mod tests {
 
     #[test]
     fn open_settings_and_query_default_app_only_on_helper() {
-        assert!(matches!(read(Window::Helper, OPEN_SETTINGS, None), Some(Request::OpenSettings)));
-        assert!(matches!(read(Window::Helper, OPEN_SETTINGS, Some("")), Some(Request::OpenSettings)));
+        assert!(matches!(read(Window::Helper, OPEN_SETTINGS, None), Some(Request::OpenSettings(None))));
+        assert!(matches!(read(Window::Helper, OPEN_SETTINGS, Some("")), Some(Request::OpenSettings(None))));
+        assert!(matches!(
+            read(Window::Helper, OPEN_SETTINGS, Some("extensions")),
+            Some(Request::OpenSettings(Some(ref t))) if t == "extensions"
+        ));
         assert!(read(Window::DecoderBroker, OPEN_SETTINGS, None).is_none());
 
         let q = query_default_app(0x1234, ".md");

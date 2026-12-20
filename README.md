@@ -1,164 +1,163 @@
-# qlite
+# QView
 
-**A small, fast file previewer for Windows.** Select a file in Explorer, press <kbd>Space</kbd>, and see
-what's in it. Inspired by [QuickLook](https://github.com/QL-Win/QuickLook), built to stay light on
-shared hosts.
+**现代极速、极低内存占用的 Windows 空格文件预览器。** 在资源管理器中选中任意文件，按下 `Space`，即刻无感预览。
 
-<a href="https://apps.microsoft.com/detail/9N6T4GPWXMWF"><img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200" alt="Get it from Microsoft"></a>
+> **开源致谢与修改声明（GPL-3.0 §5(a)）**：本项目于 **2026-12** 基于 **[DavidMoffatt-web/qlite](https://github.com/DavidMoffatt-web/qlite)**（`v0.3.0`，`GPL-3.0-or-later`）深度修改与派生重构。QView 完整保留了上游约 3 MB 常驻内存、纯原生 Rust 渲染与 Windows AppContainer 沙箱隔离的核心引擎，并在此基础上全面重建了现代交互界面、DOCX/PPTX 后台无感精确打印页引擎、中文排版与 GBK/IME 适配、LaTeX/Mermaid/HTML/Hex 文档内核、拖拽式布局定制器以及统一扩展中心。遵循 `GPL-3.0-or-later` 协议开源发布。
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hero-dark.webp">
-  <img alt="qlite previewing a PDF report, a spreadsheet, an email with a picture, and a photo" src="assets/screenshots/hero-light.webp">
-</picture>
+---
 
-## Why qlite
+## 界面预览
 
-I wrote it because of how QuickLook behaves on our shared Citrix host. Every preview of an Office
-document or PDF went through the Windows preview handlers (prevhost.exe), at around 200 MB per user
-while a preview is open. With many users on a host, the RAM balloons.
+| Markdown 原生排版（含目录、LaTeX 与 Mermaid） | DOCX 后台无感精确打印页模式 |
+| --- | --- |
+| ![QView Markdown 预览](assets/screenshots/preview-md.png) | ![QView DOCX 精确预览](assets/screenshots/preview-docx.png) |
 
-qlite keeps one small process per user in the background, at a few MB, which only listens for the
-preview key. Each preview runs in its own process and draws the file itself, so Word, PowerPoint and
-Outlook files never load Office or prevhost.
+| 拖拽式布局定制器与外观设置 | 统一扩展中心（主题包 / 格式插件 / 官方商店） |
+| --- | --- |
+| ![QView 布局设置](assets/screenshots/settings-layout.png) | ![QView 扩展中心](assets/screenshots/settings-extensions.png) |
 
-Built with AI assistance, reviewed and tested by me.
+---
 
-## Highlights
+## 横向对比：QView vs QuickLook vs PowerToys Peek vs 上游 qlite
 
-- **Fast.** A median of 39 ms from key press to finished preview in [our benchmark](BENCHMARKS.md).
-- **Light.** A few MB in the background and 10 MB median while previewing. No GPU needed.
-- **No Office required.** Word, Excel, PowerPoint, Outlook and PDF files are drawn by qlite itself.
-- **Careful with files.** Previews run in a sandbox, never go online and never change or delete
-  your files. See [Security and privacy](docs/security-and-privacy.md).
-- **Works where you are.** Explorer, the desktop, Open/Save dialogs, and (experimental) other
-  [file managers](docs/file-managers.md).
-- **Ready for shared hosts.** One read-only copy for everyone, settings an administrator can lock,
-  and updates without signing users out. See [Installing on a shared host](docs/shared-host.md).
+| 对比维度 | QView v1.0 | QuickLook 4.x | PowerToys Peek | 上游 qlite 0.3.0 |
+| --- | --- | --- | --- | --- |
+| 后台常驻内存 | **约 3 - 4 MB** | 约 200 - 280 MB | 约 1.5 - 2.8 GB | 约 3.5 MB |
+| 依赖 WebView2 / Electron | **否（纯原生 Rust + DirectWrite/GDI）** | 部分插件依赖 | 是（WinUI 3 + WebView2） | 否 |
+| 预览进程沙箱隔离 | **Windows AppContainer + 低完整性** | 无 | 无 | Windows AppContainer |
+| DOCX / PPTX 排版还原 | **双模：内置秒开 + 后台无感精确打印页缓存** | 依赖 Office/第三方插件 | 依赖预览宿主 | 仅内置基础排版 |
+| Markdown 增强 | **目录大纲 + LaTeX 公式 + 原生矢量 Mermaid + AI 思考折叠** | 基础渲染 | 基础渲染 | 基础渲染 |
+| HTML / 二进制 Hex 查看 | **HTML 渲染/源码双模 + 虚拟化 Hex 十六进制视图** | 仅 HTML / 需插件 | 仅基础视图 | 仅源码 / 文件卡片 |
+| 中文与 GBK / IME 体验 | **GBK/ANSI 自动解码 + CJK 精确折行 + IME 组合输入** | 依赖系统组件 | 一般 | 英文优先 |
+| 界面布局与扩展生态 | **拖拽式工具栏布局 + 主题包/插件统一扩展中心** | 插件生态（.NET） | 不可定制 | 仅固定经典界面 |
 
-## Benchmark
+---
 
-All three previewers, one after the other on the same Windows 11 PC on 2026-12-15, each opening the
-174 files of our benchmark set (Office, PDF, mail, pictures, text, archives, plus newer types such as
-code, notebooks, SQLite, epub, disc images and torrents) from File Explorer:
+## 核心特性
 
-| | qlite 0.3.0 | QuickLook 4.5 | PowerToys Peek 0.102 |
-|---|---:|---:|---:|
-| Files with a real preview (of 174) | **160** | 154 | 136 |
-| Key press to finished preview (median) | **39 ms** | 336 ms | 221 ms |
-| Peak RAM while previewing (median) | **10 MB** | 537 MB | 1.74 GB |
-| Resident after all the previews | **3.5 MB** | 283 MB | 2.82 GB |
+| 模块 | 能力亮点 |
+| --- | --- |
+| 极致轻量与安全 | 后台常驻约 3 MB 内存，零 WebView2 依赖；每个预览窗口独立运行在 Windows AppContainer 沙箱与内存上限 JobObject 中，只读访问授权文件，预览过程永不联网、不改写原文件。 |
+| Office 双模精确预览 | DOCX / PPTX 默认极速内置直出，同时由后台隔离 Worker 无感调用本机 Office COM 导出原汁原味精确打印页 PDF 并写入本地磁盘缓存，二次打开毫秒级直出；未安装 Office 时自动优雅保留原生渲染。 |
+| 富文档与开发者引擎 | 原生支持 LaTeX 数学公式、纯 Rust 矢量 Mermaid 流程图/时序图/状态图/饼图、HTML 渲染与源码双模切换、超大文件虚拟化 Hex 十六进制检视（支持十六进制与 ASCII 双模搜索）、JSON 结构大纲与 Diff 着色视图。 |
+| 媒体与图片增强 | 原生支持 GIF / WebP 动图播放、照片 EXIF 信息与自动方向校正、图片与 PDF 旋转、缩放平移，以及同目录前后文件快速切换。 |
+| 中文深度适配 | 文本、CSV 与 HTML 自动识别 UTF-8 / GBK / 系统 ANSI 编码不乱码；中文标点与 CJK 字符精确折行；全文 `Ctrl+F` 搜索完整支持中文输入法（IME）组合输入与高亮定位；界面全中文本地化。 |
+| 布局定制与统一扩展中心 | 可视化拖拽定制工具栏按钮（外露/溢出区）、工具栏停靠位置、目录侧栏与窗口默认尺寸；内置统一扩展中心，一键安装 `.qview-theme` 配色主题包与 `.qview-ext` 格式转换插件（官方首发含 4 套护眼主题 + XMind 导图大纲 + GGUF 模型头检视器）。 |
 
-Each median is over the files that app really previewed, less 8 audio and video files (a clip that
-plays only settles when it ends). File cards, error messages and files shown as source text don't
-count; every preview was checked by screenshot. "Resident" is after the 117-file main set. qlite 0.3.0
-runs every preview in a locked-down Windows AppContainer; that cost no time and about 1 MB against the
-same test of an older qlite. CPU time is left out this time: for QuickLook and Peek the script counted
-their resident process's CPU since it started rather than per preview (qlite's median was 16 ms, as
-before). On the 126 files all three really previewed, qlite was the fastest on all
-but two (a 12-megapixel HEIC photo and a 10-bit AVIF, where Peek was quicker) and used the least memory on all
-but one.
-
-That one is qlite's weak spot: a 45-megapixel HEIC photo takes 1.46 GB while it decodes. Without extra
-codecs from the Microsoft Store, Windows can't play ogg, opus, flv, ogv or aiff in a desktop program,
-and HTML files and very large Markdown files are shown as source. [BENCHMARKS.md](BENCHMARKS.md) has the
-method, every file, and [where qlite is weaker](BENCHMARKS.md#where-qlite-is-weaker).
+---
 
 ## What it previews
 
-| Kind | Formats |
-|---|---|
-| Documents | PDF, Word (docx, doc, rtf, odt), PowerPoint (pptx, ppt), OpenDocument slides (odp), e-books (epub), Jupyter notebooks (ipynb) |
-| Spreadsheets and data | xlsx, xls, xlsb, ods, csv, SQLite databases (sqlite, db: the tables and their first rows) |
-| Email | Outlook msg, eml |
-| Pictures | jpg, png, gif, bmp, HEIC, AVIF, WebP, multi-page TIFF, icons, WMF/EMF, JPEG XR, SVG, Illustrator (ai), EPS (the preview saved in it), Photoshop (psd, psb), camera RAW (cr2, cr3, nef, arw, dng, raf, rw2 and more) |
-| Audio and video | mp3, m4a, wav, flac, wma, ogg, opus, aiff, mp4, mov, mkv, wmv, avi, webm, mpg, ts, flv and more, using the decoders Windows already has, on the CPU |
-| Text and code | plain text, Markdown, JSON, XML, source code coloured in about 20 languages, and any file that starts like text (README, Makefile, .bashrc) |
-| Archives | the files inside zip, 7z, rar, tar, gz, xz, bz2, disc images (iso), and zip-based packages (jar, apk, nupkg, vsix, whl, msix), as a folder tree; click a file (in anything but rar) to preview it there, or Ctrl/Shift+click files and folders and copy them out with Copy to… |
-| Other | fonts (ttf, otf, ttc, woff, woff2), programs and installers (exe, dll, msi: version, maker and signer, never run), certificates (cer, crt, pem, p7b, pfx), torrents (name, size, info hash, trackers and files), calendar and contact files, folders |
+QView 开箱即用支持以下所有原生文件类别，且均可在设置中按类型独立开关：
 
-Anything else gets a card with the file's name, type, size and date. Office documents won't look
-exactly as they do in Office: text, formatting, tables and pictures come through, while charts and
-embedded objects show as a labelled box.
+| 类别 | 支持格式 |
+| --- | --- |
+| 文档与电子书 | PDF, Word (docx, doc, rtf, odt), PowerPoint (pptx, ppt), OpenDocument 演示文稿 (odp), 电子书 (epub), Jupyter 笔记本 (ipynb) |
+| 表格与数据库 | 电子表格 (xlsx, xlsm, xlsb, xls, ods), csv, tsv, SQLite 数据库 (sqlite, db 只读表结构与数据行) |
+| 邮件与日程 | Outlook 邮件 (msg, eml), calendar 日程邀请 (ics), contact 联系人名片 (vcf) |
+| 图片与矢量图 | png, jpg, gif (动图), bmp, WebP (含动图), HEIC, AVIF, 多页 TIFF, ICO, WMF/EMF, JPEG XR, SVG, Illustrator (ai), EPS, Photoshop (psd, psb), 相机 RAW (cr2, cr3, nef, arw, dng, raf, rw2 等) |
+| 音频与视频 | 音频 (mp3, m4a, aac, wav, flac, wma, ogg, opus, aiff), 视频 (mp4, mov, mkv, wmv, avi, webm, mpg, ts, flv 等，基于系统内置解码器) |
+| 文本、代码与网页 | text 纯文本, 日志, Markdown (含 LaTeX 与 Mermaid), HTML (渲染/源码双模), JSON, XML, Diff/Patch 及 20+ 种主流编程语言高亮 |
+| 压缩包与镜像 | zip, 7z, rar, tar, gz, xz, bz2, ISO 光盘镜像及各类 ZIP 容器 (jar, apk, nupkg, vsix, whl, msix)，树状目录浏览、内嵌文件直览与安全拷出 |
+| 专业与系统文件 | fonts 字体 (ttf, otf, ttc, woff, woff2), 可执行程序与安装包元数据 (exe, dll, msi 仅只读解析签名与版本，永不运行), certificates 证书 (cer, crt, pem, p7b, pfx), torrents 种子元数据, folders 文件夹列表，以及任意未知文件的 File Card / 强制纯文本 / Hex 十六进制视图 |
+| 官方与社区扩展 | 通过 `.qview-ext` 插件扩展任意自定义格式（官方商店首发提供 XMind `.xmind` 导图大纲与大语言模型 `.gguf` 头部检视器，在扩展中心一键安装或离线拖入） |
 
-## Get started
+---
 
-The easiest way is [qlite on the Microsoft Store](https://apps.microsoft.com/detail/9N6T4GPWXMWF).
-The Store copy is signed, starts with Windows and updates itself. It can lag a few days behind a new
-release while the Store checks it.
+## 快速开始
 
-Or use the zip, which also suits a portable copy or a shared host:
+### 方式一：下载 Release 便携包（推荐）
 
-1. Download `qlite-<version>-win-x64.zip` from
-   [Releases](https://github.com/DavidMoffatt-web/qlite/releases/latest).
-2. Right-click the zip, choose **Properties**, tick **Unblock** and press OK.
-3. Unzip it to a folder of your own, for example `%LOCALAPPDATA%\qlite`. Keep `pdfium.dll` next to
-   `qlite.exe`.
-4. Run `qlite.exe`. It goes to the tray. Choose **Start with Windows** there to keep it running.
+1. 前往 [Releases](https://github.com/waw666waw666/QView/releases/latest) 下载 `QView-<version>-win-x64.zip`。
+2. 右键压缩包 -> **属性** -> 勾选 **解除锁定（Unblock）** 后解压到任意目录（例如 `C:\Tools\QView`），保持 `pdfium.dll` 与 `qview.exe` 位于同一目录。
+3. 双击运行 `qview.exe`（程序将最小化常驻系统托盘）；右键托盘图标可开启 **开机自启** 或打开 **设置**。
+4. （可选）如需将 QView 注册到资源管理器右键「打开方式」列表，可在仓库根目录执行：
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Mode register-open-with -DeployDir "C:\Tools\QView"
+   ```
 
-qlite runs on 64-bit Windows and needs no installer. Release zips are built from the tagged source
-by [the build workflow](.github/workflows/build.yml) on GitHub's runners. The exe is not code-signed,
-so see the [FAQ](#faq) if Windows warns you.
+> **便携模式**：在 `qview.exe` 同目录新建一个空的 `settings.toml`，所有设置与扩展将自动保存在当前目录，方便随 U 盘携带。
 
-Installing for many users on Citrix or RDS? Follow [Installing on a shared host](docs/shared-host.md).
+---
 
-## Shortcuts
+## 常用快捷键
 
-| Key | Action |
-|---|---|
-| <kbd>Space</kbd> | Open the preview, or close it (the key can be changed in Settings) |
-| <kbd>Esc</kbd> | Close the preview, even a pinned one |
-| <kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd> or a click | Move to another file in Explorer; the preview follows |
-| <kbd>P</kbd> | Pin the preview, so it stays open while you look at other files |
-| <kbd>F</kbd> | Switch between fill and fit |
-| <kbd>Ctrl</kbd>+<kbd>Wheel</kbd> | Zoom; drag to pan when zoomed |
-| <kbd>Ctrl</kbd>+<kbd>A</kbd>, <kbd>Ctrl</kbd>+<kbd>C</kbd> | Select and copy text |
-| <kbd>Enter</kbd> | Play or pause audio and video |
-| <kbd>F5</kbd> | Reload the file |
+| 快捷键 | 功能 |
+| --- | --- |
+| `Space` | 打开或关闭当前选中文件的预览（可在设置中修改为 `Ctrl+Space`、`F3` 等） |
+| `Esc` | 关闭预览窗口（包括已置顶窗口） |
+| `方向键` / 单击文件 | 在资源管理器中切换文件，预览窗口实时跟随 |
+| `P` | 置顶/取消置顶当前预览窗口 |
+| `F` | 切换填充宽度（Fill）与完整适应（Fit） |
+| `Ctrl` + `滚轮` | 缩放页面或图片；缩放后支持鼠标拖拽平移 |
+| `Ctrl` + `F` | 文档内搜索（支持中文 IME 与结果高亮跳转） |
+| `Ctrl` + `A` / `Ctrl` + `C` | 选定并复制正文文本 |
+| `Enter` | 播放或暂停音视频 |
+| `F5` | 重新加载当前文件 |
 
-## Documentation
+---
 
-- [Settings](docs/settings.md): the settings window and file, preview key, theme, portable mode
-- [Installing on a shared host](docs/shared-host.md): Program Files copy, settings for everyone, admin updates and rollback
-- [Other file managers](docs/file-managers.md): Everything, File Pilot, One Commander, RustyFiles, Arke, Total Commander and others
-- [Security and privacy](docs/security-and-privacy.md): the sandbox, memory limits, the update check
-- [Privacy policy](PRIVACY.md): what qlite stores and sends (nothing about you)
-- [Building from source](docs/building.md): on GitHub or Linux/WSL, and measuring it yourself
-- [Benchmarks](BENCHMARKS.md): qlite vs QuickLook and PowerToys Peek, in full
+## 从源码构建
 
-## FAQ
+环境要求：64 位 Windows、Rust 工具链（Stable）、Windows 10/11 SDK（含 `rc.exe`）。
 
-**Windows says "Windows protected your PC".**
-qlite isn't code-signed. Click **More info**, then **Run anyway**. Unblocking the zip before you
-unzip it (step 2 above) usually avoids the warning. On a managed PC, AppLocker or similar rules may
-block unsigned programs; your IT team can allow `qlite.exe` by its path or file hash. Or
-[build it yourself](docs/building.md).
+```powershell
+# 类型检查
+.\build.ps1 -Mode check
 
-**Do I need Office installed?**
-No. qlite reads Office, Outlook and PDF files itself.
+# 运行单元测试与集成测试
+.\build.ps1 -Mode test
 
-**Does it go online?**
-Only when the settings window opens, to ask github.com for the newest version number. Previews and
-the tray never do. You can turn that check off. The Microsoft Store copy never goes online. See [Security and privacy](docs/security-and-privacy.md).
+# 编译 Release 版本（产出 target\release\qview.exe）
+.\build.ps1 -Mode release
 
-**Can I run it alongside QuickLook?**
-Yes, but both will open a preview when you press Space, and qlite tells you so once. Change qlite's
-preview key in Settings (Ctrl+Space or F3, for example) to keep both.
+# 编译并部署到默认 dist\QView（也可通过 -DeployDir 或环境变量 QVIEW_DEPLOY_DIR 指定目录）
+.\build.ps1 -Mode deploy
+```
 
-**Can I keep it on a USB stick?**
-Yes. Put an empty `settings.toml` next to `qlite.exe` and qlite keeps its settings there. See
-[Settings](docs/settings.md#portable).
+关于 `pdfium.dll`：`build.ps1 -Mode deploy` 会自动从环境变量 `QVIEW_PDFIUM_DLL`、`third_party\pdfium\pdfium.dll`、`dist\pdfium.dll` 或目标部署目录查找并复制，也可通过 `-PdfiumPath` 参数显式传入。
 
-**How do I update?**
-Settings > About shows when a new version is out and offers **Update now**. On a shared host the
-administrator updates the shared copy with `--admin-update`. The Microsoft Store updates its own copy.
+---
 
-**How do I uninstall it?**
-A Store copy uninstalls like any app, from Settings > Apps, which also removes its settings. For
-the zip, untick **Start with Windows** in the tray, choose **Exit**, and delete the folder you unzipped it
-to. Your settings are in `%APPDATA%\qlite`, logs in `%LOCALAPPDATA%\qlite` and a small working folder
-in `%USERPROFILE%\AppData\LocalLow\qlite`; delete those too if you like.
+## 统一扩展中心
 
-## License
+QView 提供开箱即用的统一扩展中心与官方扩展商店：
 
-GPL-3.0-or-later, see `LICENSE`. `THIRD-PARTY-NOTICES.txt` lists the licenses of the Rust crates
-and the libraries bundled in `pdfium.dll`.
+- **官方首发主题（4 套）**：`catppuccin-latte`（奶白浅紫）、`ink-jade`（竹韵宣纸）、`nord-frost`（北欧冷雾）、`tokyo-night`（东京夜色）。
+- **官方首发格式插件（2 款）**：`xmind-outline`（`.xmind` 思维导图转大纲与 Mermaid 流程图）、`gguf-inspector`（`.gguf` 大模型头部零权重加载秒级检视）。
+- **安装方式**：在「设置 -> 扩展中心」直接从官方商店一键安装（自动校验 SHA-256），或选中本地 `.qview-theme` / `.qview-ext` 按空格预览并点击安装。
+
+完整开发规范、安全隔离机制与商店 PR 提交流程请见 **[扩展开发指南](docs/extensions.md)**。
+
+---
+
+## 更多文档
+
+- [从源码构建指南](docs/building.md)：GitHub Actions、Windows 本地与 Linux/WSL 交叉编译说明
+- [扩展开发与分发指南](docs/extensions.md)：`.qview-theme` 与 `.qview-ext` 规范、SHA-256 信任链与商店提交
+- [设置说明](docs/settings.md)：`settings.toml` 配置项、便携模式与热键配置
+- [安全与隐私架构](docs/security-and-privacy.md)：AppContainer 沙箱、内存上限与句柄授权机制
+- [第三方文件管理器支持](docs/file-managers.md)：Everything、File Pilot、One Commander、RustyFiles、Total Commander 等
+- [多用户共享主机部署](docs/shared-host.md)：Citrix / RDS 管理员锁定配置与回滚机制
+- [隐私声明](PRIVACY.md) | [性能基准数据](BENCHMARKS.md)
+
+---
+
+## 开源协议与第三方声明
+
+本项目采用 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 开源，完整条款见 [LICENSE](LICENSE)。上游版权归 `DavidMoffatt-web/qlite` 及其贡献者所有，第三方 Rust Crate 与 `pdfium.dll` 依赖许可清单见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。
+
+---
+
+## English Summary
+
+**QView** is a modern, minimal-RAM Windows spacebar file previewer modified in **2026-12** from **[DavidMoffatt-web/qlite](https://github.com/DavidMoffatt-web/qlite)** (`v0.3.0`, `GPL-3.0-or-later`, GPL-3.0 §5(a) modification notice).
+
+- **Core Architecture**: Preserves upstream `qlite`'s ~3 MB resident Rust engine, zero WebView2 footprint, and per-preview Windows AppContainer sandbox isolation.
+- **What QView Adds**:
+  - **Hybrid Office Exact Print-Page Workflow**: Instant built-in rendering for DOCX/PPTX paired with a background clean Office COM-to-PDF worker and local disk cache for pixel-accurate page fidelity.
+  - **Rich Developer & Document Engines**: Native LaTeX math, pure-Rust vector Mermaid diagrams (flowcharts, sequence, state, pie), dual-mode HTML (rendered + source), virtualized Hex viewer with hex/ASCII search, JSON outline, and diff highlighting.
+  - **Media & CJK Polish**: Animated GIF/WebP playback, EXIF auto-orientation, image/PDF rotation, sibling navigation, automatic UTF-8/GBK/ANSI decoding, accurate CJK line wrapping, and full IME composition in `Ctrl+F` search.
+  - **Customizable UI & Unified Extensions Hub**: Drag-and-drop toolbar/layout customizer and a single extension architecture supporting static `.qview-theme` palettes and SHA-256-verified `.qview-ext` converter plugins (with 4 starter themes plus `xmind-outline` and `gguf-inspector` plugins available in the official store for one-click install or offline import).
+- **Quick Start**: Download `QView-<version>-win-x64.zip` from [Releases](https://github.com/waw666waw666/QView/releases/latest), unblock and extract it with `pdfium.dll` next to `qview.exe`, and launch `qview.exe`. See [docs/extensions.md](docs/extensions.md) to author themes or plugins.
+- **License**: `GPL-3.0-or-later` (see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)).

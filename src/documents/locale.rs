@@ -47,6 +47,11 @@ pub(crate) fn get() -> &'static Locale {
     INSTALLED.get().unwrap_or(&PORTABLE)
 }
 
+/// Decodes ANSI/OEM console bytes using the active platform locale (e.g. GBK on Chinese Windows).
+pub fn ansi_decode(bytes: &[u8]) -> String {
+    (get().ansi_decode)(bytes)
+}
+
 /// Windows-1252: Latin-1 plus printable characters in 0x80-0x9F.
 pub(crate) fn cp1252(b: u8) -> char {
     const HIGH: [u16; 32] = [

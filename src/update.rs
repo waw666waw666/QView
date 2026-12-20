@@ -14,28 +14,28 @@ use std::{
 pub mod run;
 
 /// Where `releases/latest` redirects to the newest published release.
-pub const LATEST_URL: &str = "https://github.com/DavidMoffatt-web/qlite/releases/latest";
+pub const LATEST_URL: &str = "https://github.com/waw666waw666/QView/releases/latest";
 /// The releases feed: the newest releases, pre-releases included (unlike `releases/latest`),
 /// newest first. A plain github.com page like `releases/latest`, so not under the API's
 /// per-address limit that shared hosts run into. Read only for the Beta and Test channels.
-pub const FEED_URL: &str = "https://github.com/DavidMoffatt-web/qlite/releases.atom";
+pub const FEED_URL: &str = "https://github.com/waw666waw666/QView/releases.atom";
 /// The feed holds the last ten releases with their notes: well under this.
 pub const MAX_FEED: usize = 1 << 20;
 /// A new issue on the public repository, for feedback on a beta or test build.
-const NEW_ISSUE: &str = "https://github.com/DavidMoffatt-web/qlite/issues/new";
+const NEW_ISSUE: &str = "https://github.com/waw666waw666/QView/issues/new";
 /// The licences, as shipped in the repository.
-pub const LICENCES_URL: &str = "https://github.com/DavidMoffatt-web/qlite/blob/main/THIRD-PARTY-NOTICES.txt";
-const RELEASES: &str = "/DavidMoffatt-web/qlite/releases";
+pub const LICENCES_URL: &str = "https://github.com/waw666waw666/QView/blob/main/THIRD-PARTY-NOTICES.txt";
+const RELEASES: &str = "/waw666waw666/QView/releases";
 
 /// The running version.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 /// The only files an update replaces, by exact name, inside the release zip's top folder and
-/// in qlite's folder.
-pub const FILES: [&str; 4] = ["qlite.exe", "pdfium.dll", "THIRD-PARTY-NOTICES.txt", "LICENSE.txt"];
-/// The two that are in use while qlite runs: the old copy is renamed aside (`<name>.old`)
+/// in QView's folder.
+pub const FILES: [&str; 4] = ["qview.exe", "pdfium.dll", "THIRD-PARTY-NOTICES.txt", "LICENSE.txt"];
+/// The two that are in use while QView runs: the old copy is renamed aside (`<name>.old`)
 /// and the new one written under the name.
-const SWAPPED: [&str; 2] = ["qlite.exe", "pdfium.dll"];
+const SWAPPED: [&str; 2] = ["qview.exe", "pdfium.dll"];
 
 /// The most a download, or one file inside it, may be.
 pub const MAX_DOWNLOAD: usize = 64 << 20;
@@ -150,15 +150,15 @@ impl Version {
 
     /// The release's page, with its notes.
     pub fn release_page(self) -> String {
-        format!("https://github.com/DavidMoffatt-web/qlite/releases/tag/{}", self.tag())
+        format!("https://github.com/waw666waw666/QView/releases/tag/{}", self.tag())
     }
 
     pub fn zip_name(self) -> String {
-        format!("qlite-{self}-win-x64.zip")
+        format!("QView-{self}-win-x64.zip")
     }
 
     pub fn asset_url(self, name: &str) -> String {
-        format!("https://github.com/DavidMoffatt-web/qlite/releases/download/{}/{name}", self.tag())
+        format!("https://github.com/waw666waw666/QView/releases/download/{}/{name}", self.tag())
     }
 }
 
@@ -195,9 +195,9 @@ pub fn asset_present(status: u32) -> Option<bool> {
     }
 }
 
-/// "Updated from qlite 1.0.0 to 1.1.0."
+/// "Updated from QView 1.0.0 to 1.1.0."
 pub fn updated_text(from: Version) -> String {
-    format!("Updated from qlite {from} to {CURRENT}.")
+    format!("Updated from QView {from} to {CURRENT}.")
 }
 
 /// A release's page without `https://`, for the settings window to show.
@@ -211,8 +211,8 @@ pub fn release_text(v: Version) -> String {
 /// `cant_update`: an update was refused here before (the folder can't be written).
 pub fn checked_text(found: &Result<Version, String>, updated_from: Option<Version>, cant_update: bool) -> (String, bool) {
     let (text, error) = match found {
-        Ok(v) if is_newer(*v) && cant_update => (format!("qlite {v} is available. Can't update here. Download it from {}", release_text(*v)), true),
-        Ok(v) if is_newer(*v) => (format!("qlite {v} is available.\nRelease page: {}", release_text(*v)), false),
+        Ok(v) if is_newer(*v) && cant_update => (format!("QView {v} is available. Can't update here. Download it from {}", release_text(*v)), true),
+        Ok(v) if is_newer(*v) => (format!("QView {v} is available.\nRelease page: {}", release_text(*v)), false),
         Ok(_) if updated_from.is_some() => ("You're up to date.".to_string(), false),
         Ok(_) => ("You have the latest version.".to_string(), false),
         Err(why) => (format!("Couldn't check for updates: {why}"), true),
@@ -277,8 +277,8 @@ pub fn newest_in_feed(feed: &str, channel: Channel) -> Option<Version> {
 /// A new GitHub issue for feedback on this build, filled in with its version and channel.
 pub fn feedback_url() -> String {
     let channel = Version::current().and_then(|v| v.3).map_or("stable", |p| p.channel.name());
-    let title = format!("Feedback on qlite {CURRENT}");
-    let body = format!("qlite {CURRENT} ({channel} build)\n\nWhat happened, and what did you expect?\n");
+    let title = format!("Feedback on QView {CURRENT}");
+    let body = format!("QView {CURRENT} ({channel} build)\n\nWhat happened, and what did you expect?\n");
     format!("{NEW_ISSUE}?title={}&body={}", query_escape(&title), query_escape(&body))
 }
 
@@ -462,14 +462,14 @@ pub fn entry_is_safe(name: &str) -> bool {
         && trimmed.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-/// The files to install, by index into `names`: the entries `qlite-X.Y.Z/<name>` for each of
+/// The files to install, by index into `names`: the entries `QView-X.Y.Z/<name>` for each of
 /// [`FILES`]. Err if any entry name is unsafe (the whole archive is refused), a file is listed
-/// twice, or `qlite.exe` or `pdfium.dll` is missing.
+/// twice, or `qview.exe` or `pdfium.dll` is missing.
 pub fn pick_entries(names: &[String], version: Version) -> Result<Vec<(usize, &'static str)>, String> {
     if let Some(bad) = names.iter().find(|n| !entry_is_safe(n)) {
         return Err(format!("the download has an unsafe file name ({bad:?})"));
     }
-    let top = format!("qlite-{version}/");
+    let top = format!("QView-{version}/");
     let mut picked = Vec::new();
     for want in FILES {
         let mut found = names.iter().enumerate().filter(|(_, n)| n.strip_prefix(top.as_str()) == Some(want));
@@ -484,7 +484,7 @@ pub fn pick_entries(names: &[String], version: Version) -> Result<Vec<(usize, &'
 }
 
 /// The release's version, from the zip's entry names: they all sit under one top folder,
-/// `qlite-X.Y.Z/`.
+/// `QView-X.Y.Z/`.
 pub fn version_from_entries(names: &[String]) -> Result<Version, String> {
     if let Some(bad) = names.iter().find(|n| !entry_is_safe(n)) {
         return Err(format!("the download has an unsafe file name ({bad:?})"));
@@ -494,7 +494,7 @@ pub fn version_from_entries(names: &[String]) -> Result<Version, String> {
     if tops.any(|t| t != first) {
         return Err("the zip has more than one top folder".to_string());
     }
-    first.strip_prefix("qlite-").and_then(Version::parse).ok_or_else(|| format!("the zip's folder {first:?} isn't qlite-X.Y.Z"))
+    first.strip_prefix("QView-").and_then(Version::parse).ok_or_else(|| format!("the zip's folder {first:?} isn't QView-X.Y.Z"))
 }
 
 /// Release files read into memory: (name, contents).
@@ -570,7 +570,7 @@ fn read_capped(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
 pub fn open_local(zip: &Path) -> Result<(Version, Files), String> {
     let name = zip.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("can't read the name of {}", zip.display()))?;
     let sums_path = zip.with_file_name("SHA256SUMS.txt");
-    let sums = read_capped(&sums_path, MAX_SUMS).map_err(|e| format!("{e}; qlite won't install a zip without its SHA256SUMS.txt beside it"))?;
+    let sums = read_capped(&sums_path, MAX_SUMS).map_err(|e| format!("{e}; QView won't install a zip without its SHA256SUMS.txt beside it"))?;
     let bytes = read_capped(zip, MAX_DOWNLOAD)?;
     verify(&bytes, name, &String::from_utf8_lossy(&sums))?;
     extract_any(&bytes)
@@ -673,13 +673,16 @@ fn lock(dir: &Path) -> Result<UpdateLock, LockFail> {
 
 const BUSY: &str = "another update is running in this folder (qlite-update.lock is in use); try again when it has finished";
 
-/// Whether `existing`, the bytes of a text file already in qlite's folder, is the one qlite
-/// shipped (so an update may replace it) rather than a file of the user's that happens to
-/// have the name. `THIRD-PARTY-NOTICES.txt` says "qlite"; `LICENSE.txt` is the GPL-3.0 text.
+/// Whether `existing`, the bytes of a text file already in QView's folder, is the one QView
+/// (or upstream qlite) shipped so an update may replace it rather than a user's own file.
+/// `THIRD-PARTY-NOTICES.txt` names "QView" or "qlite"; `LICENSE.txt` is the GPL-3.0 text.
 pub fn text_file_is_qlites(name: &str, existing: &[u8]) -> bool {
     let text = String::from_utf8_lossy(existing);
     match name {
-        "THIRD-PARTY-NOTICES.txt" => text.to_ascii_lowercase().contains("qlite"),
+        "THIRD-PARTY-NOTICES.txt" => {
+            let lower = text.to_ascii_lowercase();
+            lower.contains("qview") || lower.contains("qlite")
+        }
         "LICENSE.txt" => text.trim_start_matches('\u{feff}').trim_start().starts_with("GNU GENERAL PUBLIC LICENSE"),
         _ => false,
     }
@@ -828,6 +831,9 @@ fn swap<'a>(dir: &Path, files: &'a [(&'a str, Vec<u8>)], tag: u32, aside: &mut V
         if !at(name, "").exists() {
             continue;
         }
+        if at(name, "").is_dir() {
+            return Err(InstallError::Failed(format!("couldn't move {name} aside: expected a file, found a folder")));
+        }
         std::fs::rename(at(name, ""), at(name, ".old")).map_err(|e| match e.kind() {
             // The folder may be fine and the last update's copy still in use.
             std::io::ErrorKind::PermissionDenied if at(name, ".old").exists() => InstallError::Failed(format!(
@@ -887,7 +893,7 @@ fn swap_is_free(tmp: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Goes back to the previous version: `qlite.exe.old` and `pdfium.dll.old` become the real
+/// Goes back to the previous version: `qview.exe.old` and `pdfium.dll.old` become the real
 /// files and the current ones become `.old`, so doing it twice returns to where it began.
 /// Refused unless both `.old` files are there and are programs.
 pub fn rollback(dir: &Path) -> Result<(), RollbackError> {
@@ -904,7 +910,7 @@ pub fn rollback(dir: &Path) -> Result<(), RollbackError> {
             Ok(true) => {}
             Ok(false) => return Err(RollbackError::Failed(format!("{name}.old isn't a Windows program"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(RollbackError::NoPrevious(format!("there is no {name}.old beside qlite.exe, so there is no previous version to go back to")))
+                return Err(RollbackError::NoPrevious(format!("there is no {name}.old beside qview.exe, so there is no previous version to go back to")))
             }
             Err(e) => return Err(RollbackError::Failed(format!("can't read {name}.old: {e}"))),
         }
@@ -1011,25 +1017,25 @@ pub struct Running {
     pub on_old: bool,
 }
 
-/// What the administrator's update window says about the users running qlite. `swapped`:
+/// What the administrator's update window says about the users running QView. `swapped`:
 /// an update or rollback has run in this window, so "on the old files" means waiting to move.
 pub fn running_text(users: &[Running], swapped: bool) -> String {
     let names = |list: &[&Running]| list.iter().map(|r| r.user.as_str()).collect::<Vec<_>>().join(", ");
     let n = users.len();
     let people = |n: usize| if n == 1 { "1 user".to_string() } else { format!("{n} users") };
     if n == 0 {
-        return "qlite isn't running for anyone right now.".to_string();
+        return "QView isn't running for anyone right now.".to_string();
     }
     let all: Vec<&Running> = users.iter().collect();
     if !swapped {
-        return format!("qlite is running for {}: {}.", people(n), names(&all));
+        return format!("QView is running for {}: {}.", people(n), names(&all));
     }
     let waiting: Vec<&Running> = users.iter().filter(|r| r.on_old).collect();
     if waiting.is_empty() {
-        return format!("qlite is running for {}, all on the new version.", people(n));
+        return format!("QView is running for {}, all on the new version.", people(n));
     }
     format!(
-        "qlite is running for {}: {} moved over, {} waiting for their previews to close ({}).",
+        "QView is running for {}: {} moved over, {} waiting for their previews to close ({}).",
         people(n),
         n - waiting.len(),
         waiting.len(),

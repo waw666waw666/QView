@@ -1,4 +1,5 @@
-qlite (QuickLook-Lite) is licensed under GPL-3.0-or-later; see LICENSE in its source.
+QView (modified 2026-12 from DavidMoffatt-web/qlite v0.3.0) is licensed under
+GPL-3.0-or-later; see LICENSE in its source.
 It includes the third-party software listed below, each under its own license.
 
 Portions of this software are copyright (c) The FreeType Project (www.freetype.org).
@@ -7,8 +8,9 @@ All rights reserved.
 This software is based in part on the work of the Independent JPEG Group.
 
 FreeType is used under the FreeType License (FTL), not its GPLv2 option.
-HEIC, HEIF and WebP images are decoded by Windows codecs that the user installs;
-qlite does not include them.
+HEIC and HEIF images are decoded by Windows codecs that the user installs;
+QView does not include them. WebP images are decoded in-process via the
+included `image-webp` Rust crate listed below.
 
 Contents
   pdfium.dll 161.0.8206.0 and the libraries in it

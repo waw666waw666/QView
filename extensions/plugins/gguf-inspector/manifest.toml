@@ -1,0 +1,14 @@
+id = "gguf-inspector"
+name = "GGUF 模型头检视器"
+version = "1.0.0"
+author = "QView"
+description = "仅读取 .gguf 文件二进制头部而不加载权重，瞬时展示模型架构、量化类型、上下文长度与元数据表"
+kind = "plugin"
+homepage = "https://github.com/waw666waw666/QView"
+
+[plugin]
+extensions = ["gguf"]
+entry = "run.ps1"
+args = ["{input}", "{output}"]
+output = "markdown"
+timeout_secs = 10

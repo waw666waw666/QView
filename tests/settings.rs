@@ -320,12 +320,14 @@ fn space_stays_with_qlite_in_copy_path_apps_unless_asked() {
 }
 
 #[test]
-fn an_experimental_file_manager_turns_on_debug_mode() {
+fn experimental_file_managers_do_not_silently_enable_debug_logging() {
     let s = Settings::default();
     assert!(!s.debug_on() && s.experimental_apps().is_empty());
     let s = Settings::parse("[apps]\neverything = true\nfilepilot = true\nonecommander = true\n").settings;
     assert_eq!(s.experimental_apps(), ["Everything", "File Pilot", "One Commander"]);
-    assert!(s.debug_on() && !s.debug, "debug follows the apps without changing [debug]");
+    assert!(!s.debug_on() && !s.debug, "enabling third-party file managers must not silently enable keystroke debug logging");
+    let explicit = Settings::parse("[debug]\nenabled = true\n[apps]\neverything = true\n").settings;
+    assert!(explicit.debug_on() && explicit.debug);
 }
 
 // The settings window saves the edits between what it loaded and what its controls show:
@@ -505,6 +507,10 @@ fn every_setting_round_trips_through_its_edit() {
         toc_width: 240,
         md_filter_ai: false,
         docx_exact_mode: false,
+        media_space_pause: true,
+        custom_theme: "nord-frost".into(),
+        runtime_theme_colors: None,
+        runtime_plugin_routes: Vec::new(),
         toolbar_outer: vec!["toc".into(), "pin".into(), "theme".into()],
         toolbar_overflow: vec!["open".into(), "folder".into()],
     };
@@ -889,6 +895,10 @@ fn ui_settings_default_to_light_classic_and_persist_atomically() {
         toc_width: 500,
         md_filter_ai: false,
         docx_exact_mode: false,
+        media_space_pause: true,
+        custom_theme: "catppuccin-latte".into(),
+        runtime_theme_colors: None,
+        runtime_plugin_routes: Vec::new(),
         toolbar_outer: vec!["toc".into(), "context".into()],
         toolbar_overflow: vec!["pin".into(), "open".into(), "copy".into()],
     };

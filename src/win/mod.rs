@@ -36,6 +36,7 @@ mod theme;
 mod tray;
 mod trust;
 mod update;
+mod ext_store;
 mod viewer;
 mod watch;
 mod wic;
@@ -156,7 +157,9 @@ pub fn run(role: Role) {
             }
             viewer::run(args, settings)
         }
-        Role::Settings { updated_from } => settings_window::run(updated_from.as_deref()),
+        Role::Settings { updated_from, tab } => {
+            settings_window::run(updated_from.as_deref(), tab.as_deref())
+        }
         Role::AdminSettings => settings_window::run_admin(),
         Role::DecodePhoto(_)
         | Role::AdminUpdate(_)
@@ -214,11 +217,17 @@ pub fn trace(msg: &str) {
 /// defaults apply and nothing is written.
 pub fn load_settings() -> qlite::settings::Loaded {
     let given = qlite::launch::given();
-    let loaded = match given.settings_text.as_deref().filter(|_| container::active()) {
+    let mut loaded = match given.settings_text.as_deref().filter(|_| container::active()) {
         // A Viewer in an AppContainer can open neither file: the Helper passed their text.
         Some(text) => qlite::settings::load_text(text, given.admin_text.as_deref()),
         None => qlite::settings::load(qlite::settings::default_path().as_deref(), trust::admin_file().text()),
     };
+    if !container::active() {
+        qlite::settings::hydrate_runtime_extensions(
+            &mut loaded.settings,
+            qlite::extensions::extensions_dir().as_deref(),
+        );
+    }
     if let Ok(mut locked) = LOCKED.lock() {
         *locked = loaded.locked.clone();
     }

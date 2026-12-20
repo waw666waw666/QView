@@ -183,7 +183,11 @@ fn word_pdf_request_requires_valid_anchor_and_broker_window() {
     }
 
     // OPEN_SETTINGS and QUERY_DEFAULT_APP stay Helper-only and validated.
-    assert!(matches!(read(Window::Helper, OPEN_SETTINGS, None), Some(Request::OpenSettings)));
+    assert!(matches!(read(Window::Helper, OPEN_SETTINGS, None), Some(Request::OpenSettings(None))));
+    assert!(matches!(
+        read(Window::Helper, OPEN_SETTINGS, Some("extensions")),
+        Some(Request::OpenSettings(Some(ref t))) if t == "extensions"
+    ));
     assert!(read(Window::DecoderBroker, OPEN_SETTINGS, None).is_none());
     let query = query_default_app(0x2222, ".MD");
     assert_eq!(parse_query_default_app(&query), Some((0x2222, "md".to_string())));
@@ -278,8 +282,8 @@ fn folder_anchor_permits_zone_identifier_while_blocking_evil_ads_traversal_and_s
 #[test]
 fn cli_normalizes_file_uris_and_preserves_plain_local_hash_paths() {
     assert_eq!(
-        normalize_file_arg("file:///D:/VsCodeProjects/QView/%E4%B8%AD%E6%96%87.md#L12-L34"),
-        PathBuf::from(r"D:\VsCodeProjects\QView\中文.md")
+        normalize_file_arg("file:///C:/Docs/QView/%E4%B8%AD%E6%96%87.md#L12-L34"),
+        PathBuf::from(r"C:\Docs\QView\中文.md")
     );
     assert_eq!(
         normalize_file_arg("file:///C:/Users/foo/hello%20world/%E4%B8%AD%E6%96%87.md?mode=raw#L10-L20"),
@@ -304,8 +308,8 @@ fn cli_normalizes_file_uris_and_preserves_plain_local_hash_paths() {
     assert_eq!(normalize_file_arg(r"\\server\share\C#Note.txt"), PathBuf::from(r"\\server\share\C#Note.txt"));
 
     // End-to-end `cli::parse` across Viewer, `--toggle`, and `--switch`.
-    let uri = "file:///D:/VsCodeProjects/QView/%E4%B8%AD%E6%96%87.md#L12-L34".to_string();
-    let want = PathBuf::from(r"D:\VsCodeProjects\QView\中文.md");
+    let uri = "file:///C:/Docs/QView/%E4%B8%AD%E6%96%87.md#L12-L34".to_string();
+    let want = PathBuf::from(r"C:\Docs\QView\中文.md");
     assert!(matches!(parse(vec![uri.clone()]), Role::Viewer(v) if v.file == want && !v.toggle));
     assert!(matches!(parse(vec!["--toggle".into(), uri.clone()]), Role::Viewer(v) if v.file == want && v.toggle));
     assert_eq!(parse(vec!["--switch".into(), uri]), Role::Remote(Remote::Switch(want, None)));
@@ -787,4 +791,476 @@ fn b6_b7_f2_f7_regressions_math_depth_html_charset_hex_ascii_listing_sort_and_js
     let lf = ldoc.view(&lvp, &FixedMeasure);
     let ltxt = lf.texts().join(" ");
     assert!(ltxt.contains("beta.txt") && !ltxt.contains("alpha.txt"), "search-only filter should hide non-matches: {ltxt}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Unified extensions, handover enrichment, and extension IPC security contracts
+
+fn build_ext_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, body) in entries {
+        z.start_file(*name, opts).unwrap();
+        z.write_all(body).unwrap();
+    }
+    z.finish().unwrap().into_inner()
+}
+
+#[test]
+fn extensions_manifest_theme_colors_handover_and_official_registry_parse() {
+    use qlite::extensions::{self, CustomThemeColors, ExtKind};
+
+    let theme_toml = r##"
+id = "nord-frost"
+name = "Nord Frost"
+version = "1.0.0"
+author = "QView"
+description = "Dark nordic palette"
+kind = "theme"
+
+[colors]
+dark = true
+win_bg = "#2E3440"
+bar_bg = "#272C36"
+content_bg = "#2E3440"
+text = "#ECEFF4"
+accent = "#88C0D0"
+border = "#3B4252"
+toc_bg = "#292E39"
+code_bg = "#242933"
+quote_bg = "#353C4A"
+"##;
+
+    let manifest = extensions::parse_manifest(theme_toml).expect("valid theme manifest");
+    assert_eq!(manifest.id, "nord-frost");
+    assert_eq!(manifest.kind, ExtKind::Theme);
+    let colors = manifest.theme.expect("parsed custom theme colors");
+    assert!(colors.dark);
+    assert_eq!(colors.win_bg, Color::hex(0x2E3440));
+    assert_eq!(colors.toc_bg, Some(Color::hex(0x292E39)));
+
+    let ui = colors.to_ui_colors();
+    assert!(ui.dark);
+    assert_eq!(ui.win_bg, Color::hex(0x2E3440));
+    assert_eq!(ui.bar_bg, Color::hex(0x272C36));
+    assert_eq!(ui.content_bg, Color::hex(0x2E3440));
+    assert_eq!(ui.text, Color::hex(0xECEFF4));
+    assert_eq!(ui.accent, Color::hex(0x88C0D0));
+    assert_eq!(ui.border, Color::hex(0x3B4252));
+    assert_eq!(ui.toc_bg, Color::hex(0x292E39));
+    assert_eq!(ui.code_bg, Color::hex(0x242933));
+    assert_eq!(ui.quote_bg, Color::hex(0x353C4A));
+
+    let encoded = colors.encode_handover();
+    assert_eq!(CustomThemeColors::decode_handover(&encoded), Some(colors));
+
+    // Verify shipped official static store registry parses cleanly through the zero-dep parser.
+    let items = extensions::parse_registry_json(include_str!("../extensions/registry.json"))
+        .expect("official extensions/registry.json must parse");
+    assert!(items.len() >= 6, "expected starter themes + plugins, got {}", items.len());
+    assert!(items.iter().any(|i| i.id == "nord-frost" && i.kind == ExtKind::Theme && i.swatches.len() == 5));
+    assert!(items.iter().any(|i| i.id == "xmind-outline" && i.kind == ExtKind::Plugin && i.extensions == ["xmind"]));
+    assert!(items.iter().any(|i| i.id == "gguf-inspector" && i.kind == ExtKind::Plugin && i.extensions == ["gguf"]));
+}
+
+#[test]
+fn extensions_install_rejects_zip_slip_sha256_mismatch_and_detects_post_install_tampering() {
+    use qlite::extensions::{self, ExtKind, PluginOutputKind};
+
+    let dir = TempDir::new("reg-ext-security");
+    let ext_root = dir.join("extensions");
+
+    let plugin_manifest = r#"
+id = "demo-converter"
+name = "Demo Converter"
+version = "1.0.0"
+author = "QView"
+description = "Test converter plugin"
+kind = "plugin"
+
+[plugin]
+extensions = ["xmind"]
+entry = "run.ps1"
+args = ["{input}", "{output}"]
+output = "markdown"
+timeout_secs = 10
+"#;
+    let valid_script = b"Write-Output 'ok'\n";
+
+    // 1. Zip Slip archive (`../evil.ps1`) must be rejected without writing outside staging.
+    let slip_zip = build_ext_zip_bytes(&[
+        ("manifest.toml", plugin_manifest.as_bytes()),
+        ("run.ps1", valid_script),
+        ("../evil.ps1", b"pwned"),
+    ]);
+    assert!(
+        extensions::install_from_bytes(&ext_root, &slip_zip, "slip.qview-ext", None).is_err(),
+        "Zip Slip archive must be refused"
+    );
+    assert!(!dir.join("evil.ps1").exists());
+    assert!(extensions::list_installed(&ext_root).is_empty());
+
+    // 2. SHA-256 mismatch must refuse installation.
+    let good_zip = build_ext_zip_bytes(&[
+        ("manifest.toml", plugin_manifest.as_bytes()),
+        ("run.ps1", valid_script),
+    ]);
+    let wrong_hash = "0".repeat(64);
+    assert!(
+        extensions::install_from_bytes(&ext_root, &good_zip, "demo.qview-ext", Some(&wrong_hash)).is_err(),
+        "mismatched SHA-256 must refuse installation"
+    );
+    assert!(extensions::list_installed(&ext_root).is_empty());
+
+    // 3. Matching SHA-256 installs cleanly and passes `verify_plugin_entry`.
+    let real_hash = extensions::sha256_hex(&good_zip);
+    let installed = extensions::install_from_bytes(&ext_root, &good_zip, "demo.qview-ext", Some(&real_hash))
+        .expect("valid extension installs with matching sha256");
+    assert_eq!(installed.manifest.id, "demo-converter");
+    assert_eq!(installed.manifest.kind, ExtKind::Plugin);
+    assert_eq!(installed.manifest.plugin.as_ref().unwrap().output, PluginOutputKind::Markdown);
+    assert!(installed.trusted_entry_sha256.is_some());
+    assert!(installed.trusted_manifest_sha256.is_some());
+
+    let verified_path = extensions::verify_plugin_entry(&installed).expect("untampered entry must verify");
+    assert!(verified_path.ends_with("run.ps1"));
+
+    // 4. Modifying manifest.toml on disk (e.g. args hijack) must trip `verify_plugin_entry`.
+    let orig_manifest = std::fs::read(installed.dir.join("manifest.toml")).unwrap();
+    std::fs::write(installed.dir.join("manifest.toml"), format!("{plugin_manifest}\n# tampered\n")).unwrap();
+    assert!(
+        extensions::verify_plugin_entry(&installed).is_err(),
+        "post-install tampering of manifest.toml must be blocked"
+    );
+    std::fs::write(installed.dir.join("manifest.toml"), &orig_manifest).unwrap();
+    assert!(extensions::verify_plugin_entry(&installed).is_ok());
+
+    // 5. Modifying the installed entry script on disk must trip `verify_plugin_entry`.
+    std::fs::write(installed.dir.join("run.ps1"), b"Write-Output 'tampered'\n").unwrap();
+    assert!(
+        extensions::verify_plugin_entry(&installed).is_err(),
+        "post-install tampering of plugin entry must be blocked"
+    );
+}
+
+#[test]
+fn settings_enrich_handover_text_roundtrips_custom_theme_and_plugin_routes() {
+    use qlite::extensions::{self, CustomThemeColors, PluginRoute};
+    use qlite::settings::{self, DEFAULT_FILE};
+
+    let dir = TempDir::new("reg-ext-handover");
+    let ext_root = dir.join("extensions");
+
+    let theme_toml = r##"
+id = "jade-test"
+name = "Jade Test"
+version = "1.0.0"
+author = "QView"
+kind = "theme"
+
+[colors]
+dark = false
+win_bg = "#F4F6F1"
+bar_bg = "#EBF0E7"
+content_bg = "#F7F9F4"
+text = "#24302A"
+accent = "#2F7D63"
+border = "#D3DDD0"
+"##;
+    extensions::install_from_bytes(&ext_root, theme_toml.as_bytes(), "jade-test.qview-theme", None)
+        .expect("install test theme");
+
+    let plugin_manifest = r#"
+id = "gguf-test"
+name = "GGUF Inspector"
+version = "1.0.0"
+author = "QView"
+kind = "plugin"
+
+[plugin]
+extensions = ["gguf"]
+entry = "run.ps1"
+output = "markdown"
+timeout_secs = 10
+"#;
+    let plugin_zip = build_ext_zip_bytes(&[
+        ("manifest.toml", plugin_manifest.as_bytes()),
+        ("run.ps1", b"exit 0\n"),
+    ]);
+    extensions::install_from_bytes(&ext_root, &plugin_zip, "gguf-test.qview-ext", None)
+        .expect("install test plugin");
+
+    let enriched = settings::enrich_handover_text(DEFAULT_FILE, "jade-test", Some(&ext_root));
+    assert!(enriched.contains("[runtime]"), "enriched handover must carry [runtime]: {enriched}");
+
+    let loaded = settings::load_text(&enriched, None);
+    assert!(loaded.problems.is_empty(), "handover load_text problems: {:?}", loaded.problems);
+
+    let spec = loaded
+        .settings
+        .ui
+        .runtime_theme_colors
+        .as_deref()
+        .expect("runtime_theme_colors populated");
+    let decoded = CustomThemeColors::decode_handover(spec).expect("valid handover theme spec");
+    assert!(!decoded.dark);
+    assert_eq!(decoded.win_bg, Color::hex(0xF4F6F1));
+    assert_eq!(decoded.accent, Color::hex(0x2F7D63));
+
+    assert_eq!(
+        loaded.settings.ui.runtime_plugin_routes,
+        vec![PluginRoute {
+            ext: "gguf".into(),
+            plugin_id: "gguf-test".into(),
+            plugin_name: "GGUF Inspector".into(),
+        }]
+    );
+}
+
+#[test]
+fn intake_validates_install_extension_and_plugin_convert_requests() {
+    use qlite::handover::{
+        install_ext_request, install_extension_done, parse_install_ext_request,
+        parse_install_extension_done, parse_plugin_convert_ready, parse_plugin_convert_request,
+        plugin_convert_ready, plugin_convert_request, InstallExtRequest, PluginConvertReady,
+        INSTALL_EXTENSION, PLUGIN_CONVERT_REQUEST,
+    };
+
+    // INSTALL_EXTENSION: Helper-only, structured viewer path + pinned 64-hex SHA-256 payload.
+    let pkg_path = Path::new(r"C:\Docs\QView\nord-frost.qview-theme");
+    let pkg_sha = "a1b2c3d4".repeat(8);
+    let install_msg = install_ext_request(3456, 0x0018_0200, 0x1a4, &pkg_sha, pkg_path);
+    assert_eq!(
+        parse_install_ext_request(&install_msg),
+        Some(InstallExtRequest {
+            pid: 3456,
+            hwnd: 0x0018_0200,
+            anchor: 0x1a4,
+            sha256: pkg_sha.clone(),
+            path: pkg_path.to_path_buf(),
+        })
+    );
+    assert!(matches!(
+        read(Window::Helper, INSTALL_EXTENSION, Some(&install_msg)),
+        Some(Request::InstallExtension(req))
+            if req.pid == 3456
+                && req.hwnd == 0x0018_0200
+                && req.anchor == 0x1a4
+                && req.sha256 == pkg_sha
+                && req.path == pkg_path
+    ));
+    assert!(read(Window::DecoderBroker, INSTALL_EXTENSION, Some(&install_msg)).is_none());
+    let legacy_4field = viewer_path_request(3456, 0x0018_0200, 0x1a4, pkg_path);
+    let bad_hex_sha = format!(r"3456|100|4|{}|C:\Docs\a.qview-theme", "z".repeat(64));
+    for bad in [
+        None,
+        Some(""),
+        Some(legacy_4field.as_str()),
+        Some(r"3456|100|4||C:\Docs\a.qview-theme"),
+        Some(r"3456|100|4|deadbeef|C:\Docs\a.qview-theme"),
+        Some(bad_hex_sha.as_str()),
+        Some(r"C:\Docs\QView\raw.qview-theme"),
+        Some(r"0|100|4|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|C:\Docs\a.qview-theme"),
+        Some(r"3456|0|4|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|C:\Docs\a.qview-theme"),
+        Some(r"3456|100|-4|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|C:\Docs\a.qview-theme"),
+        Some(r"3456|100|6|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|C:\Docs\a.qview-theme"),
+        Some(r"3456|100|4|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|relative.qview-theme"),
+        Some(r"3456|100|4|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|\\.\pipe\ext"),
+    ] {
+        assert!(
+            read(Window::Helper, INSTALL_EXTENSION, bad).is_none(),
+            "INSTALL_EXTENSION accepted {bad:?}"
+        );
+    }
+    let done_ok = install_extension_done(true, "已安装主题");
+    assert_eq!(parse_install_extension_done(&done_ok), Some((true, "已安装主题".into())));
+    let done_err = install_extension_done(false, "校验失败");
+    assert_eq!(parse_install_extension_done(&done_err), Some((false, "校验失败".into())));
+    assert!(parse_install_extension_done("maybe|msg").is_none());
+
+    // PLUGIN_CONVERT_REQUEST: DecoderBroker-only, strict handle + extension id + preview path.
+    let src_path = Path::new(r"C:\Docs\QView\architecture.xmind");
+    let convert_msg = plugin_convert_request(5678, 0x0024_0800, 0x1c0, "xmind-outline", src_path);
+    assert!(matches!(
+        read(Window::DecoderBroker, PLUGIN_CONVERT_REQUEST, Some(&convert_msg)),
+        Some(Request::PluginConvert(req))
+            if req.pid == 5678
+                && req.hwnd == 0x0024_0800
+                && req.anchor == 0x1c0
+                && req.plugin_id == "xmind-outline"
+                && req.path == src_path
+    ));
+    assert!(read(Window::Helper, PLUGIN_CONVERT_REQUEST, Some(&convert_msg)).is_none());
+
+    for bad in [
+        None,
+        Some(""),
+        Some(r"0|100|4|xmind-outline|C:\Docs\a.xmind"),
+        Some(r"5678|0|4|xmind-outline|C:\Docs\a.xmind"),
+        Some(r"5678|100|-4|xmind-outline|C:\Docs\a.xmind"),
+        Some(r"5678|100|6|xmind-outline|C:\Docs\a.xmind"),
+        Some(r"5678|100|4|../evil|C:\Docs\a.xmind"),
+        Some(r"5678|100|4|BadUpper|C:\Docs\a.xmind"),
+        Some(r"5678|100|4||C:\Docs\a.xmind"),
+        Some(r"5678|100|4|xmind-outline|relative.xmind"),
+        Some(r"5678|100|4|xmind-outline|\\.\pipe\plugin"),
+        Some("5678|100|4|xmind-outline|C:\\Docs\\a\0.xmind"),
+    ] {
+        assert!(
+            read(Window::DecoderBroker, PLUGIN_CONVERT_REQUEST, bad).is_none(),
+            "PLUGIN_CONVERT_REQUEST accepted {bad:?}"
+        );
+        if let Some(raw) = bad {
+            assert!(parse_plugin_convert_request(raw).is_none(), "parse_plugin_convert_request accepted {raw:?}");
+        }
+    }
+
+    // PLUGIN_CONVERT_READY roundtrip and validation.
+    let ok_ready = plugin_convert_ready(0x1a4, "markdown", "ok", src_path);
+    assert_eq!(
+        parse_plugin_convert_ready(&ok_ready),
+        Some(PluginConvertReady {
+            handle: 0x1a4,
+            output_kind: "markdown".into(),
+            status: "ok".into(),
+            path: src_path.to_path_buf(),
+        })
+    );
+    let err_ready = plugin_convert_ready(0, "", "插件执行超时", src_path);
+    assert_eq!(
+        parse_plugin_convert_ready(&err_ready),
+        Some(PluginConvertReady {
+            handle: 0,
+            output_kind: String::new(),
+            status: "插件执行超时".into(),
+            path: src_path.to_path_buf(),
+        })
+    );
+    for bad_ready in [
+        r"0|markdown||C:\Docs\a.xmind",
+        r"-4|markdown|ok|C:\Docs\a.xmind",
+        r"6|markdown|ok|C:\Docs\a.xmind",
+        r"8|exe|ok|C:\Docs\a.xmind",
+        r"8|markdown|err|C:\Docs\a.xmind",
+        r"8|markdown|ok|relative.xmind",
+    ] {
+        assert!(
+            parse_plugin_convert_ready(bad_ready).is_none(),
+            "parse_plugin_convert_ready accepted {bad_ready:?}"
+        );
+    }
+}
+
+#[test]
+fn extensions_hardening_rejects_bat_cmd_malformed_json_zip_collisions_bad_store_urls_and_rogue_runtime() {
+    use qlite::extensions::{self, PluginRoute};
+    use qlite::settings::{self, DEFAULT_FILE};
+
+    // 1. S1: Plugin entries reject `.bat` / `.cmd` (and non-allowlisted scripts), allowing only `.exe`/`.ps1`/`.py`.
+    for bad_entry in ["run.bat", "run.BAT", "run.cmd", "scripts/hook.CMD", "evil.vbs", "evil.js", "noext"] {
+        let toml = format!(
+            "id = \"bad-entry\"\nname = \"Bad\"\nkind = \"plugin\"\n[plugin]\nextensions = [\"xmind\"]\nentry = \"{bad_entry}\"\noutput = \"markdown\"\n"
+        );
+        assert!(extensions::parse_manifest(&toml).is_err(), "entry {bad_entry} must be rejected");
+    }
+    for ok_entry in ["run.ps1", "bin/tool.EXE", "scripts/convert.py"] {
+        let toml = format!(
+            "id = \"good-entry\"\nname = \"Good\"\nkind = \"plugin\"\n[plugin]\nextensions = [\"xmind\"]\nentry = \"{ok_entry}\"\noutput = \"markdown\"\n"
+        );
+        assert!(extensions::parse_manifest(&toml).is_ok(), "entry {ok_entry} must be allowed");
+    }
+
+    // 2. S7: Manifest metadata & encode_routes strip control chars, quotes, comments, and delimiters.
+    let dirty_manifest = "id = \"meta-clean\"\nname = \"Good\\n#\\\"Name\"\nauthor = \"Au\\t#\\\"thor\"\ndescription = \"Desc\\r#\\\"Line\"\nkind = \"plugin\"\n[plugin]\nextensions = [\"xmind\"]\nentry = \"run.ps1\"\noutput = \"markdown\"\n";
+    let parsed_meta = extensions::parse_manifest(dirty_manifest).expect("manifest parses after sanitizing");
+    assert_eq!(parsed_meta.name, "GoodName");
+    assert_eq!(parsed_meta.author, "Author");
+    assert_eq!(parsed_meta.description, "DescLine");
+    let encoded_dirty = extensions::encode_routes(&[PluginRoute {
+        ext: "xmind".into(),
+        plugin_id: "meta-clean".into(),
+        plugin_name: "A\0\r\n\"#;|=B".into(),
+    }]);
+    assert_eq!(encoded_dirty, "xmind=meta-clean|AB");
+
+    // 3. S9: JsonParser malformed inputs like `[}]` return Err immediately without hanging.
+    for malformed in ["[}]", "[,]", "{\"items\": [}]}", "[true, }]"] {
+        assert!(
+            extensions::parse_registry_json(malformed).is_err(),
+            "malformed JSON {malformed:?} must return Err"
+        );
+    }
+
+    // 4. S9: ZIP case-insensitive path collisions, reserved IDs, and `CON .ps1` are rejected.
+    let dir = TempDir::new("reg-ext-hardening");
+    let ext_root = dir.join("extensions");
+    let ok_manifest = b"id = \"collide-test\"\nname = \"Collide\"\nkind = \"plugin\"\n[plugin]\nextensions = [\"xmind\"]\nentry = \"run.ps1\"\noutput = \"markdown\"\n";
+    let ci_collision_zip = build_ext_zip_bytes(&[
+        ("manifest.toml", ok_manifest),
+        ("run.ps1", b"exit 0\n"),
+        ("Run.ps1", b"exit 1\n"),
+    ]);
+    assert!(
+        extensions::inspect_bytes(&ci_collision_zip, "collide.qview-ext").is_err(),
+        "case-insensitive ZIP entry collision must be rejected by inspect_bytes"
+    );
+    assert!(
+        extensions::install_from_bytes(&ext_root, &ci_collision_zip, "collide.qview-ext", None).is_err(),
+        "case-insensitive ZIP entry collision must be rejected by install_from_bytes"
+    );
+    for reserved in ["con", "prn", "aux", "nul", "com1", "com9", "lpt1", "lpt9"] {
+        assert!(!extensions::is_valid_ext_id(reserved), "reserved id {reserved} must be rejected");
+    }
+    assert!(!extensions::is_safe_rel_path("CON .ps1"));
+    assert!(!extensions::is_safe_rel_path("sub/nul..txt"));
+
+    // 5. S8: Store URL host allowlist blocks IP literals, intranet hosts, unknown hosts, userinfo, and bad ports.
+    for allowed in [
+        "https://raw.githubusercontent.com/waw666waw666/QView/main/extensions/registry.json",
+        "https://github.com/waw666waw666/QView/releases/download/v1.0.0/pkg.qview-ext",
+        "https://objects.githubusercontent.com/github-production-release-asset/123",
+        "https://release-assets.githubusercontent.com/assets/123",
+        "https://cdn.jsdelivr.net/gh/waw666waw666/QView@main/extensions/registry.json",
+        "https://CDN.JSDELIVR.NET:443/gh/waw666waw666/QView@main/extensions/registry.json",
+    ] {
+        assert!(extensions::is_allowed_store_url(allowed), "must allow {allowed}");
+    }
+    for blocked in [
+        "http://raw.githubusercontent.com/a/b",
+        "https://127.0.0.1/pkg.qview-ext",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[::1]/pkg.qview-ext",
+        "https://intranet/pkg.qview-ext",
+        "https://localhost/pkg.qview-ext",
+        "https://evil.com/pkg.qview-ext",
+        "https://raw.githubusercontent.com.evil.com/pkg.qview-ext",
+        "https://github.com@evil.com/pkg.qview-ext",
+        "https://github.com:8443/pkg.qview-ext",
+        "https://github.com\\@evil.com/pkg.qview-ext",
+        "https://github.com/a b",
+        "https://github.com/a\0b",
+    ] {
+        assert!(!extensions::is_allowed_store_url(blocked), "must block {blocked}");
+    }
+
+    // 6. S7: enrich_handover_text strips rogue `[runtime]` sections and always emits a clean `[runtime]` block;
+    //    hydrate_runtime_extensions authoritatively overwrites rogue `[runtime]` fields.
+    let rogue_toml = format!(
+        "{DEFAULT_FILE}\n[runtime]\ntheme_colors = \"1,000000,000000,000000,FFFFFF,FF0000,333333,,,,,,,,\"\nplugin_routes = \"pdf=evil-plugin|Fake PDF\"\n\n[window]\nx = 42\ny = 24\nwidth = 900\nheight = 600\n"
+    );
+    let enriched_empty = settings::enrich_handover_text(&rogue_toml, "", Some(&ext_root));
+    assert_eq!(enriched_empty.matches("[runtime]").count(), 1, "rogue [runtime] must be stripped: {enriched_empty}");
+    let loaded_empty = settings::load_text(&enriched_empty, None);
+    assert!(loaded_empty.problems.is_empty(), "{:?}", loaded_empty.problems);
+    assert!(loaded_empty.settings.ui.runtime_theme_colors.is_none());
+    assert!(loaded_empty.settings.ui.runtime_plugin_routes.is_empty());
+    assert_eq!(loaded_empty.settings.window.map(|w| (w.x, w.y)), Some((42, 24)));
+
+    let mut direct_loaded = settings::Settings::parse(&rogue_toml);
+    assert!(direct_loaded.settings.ui.runtime_theme_colors.is_some());
+    assert!(!direct_loaded.settings.ui.runtime_plugin_routes.is_empty());
+    settings::hydrate_runtime_extensions(&mut direct_loaded.settings, Some(&ext_root));
+    assert!(direct_loaded.settings.ui.runtime_theme_colors.is_none());
+    assert!(direct_loaded.settings.ui.runtime_plugin_routes.is_empty());
 }

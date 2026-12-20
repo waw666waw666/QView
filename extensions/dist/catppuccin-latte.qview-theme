@@ -1,0 +1,22 @@
+# QView 官方主题扩展包 (.qview-theme)
+id = "catppuccin-latte"
+name = "Catppuccin Latte (奶白浅紫)"
+version = "1.0.0"
+author = "QView"
+description = "柔和奶白与淡紫强调色浅色主题，低对比眩光，适合全天阅读文档与代码"
+kind = "theme"
+homepage = "https://github.com/waw666waw666/QView"
+
+[colors]
+dark = false
+win_bg = "#EFF1F5"
+bar_bg = "#E6E9EF"
+content_bg = "#EFF1F5"
+text = "#4C4F69"
+accent = "#8839EF"
+border = "#CCD0DA"
+toc_bg = "#E6E9EF"
+code_bg = "#E6E9EF"
+quote_bg = "#DCE0E8"
+text_2 = "#5C5F77"
+text_muted = "#6C6F85"

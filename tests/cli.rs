@@ -126,18 +126,22 @@ fn host_spec_reaches_the_viewer_and_is_not_a_file() {
 
 #[test]
 fn settings_opens_the_settings_window() {
-    assert_eq!(parse(args(&["--settings"])), Role::Settings { updated_from: None });
-    assert_eq!(parse(args(&["--settings", "--debug"])), Role::Settings { updated_from: None });
+    assert_eq!(parse(args(&["--settings"])), Role::Settings { updated_from: None, tab: None });
+    assert_eq!(parse(args(&["--settings", "--debug"])), Role::Settings { updated_from: None, tab: None });
+    assert_eq!(
+        parse(args(&["--settings", "--tab", "extensions"])),
+        Role::Settings { updated_from: None, tab: Some("extensions".to_string()) }
+    );
 }
 
 #[test]
 fn updated_from_reaches_the_settings_window_and_is_not_a_file() {
-    let from = |v: &str| Role::Settings { updated_from: Some(v.to_string()) };
+    let from = |v: &str| Role::Settings { updated_from: Some(v.to_string()), tab: None };
     assert_eq!(parse(args(&["--settings", "--updated-from", "1.2.3"])), from("1.2.3"));
     assert_eq!(parse(args(&["--settings", "--updated-from", "1.2.3", "--debug"])), from("1.2.3"));
     assert_eq!(parse(args(&["--updated-from", "1.2.3", "--settings"])), from("1.2.3"));
     // No value: nothing to carry, and nothing taken as a file.
-    assert_eq!(parse(args(&["--settings", "--updated-from"])), Role::Settings { updated_from: None });
+    assert_eq!(parse(args(&["--settings", "--updated-from"])), Role::Settings { updated_from: None, tab: None });
     // Without --settings the value is still consumed, not opened as a file.
     assert_eq!(parse(args(&["--updated-from", "1.2.3"])), Role::Helper);
 }
@@ -146,7 +150,7 @@ fn updated_from_reaches_the_settings_window_and_is_not_a_file() {
 fn admin_update_takes_an_optional_zip_or_rollback() {
     let zip = |z: &str| Role::AdminUpdate(AdminUpdate { zip: Some(PathBuf::from(z)), rollback: false, test: false });
     assert_eq!(parse(args(&["--admin-update"])), Role::AdminUpdate(AdminUpdate { zip: None, rollback: false, test: false }));
-    assert_eq!(parse(args(&["--admin-update", "\\\\srv\\share\\qlite-0.2.0-win-x64.zip"])), zip("\\\\srv\\share\\qlite-0.2.0-win-x64.zip"));
+    assert_eq!(parse(args(&["--admin-update", "\\\\srv\\share\\QView-0.2.0-win-x64.zip"])), zip("\\\\srv\\share\\QView-0.2.0-win-x64.zip"));
     assert_eq!(parse(args(&["C:\\a b\\q.zip", "--admin-update"])), zip("C:\\a b\\q.zip"), "order doesn't matter");
     assert_eq!(parse(args(&["--admin-update", "--rollback"])), Role::AdminUpdate(AdminUpdate { zip: None, rollback: true, test: false }));
     assert_eq!(parse(args(&["--rollback", "--admin-update"])), Role::AdminUpdate(AdminUpdate { zip: None, rollback: true, test: false }));

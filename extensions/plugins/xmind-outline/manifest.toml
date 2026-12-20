@@ -1,0 +1,14 @@
+id = "xmind-outline"
+name = "XMind 思维导图大纲"
+version = "1.0.0"
+author = "QView"
+description = "解析 .xmind（Zen/2020+ JSON 与 XMind 8 XML）为结构化 Markdown 大纲与原生 Mermaid 流程图"
+kind = "plugin"
+homepage = "https://github.com/waw666waw666/QView"
+
+[plugin]
+extensions = ["xmind"]
+entry = "run.ps1"
+args = ["{input}", "{output}"]
+output = "markdown"
+timeout_secs = 10

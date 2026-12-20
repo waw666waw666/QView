@@ -89,10 +89,10 @@ pub fn run(args: &AdminUpdate) -> i32 {
 pub fn act(out: &dyn Say, args: &AdminUpdate) -> i32 {
     if super::package::packaged() {
         // The Store owns the package's files and updates them; this copy never goes online.
-        out.line("This copy of qlite comes from the Microsoft Store, which updates it. Nothing was changed.");
+        out.line("This copy of QView comes from the Microsoft Store, which updates it. Nothing was changed.");
         return exit::NOT_WRITABLE;
     }
-    // The folder now: once qlite.exe is renamed aside this process's own path moves with it.
+    // The folder now: once qview.exe is renamed aside this process's own path moves with it.
     let folder = this_copy();
     let Some(target) = target(out, args) else { return exit::INSTALL };
     if args.rollback && args.zip.is_some() {
@@ -189,33 +189,37 @@ impl FrontEnd for Console<'_> {
     fn progress(&mut self, step: Progress) {
         let out = self.0;
         match step {
-            Progress::Folder(dir) => out.line(&format!("qlite {} in {}", update::CURRENT, dir.display())),
+            Progress::Folder(dir) => out.line(&format!("QView {} in {}", update::CURRENT, dir.display())),
             Progress::AskingLatest => out.line("Asking GitHub for the latest release..."),
-            Progress::Latest(v) => out.line(&format!("The latest release is qlite {v}.")),
+            Progress::Latest(v) => out.line(&format!("The latest release is QView {v}.")),
             Progress::CheckingZip(zip) => out.line(&format!("Checking {} against its SHA256SUMS.txt...", zip.display())),
-            Progress::Downloading(v) => out.line(&format!("Downloading qlite {v}...")),
+            Progress::Downloading(v) => out.line(&format!("Downloading QView {v}...")),
             Progress::CheckingDownload => out.line("Checking the download..."),
             Progress::Reinstalling => out.line("That is the version already installed; installing it again."),
-            Progress::Installing(v) => out.line(&format!("Installing qlite {v}...")),
+            Progress::Installing(v) => out.line(&format!("Installing QView {v}...")),
             Progress::RollingBack => out.line("Swapping in the previous version..."),
         }
     }
 }
 
-/// The qlite.exe a run updates: the main copy's (this one's, or the one beside this test
+fn has_qview_exe(dir: &std::path::Path) -> bool {
+    dir.join("qview.exe").is_file() || dir.join("qlite.exe").is_file()
+}
+
+/// The qview.exe a run updates: the main copy's (this one's, or the one beside this test
 /// copy), or with `--test-copy` the test copy's, which is made from the main copy first if it
 /// isn't there yet. None (said why) if there is nothing to update.
 fn target(out: &dyn Say, args: &AdminUpdate) -> Option<std::path::PathBuf> {
     let Some(here) = this_copy() else {
-        out.line("Can't find qlite.exe's folder, or this copy isn't named qlite.exe, so it can't be updated.");
+        out.line("Can't find qview.exe's folder, or this copy isn't named qview.exe, so it can't be updated.");
         return None;
     };
-    let main = qlite::test_copy::main_of(&here, qlite::test_copy::has_exe);
+    let main = qlite::test_copy::main_of(&here, has_qview_exe);
     if !args.test {
-        return Some(main.join("qlite.exe"));
+        return Some(main.join("qview.exe"));
     }
-    let test = qlite::test_copy::test_of(&here, qlite::test_copy::has_exe);
-    let exe = test.join("qlite.exe");
+    let test = qlite::test_copy::test_of(&here, has_qview_exe);
+    let exe = test.join("qview.exe");
     // A test copy is only used from, or made in, a folder only administrators can change, beside
     // a main copy in such a folder.
     if test.exists() {
@@ -257,7 +261,7 @@ fn make_test_copy(main: &std::path::Path, test: &std::path::Path) -> std::io::Re
     if !admin_only_folder(test) {
         return Err(refused());
     }
-    for name in ["qlite.exe", "pdfium.dll", "LICENSE.txt", "THIRD-PARTY-NOTICES.txt"] {
+    for name in ["qview.exe", "pdfium.dll", "LICENSE.txt", "THIRD-PARTY-NOTICES.txt"] {
         let from = main.join(name);
         if from.is_file() {
             std::fs::copy(&from, test.join(name))?;
@@ -334,11 +338,11 @@ fn steps(out: &dyn Say, args: &AdminUpdate, exe: &std::path::Path, installed: Op
 fn say_install(out: &dyn Say, outcome: &Outcome, dir: Option<&std::path::Path>) {
     let dir = dir.map_or_else(String::new, |d| d.display().to_string());
     match outcome {
-        Outcome::NotQliteCopy => out.line("Can't find qlite.exe's folder, or this copy isn't named qlite.exe, so it can't be updated."),
+        Outcome::NotQliteCopy => out.line("Can't find qview.exe's folder, or this copy isn't named qview.exe, so it can't be updated."),
         Outcome::NoRelease { why, .. } | Outcome::Failed { why, .. } => out.line(&format!("Not installed: {why}")),
-        Outcome::UpToDate(v) => out.line(&format!("qlite {v} is already installed: nothing to do.")),
+        Outcome::UpToDate(v) => out.line(&format!("QView {v} is already installed: nothing to do.")),
         Outcome::Older(v) => {
-            out.line(&format!("Not installed: the latest release on GitHub, qlite {v}, is older than the {} installed here.", update::CURRENT));
+            out.line(&format!("Not installed: the latest release on GitHub, QView {v}, is older than the {} installed here.", update::CURRENT));
             out.line(if out.window() {
                 "To go back on purpose, use Roll back or Install from zip with that release."
             } else {
@@ -347,14 +351,14 @@ fn say_install(out: &dyn Say, outcome: &Outcome, dir: Option<&std::path::Path>) 
         }
         Outcome::NotWritable { .. } => out.line(&format!("Can't write to {dir}. {}", run_as_admin(out))),
         Outcome::Installed { to, left_alone } => {
-            out.line(&format!("Done. qlite {to} is in {dir}."));
+            out.line(&format!("Done. QView {to} is in {dir}."));
             for note in left_alone {
                 out.line(&format!("Note: {note}."));
             }
             out.line(if out.window() {
-                "The previous version is kept as qlite.exe.old and pdfium.dll.old; Roll back goes back to it."
+                "The previous version is kept as qview.exe.old and pdfium.dll.old; Roll back goes back to it."
             } else {
-                "The previous version is kept as qlite.exe.old and pdfium.dll.old; --admin-update --rollback goes back to it."
+                "The previous version is kept as qview.exe.old and pdfium.dll.old; --admin-update --rollback goes back to it."
             });
             out.line("Running copies move over by themselves once their previews are closed.");
         }
@@ -364,9 +368,9 @@ fn say_install(out: &dyn Say, outcome: &Outcome, dir: Option<&std::path::Path>) 
 
 fn say_rollback(out: &dyn Say, outcome: &Outcome) {
     match outcome {
-        Outcome::NotQliteCopy => out.line("Can't find qlite.exe's folder, or this copy isn't named qlite.exe, so it can't be rolled back."),
+        Outcome::NotQliteCopy => out.line("Can't find qview.exe's folder, or this copy isn't named qview.exe, so it can't be rolled back."),
         Outcome::RolledBack => {
-            out.line("Done. qlite.exe and pdfium.dll are the previous version again.");
+            out.line("Done. qview.exe and pdfium.dll are the previous version again.");
             out.line(if out.window() {
                 "What you rolled back from is kept as .old; Roll back again returns to it."
             } else {
@@ -392,7 +396,7 @@ fn run_as_admin(out: &dyn Say) -> &'static str {
     }
 }
 
-/// This exe's folder, if the exe is a `qlite.exe` (the only name the swap replaces).
+/// This exe's folder, if the exe is a `qview.exe` (the only name the swap replaces).
 fn this_copy() -> Option<std::path::PathBuf> {
     run::copy_dir(&std::env::current_exe().ok()?).map(std::path::Path::to_path_buf)
 }

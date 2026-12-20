@@ -1,0 +1,22 @@
+# QView 官方主题扩展包 (.qview-theme)
+id = "ink-jade"
+name = "Ink Jade (竹韵宣纸)"
+version = "1.0.0"
+author = "QView"
+description = "竹韵宣纸淡青护眼浅色主题，温润微绿底色与黛墨正文，适合长文精读"
+kind = "theme"
+homepage = "https://github.com/waw666waw666/QView"
+
+[colors]
+dark = false
+win_bg = "#F4F6F1"
+bar_bg = "#EBF0E7"
+content_bg = "#F7F9F4"
+text = "#24302A"
+accent = "#2F7D63"
+border = "#D3DDD0"
+toc_bg = "#EDF2EA"
+code_bg = "#E8EFE6"
+quote_bg = "#E3ECE1"
+text_2 = "#3D4F46"
+text_muted = "#62756B"

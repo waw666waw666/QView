@@ -474,6 +474,9 @@ fn build_meta_text(file_size: Option<u64>, doc: &dyn Document, page_info: Option
             parts.push(if exact { "Word 精确页".into() } else { "极速流式".into() });
         }
     }
+    if let Some((_, name)) = doc.plugin_pending() {
+        parts.push(format!("插件「{name}」转换中..."));
+    }
     if let Some(rendered) = doc.html_rendered_mode() {
         parts.push(if rendered { "网页视图".into() } else { "HTML 源码".into() });
     }
@@ -589,8 +592,11 @@ unsafe fn leave_host(hwnd: HWND) {
             },
         )
     });
-    documents::theme::set_scheme(scheme);
-    documents::theme::set_accent(accent);
+    qlite::settings::apply_ui_theme(&ui_cfg);
+    if documents::theme::custom_ui().is_none() {
+        documents::theme::set_scheme(scheme);
+        documents::theme::set_accent(accent);
+    }
     win_theme::title_bar(hwnd, documents::theme::is_dark());
     let visible = IsWindowVisible(hwnd).as_bool();
     let style = WS_OVERLAPPEDWINDOW.0 | if visible { WS_VISIBLE.0 } else { 0 };
@@ -704,9 +710,13 @@ pub fn run(args: ViewerArgs, settings: Settings) {
         last_light_scheme,
         last_dark_scheme,
     );
-    // Before the document opens: apply QView scheme + accent so pictures blend onto the surround.
-    documents::theme::set_scheme(initial_scheme);
-    documents::theme::set_accent(settings.ui.accent);
+    // Before the document opens: apply custom theme (if active) or QView scheme + accent so
+    // pictures blend onto the surround.
+    qlite::settings::apply_ui_theme(&settings.ui);
+    if documents::theme::custom_ui().is_none() {
+        documents::theme::set_scheme(initial_scheme);
+        documents::theme::set_accent(settings.ui.accent);
+    }
     let mut ctx = settings.open_context(args.pdfium.clone());
     // Threads, this window and Windows.
     ctx.host = super::platform::host();
@@ -1490,16 +1500,36 @@ fn maybe_start_word_pdf(hwnd: HWND) {
     }
 }
 
-/// Opens QView settings window via Helper, falling back to spawning `--settings` when unsandboxed.
-fn open_settings(hwnd: HWND) {
+/// Opens QView settings window via Helper (optionally jumping to `tab`), falling back to
+/// raising an open settings window or spawning `--settings [--tab <t>]` when unsandboxed.
+fn open_settings(hwnd: HWND, tab: Option<&str>) {
+    let tab = tab.map(str::trim).filter(|s| !s.is_empty());
     if let Some(helper) = win_instance::helper_window() {
-        if win_instance::send(helper, handover::OPEN_SETTINGS, None) {
+        let payload = tab.map(Path::new);
+        if win_instance::send_blocking(helper, handover::OPEN_SETTINGS, payload) {
             return;
         }
     }
     if !super::container::active() {
+        unsafe {
+            if let Ok(open) = FindWindowW(w!("qlite_settings"), PCWSTR::null()) {
+                if !open.0.is_null() {
+                    let _ = ShowWindow(open, SW_RESTORE);
+                    let _ = SetForegroundWindow(open);
+                    if let Some(t) = tab {
+                        let _ = win_instance::send(open, handover::SWITCH_SETTINGS_TAB, Some(Path::new(t)));
+                    }
+                    return;
+                }
+            }
+        }
         if let Ok(exe) = std::env::current_exe() {
-            if std::process::Command::new(exe).arg("--settings").spawn().is_ok() {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--settings");
+            if let Some(t) = tab {
+                cmd.arg("--tab").arg(t);
+            }
+            if cmd.spawn().is_ok() {
                 return;
             }
         }
@@ -1775,6 +1805,188 @@ fn toggle_hex_mode(hwnd: HWND) {
     }
 }
 
+/// Installs the currently previewed `.qview-ext` or `.qview-theme` extension package.
+/// Routes through Helper (`INSTALL_EXTENSION`) when running with Helper/AppContainer,
+/// or installs directly in standalone unsandboxed CLI mode.
+fn install_extension_action(hwnd: HWND) {
+    use std::os::windows::io::AsRawHandle;
+    if STATE.with(|s| s.borrow().as_ref().is_some_and(in_archive_subview)) {
+        let msg = "压缩包内的扩展文件请先导出后再安装";
+        STATE.with(|s| {
+            if let Some(v) = s.borrow_mut().as_mut() {
+                let _ = v.shown.preview_mut().document_mut().install_extension_done(false, msg);
+            }
+        });
+        show_toast(hwnd, msg);
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        return;
+    }
+    let Some((path, sha)) = STATE.with(|s| {
+        let s = s.borrow();
+        let v = s.as_ref()?;
+        let sha = v.shown.preview().document().extension_sha256().map(str::to_string);
+        Some((active_path(v), sha))
+    }) else {
+        return;
+    };
+    let Some(sha) = sha else {
+        let msg = "无法获取扩展包校验指纹（SHA-256），已拒绝安装";
+        STATE.with(|s| {
+            if let Some(v) = s.borrow_mut().as_mut() {
+                let _ = v.shown.preview_mut().document_mut().install_extension_done(false, msg);
+            }
+        });
+        show_toast(hwnd, msg);
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        return;
+    };
+    let abs_path = if !super::container::active() && path.is_relative() {
+        std::env::current_dir().map(|cwd| cwd.join(&path)).unwrap_or(path)
+    } else {
+        path
+    };
+    if let Some(helper) = win_instance::helper_window() {
+        let anchor_file = super::container::anchor_for(&abs_path);
+        let anchor = anchor_file.as_ref().map_or(0, |f| f.as_raw_handle() as isize);
+        let payload = handover::install_ext_request(std::process::id(), hwnd.0 as isize, anchor, &sha, &abs_path);
+        let accepted = win_instance::send_blocking(helper, handover::INSTALL_EXTENSION, Some(Path::new(&payload)));
+        drop(anchor_file);
+        if accepted {
+            show_toast(hwnd, "正在安装扩展...");
+            return;
+        }
+        if super::container::active() || super::sandbox::active() {
+            let msg = "出于安全限制，无法安装此扩展包";
+            STATE.with(|s| {
+                if let Some(v) = s.borrow_mut().as_mut() {
+                    let _ = v.shown.preview_mut().document_mut().install_extension_done(false, msg);
+                }
+            });
+            show_toast(hwnd, msg);
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return;
+        }
+    }
+    if super::container::active() || super::sandbox::active() {
+        let msg = "沙盒模式下需要后台服务运行才能安装扩展";
+        STATE.with(|s| {
+            if let Some(v) = s.borrow_mut().as_mut() {
+                let _ = v.shown.preview_mut().document_mut().install_extension_done(false, msg);
+            }
+        });
+        show_toast(hwnd, msg);
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        return;
+    }
+    let ext_ok = abs_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("qview-ext") || e.eq_ignore_ascii_case("qview-theme"));
+    if !ext_ok {
+        let msg = "仅支持安装 .qview-ext 或 .qview-theme 扩展包";
+        STATE.with(|s| {
+            if let Some(v) = s.borrow_mut().as_mut() {
+                let _ = v.shown.preview_mut().document_mut().install_extension_done(false, msg);
+            }
+        });
+        show_toast(hwnd, msg);
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        return;
+    }
+    let Some(ext_root) = qlite::extensions::extensions_dir() else {
+        let msg = "无法定位扩展安装目录";
+        STATE.with(|s| {
+            if let Some(v) = s.borrow_mut().as_mut() {
+                let _ = v.shown.preview_mut().document_mut().install_extension_done(false, msg);
+            }
+        });
+        show_toast(hwnd, msg);
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        return;
+    };
+    match qlite::extensions::install_from_file(&ext_root, &abs_path, Some(&sha)) {
+        Ok(ext) => {
+            let has_theme = ext.manifest.kind.has_theme();
+            if has_theme {
+                if let Some(settings_path) = qlite::settings::default_path() {
+                    let edits = qlite::settings::unlocked(
+                        vec![qlite::settings::Edit::Set {
+                            section: "ui",
+                            key: "custom_theme",
+                            value: format!("\"{}\"", ext.manifest.id),
+                        }],
+                        &super::locked_keys(),
+                    );
+                    let _ = super::settings_save::locked(|| {
+                        qlite::settings::save_edits(&settings_path, &edits)
+                    });
+                }
+            }
+            let msg = if has_theme && ext.manifest.kind.has_plugin() {
+                format!("已安装组合扩展「{}」并应用主题", ext.manifest.name)
+            } else if has_theme {
+                format!("已安装并应用主题「{}」", ext.manifest.name)
+            } else {
+                format!("已安装格式插件「{}」", ext.manifest.name)
+            };
+            let was_dark = documents::theme::is_dark();
+            STATE.with(|s| {
+                if let Some(v) = s.borrow_mut().as_mut() {
+                    if has_theme {
+                        v.settings.ui.custom_theme = ext.manifest.id.clone();
+                    }
+                    v.settings.ui.runtime_theme_colors = None;
+                    v.settings.ui.runtime_plugin_routes.clear();
+                    qlite::settings::hydrate_runtime_extensions(&mut v.settings, Some(&ext_root));
+                    v.shown.update_context(&v.settings);
+                    if has_theme && !hosted() {
+                        qlite::settings::apply_ui_theme(&v.settings.ui);
+                        if documents::theme::is_dark() != was_dark && !v.shown.preview().document().in_subview() {
+                            v.shown.reload();
+                            v.shown.preview_mut().set_legacy_overlays(false);
+                            v.has_outline = v.shown.preview().outline().len() >= 2;
+                        }
+                    }
+                    let _ = v.shown.preview_mut().document_mut().install_extension_done(true, &msg);
+                }
+            });
+            if has_theme && !hosted() {
+                win_theme::title_bar(hwnd, documents::theme::is_dark());
+                unsafe {
+                    apply_win_chrome_attrs(hwnd);
+                }
+            }
+            show_toast(hwnd, msg);
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        Err(reason) => {
+            STATE.with(|s| {
+                if let Some(v) = s.borrow_mut().as_mut() {
+                    let _ = v.shown.preview_mut().document_mut().install_extension_done(false, &reason);
+                }
+            });
+            show_toast(hwnd, reason);
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+    }
+}
+
 /// Executes document side effects queued inside `Document::click` / `Preview::press` safely
 /// OUTSIDE `STATE.borrow_mut()` so outgoing IPC / shell calls never cause RefCell reentrancy.
 fn run_deferred_actions(hwnd: HWND) {
@@ -1815,6 +2027,39 @@ fn run_deferred_actions(hwnd: HWND) {
                     open_as_hex(hwnd);
                 } else if act == "copy_image" {
                     copy_image_action(hwnd);
+                } else if act == "install_extension" {
+                    install_extension_action(hwnd);
+                } else if act == "open_settings_extensions" {
+                    open_settings(hwnd, Some("extensions"));
+                } else if act == "open_settings" {
+                    open_settings(hwnd, None);
+                } else if act == "retry_plugin" {
+                    let in_sub = STATE.with(|s| {
+                        s.borrow().as_ref().is_some_and(|v| v.shown.preview().document().in_subview())
+                    });
+                    if !in_sub {
+                        reload(hwnd);
+                    } else {
+                        let retried = STATE.with(|s| {
+                            let mut s = s.borrow_mut();
+                            let Some(v) = s.as_mut() else { return false };
+                            let path = active_path(v);
+                            let mut ctx = v.settings.open_context(v.pdfium.clone());
+                            ctx.host = super::platform::host();
+                            ctx.copy_files = v.shown.pinned();
+                            ctx.show_all = v.shown.shows_all();
+                            let doc = documents::open(&path, &ctx);
+                            v.shown.preview_mut().swap(doc);
+                            v.shown.preview_mut().set_legacy_overlays(hosted());
+                            true
+                        });
+                        if retried {
+                            reset_transient_chrome(hwnd);
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                    }
                 } else if let Some(msg) = act.strip_prefix("toast:") {
                     let msg = msg.trim();
                     if !msg.is_empty() {
@@ -2086,24 +2331,31 @@ fn quick_toggle_theme(hwnd: HWND) {
     if hosted() {
         return;
     }
-    let next = STATE.with(|s| {
+    let (next, had_custom) = STATE.with(|s| {
         let mut s = s.borrow_mut();
-        let v = s.as_mut()?;
-        let cur = documents::theme::scheme();
-        if cur.is_dark() {
-            v.last_dark_scheme = cur;
-        } else {
-            v.last_light_scheme = cur;
+        let Some(v) = s.as_mut() else { return (None, false) };
+        let cur_dark = documents::theme::is_dark();
+        let had_custom = !v.settings.ui.custom_theme.is_empty() || documents::theme::custom_ui().is_some();
+        if !had_custom {
+            let cur = documents::theme::scheme();
+            if cur.is_dark() {
+                v.last_dark_scheme = cur;
+            } else {
+                v.last_light_scheme = cur;
+            }
         }
-        let next_scheme = if cur.is_dark() {
+        let next_scheme = if cur_dark {
             v.last_light_scheme
         } else {
             v.last_dark_scheme
         };
+        v.settings.ui.custom_theme.clear();
+        v.settings.ui.runtime_theme_colors = None;
         v.settings.ui.scheme = next_scheme;
         v.settings.theme = if next_scheme.is_dark() { Choice::Dark } else { Choice::Light };
+        documents::theme::set_custom_ui(None);
         documents::theme::set_scheme(next_scheme);
-        Some(next_scheme)
+        (Some(next_scheme), had_custom)
     });
     if let Some(scheme) = next {
         win_theme::title_bar(hwnd, scheme.is_dark());
@@ -2111,6 +2363,19 @@ fn quick_toggle_theme(hwnd: HWND) {
             apply_win_chrome_attrs(hwnd);
         }
         // Persist strictly outside STATE.borrow_mut() so Helper IPC never re-enters RefCell.
+        if had_custom && win_instance::helper_window().is_none() && !super::sandbox::active() {
+            if let Some(path) = qlite::settings::default_path() {
+                let edits = qlite::settings::unlocked(
+                    vec![qlite::settings::Edit::Set {
+                        section: "ui",
+                        key: "custom_theme",
+                        value: "\"\"".to_string(),
+                    }],
+                    &super::locked_keys(),
+                );
+                let _ = super::settings_save::locked(|| qlite::settings::save_edits(&path, &edits));
+            }
+        }
         super::settings_save::save(Change::Scheme(scheme));
         show_toast(hwnd, format!("主题已切换：{}", scheme.label()));
     }
@@ -2713,7 +2978,7 @@ fn handle_chrome_action(hwnd: HWND, action: ChromeAction) {
         ChromeAction::GoBackTo(depth) => go_back_to_depth(hwnd, depth),
         ChromeAction::PrevSibling => navigate_sibling(hwnd, -1),
         ChromeAction::NextSibling => navigate_sibling(hwnd, 1),
-        ChromeAction::OpenSettings => open_settings(hwnd),
+        ChromeAction::OpenSettings => open_settings(hwnd, None),
         ChromeAction::JumpOutline(idx) => {
             let jumped = STATE.with(|s| {
                 let mut s = s.borrow_mut();
@@ -3025,8 +3290,8 @@ fn set_pointer(hwnd: HWND) {
 /// Draws in the theme the Viewer's choice means now (Windows' app mode for "system"), title
 /// bar included, preserving remembered light/dark scheme preferences. Repaints only if changed.
 fn apply_theme(hwnd: HWND) {
-    // A hosted Preview keeps the host's theme; closing it goes back to the user's.
-    if hosted() {
+    // A hosted Preview keeps the host's theme; an active custom theme ignores Windows dark-mode switches.
+    if hosted() || documents::theme::custom_ui().is_some() {
         return;
     }
     let next_scheme = STATE.with(|s| {
@@ -3410,7 +3675,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         } else if vk == VK_TAB && mods.ctrl && !mods.alt && !mods.win {
                             cycle_sheet_tab(hwnd, !mods.shift);
                         } else if vk == VK_OEM_COMMA && mods.ctrl && !mods.shift && !mods.alt && !mods.win {
-                            open_settings(hwnd);
+                            open_settings(hwnd, None);
                         } else if vk == VK_H && mods.ctrl && mods.shift && !mods.alt && !mods.win {
                             toggle_hex_mode(hwnd);
                         } else if vk == VK_L && mods.ctrl && mods.shift && !mods.alt && !mods.win {
@@ -4029,7 +4294,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == UPGRADE_TIMER => {
-                let still_upgrading = STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.preview().document().docx_upgrading()));
+                let still_upgrading = STATE.with(|s| {
+                    s.borrow().as_ref().is_some_and(|v| {
+                        let doc = v.shown.preview().document();
+                        doc.docx_upgrading() || doc.plugin_pending().is_some()
+                    })
+                });
                 if still_upgrading {
                     let _ = InvalidateRect(hwnd, None, false);
                 } else {
@@ -4432,16 +4702,48 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     },
                     // Live UI settings broadcast from the settings window / Helper.
                     Some((handover::UI_SETTINGS_CHANGED, Some(data))) => {
-                        let loaded = Settings::parse(&data.to_string_lossy());
+                        let text = data.to_string_lossy();
+                        let loaded = if super::container::active() {
+                            qlite::settings::load_text(&text, qlite::launch::given().admin_text.as_deref())
+                        } else {
+                            qlite::settings::load_text(&text, super::trust::admin_file().text())
+                        };
                         let mut resize_dims: Option<(i32, i32)> = None;
+                        let was_dark = documents::theme::is_dark();
+                        let mut polarity_changed = false;
+                        let mut plugin_route_changed = false;
                         STATE.with(|s| {
                             if let Some(v) = s.borrow_mut().as_mut() {
+                                let ext = documents::extension(v.shown.path());
+                                let old_route = (!ext.is_empty()).then(|| {
+                                    v.settings
+                                        .ui
+                                        .runtime_plugin_routes
+                                        .iter()
+                                        .find(|r| r.ext.eq_ignore_ascii_case(&ext))
+                                        .cloned()
+                                }).flatten();
                                 let size_changed = v.settings.ui.win_size != loaded.settings.ui.win_size
                                     || v.settings.ui.custom_width != loaded.settings.ui.custom_width
                                     || v.settings.ui.custom_height != loaded.settings.ui.custom_height;
                                 v.settings.ui = loaded.settings.ui;
                                 v.settings.theme = loaded.settings.theme;
                                 v.settings.window = loaded.settings.window;
+                                v.settings.types = loaded.settings.types;
+                                v.settings.autoplay = loaded.settings.autoplay;
+                                v.settings.program_hash = loaded.settings.program_hash;
+                                v.settings.virustotal = loaded.settings.virustotal;
+                                v.settings.trusted_servers = loaded.settings.trusted_servers;
+                                v.shown.update_context(&v.settings);
+                                let new_route = (!ext.is_empty()).then(|| {
+                                    v.settings
+                                        .ui
+                                        .runtime_plugin_routes
+                                        .iter()
+                                        .find(|r| r.ext.eq_ignore_ascii_case(&ext))
+                                        .cloned()
+                                }).flatten();
+                                plugin_route_changed = old_route != new_route;
                                 if v.settings.ui.scheme.is_dark() {
                                     v.last_dark_scheme = v.settings.ui.scheme;
                                 } else {
@@ -4452,14 +4754,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                     resize_dims = Some(v.settings.ui.effective_dimensions());
                                 }
                                 if !hosted() {
-                                    let eff = resolve_effective_scheme(
-                                        v.settings.theme,
-                                        v.settings.ui.scheme,
-                                        v.last_light_scheme,
-                                        v.last_dark_scheme,
-                                    );
-                                    documents::theme::set_scheme(eff);
-                                    documents::theme::set_accent(v.settings.ui.accent);
+                                    qlite::settings::apply_ui_theme(&v.settings.ui);
+                                    if documents::theme::custom_ui().is_none() {
+                                        let eff = resolve_effective_scheme(
+                                            v.settings.theme,
+                                            v.settings.ui.scheme,
+                                            v.last_light_scheme,
+                                            v.last_dark_scheme,
+                                        );
+                                        documents::theme::set_scheme(eff);
+                                        documents::theme::set_accent(v.settings.ui.accent);
+                                    }
+                                    polarity_changed = documents::theme::is_dark() != was_dark;
                                 }
                             }
                         });
@@ -4470,8 +4776,177 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 placement::resize_to(hwnd, dims);
                             }
                         }
+                        if plugin_route_changed || (!hosted() && polarity_changed) {
+                            let is_hosted = hosted();
+                            STATE.with(|s| {
+                                if let Some(v) = s.borrow_mut().as_mut() {
+                                    let doc = v.shown.preview().document();
+                                    let should_reload = if plugin_route_changed {
+                                        !v.hidden && !doc.in_subview()
+                                    } else {
+                                        !v.hidden
+                                            && !doc.in_subview()
+                                            && !doc.is_media()
+                                            && !doc.docx_upgrading()
+                                            && doc.plugin_pending().is_none()
+                                    };
+                                    if should_reload {
+                                        v.shown.reload();
+                                        v.shown.preview_mut().set_legacy_overlays(is_hosted);
+                                        if let Some(key) = v.shown.preview().document().view_key() {
+                                            v.shown.preview_mut().set_mode(v.settings.view_mode(key));
+                                        }
+                                        v.file_size = active_file_size(v);
+                                        v.has_outline = v.shown.preview().outline().len() >= 2;
+                                        if v.search_open {
+                                            v.search_hits.clear();
+                                            v.search_index = None;
+                                            v.shown.preview_mut().set_search_highlight("", None);
+                                        }
+                                    }
+                                }
+                            });
+                        }
                         let _ = InvalidateRect(hwnd, None, false);
                         LRESULT(1)
+                    }
+                    // Helper finished installing a previewed extension package.
+                    Some((handover::INSTALL_EXTENSION_DONE, Some(data))) => {
+                        let Some((ok, msg)) = handover::parse_install_extension_done(&data.to_string_lossy()) else {
+                            return LRESULT(0);
+                        };
+                        STATE.with(|s| {
+                            if let Some(v) = s.borrow_mut().as_mut() {
+                                let _ = v.shown.preview_mut().document_mut().install_extension_done(ok, &msg);
+                            }
+                        });
+                        if !msg.is_empty() {
+                            show_toast(hwnd, msg);
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                        LRESULT(1)
+                    }
+                    // DecoderBroker finished running a trusted format-converter plugin.
+                    Some((handover::PLUGIN_CONVERT_READY, Some(data))) => {
+                        let Some(ready) = handover::parse_plugin_convert_ready(&data.to_string_lossy()) else {
+                            return LRESULT(0);
+                        };
+                        let (matched, rerun_search) = STATE.with(|s| {
+                            let mut s = s.borrow_mut();
+                            let Some(v) = s.as_mut() else { return (false, false) };
+                            if v.hidden {
+                                return (false, false);
+                            }
+                            let path_matches = handover::same_file(v.shown.path(), &ready.path)
+                                || v.shown
+                                    .preview()
+                                    .document()
+                                    .subview_path()
+                                    .is_some_and(|p| handover::same_file(&p, &ready.path));
+                            if !path_matches || v.shown.preview().document().plugin_pending().is_none() {
+                                // Stale response: return 0 without closing `ready.handle`
+                                // (decoder_broker closes it via DUPLICATE_CLOSE_SOURCE).
+                                return (false, false);
+                            }
+                            if ready.handle == 0 || ready.status != "ok" {
+                                v.shown.preview_mut().document_mut().plugin_failed(ready.status);
+                                return (true, false);
+                            }
+                            let Some(kind) = qlite::extensions::PluginOutputKind::from_str(&ready.output_kind) else {
+                                v.shown
+                                    .preview_mut()
+                                    .document_mut()
+                                    .plugin_failed("不支持的插件输出格式".to_string());
+                                return (true, false);
+                            };
+                            use std::io::Read;
+                            use std::os::windows::io::FromRawHandle;
+                            use windows::Win32::{
+                                Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, GENERIC_READ},
+                                Storage::FileSystem::{GetFileType, FILE_TYPE_DISK},
+                            };
+                            // Duplicate `ready.handle` into our own local handle so the Broker
+                            // retains exclusive ownership to close `ready.handle` via
+                            // DUPLICATE_CLOSE_SOURCE (prevents double-close crashes under
+                            // ProcessStrictHandleCheckPolicy).
+                            let mut local_h = HANDLE::default();
+                            let me = GetCurrentProcess();
+                            let dup_ok = DuplicateHandle(
+                                me,
+                                HANDLE(ready.handle as *mut _),
+                                me,
+                                &mut local_h,
+                                GENERIC_READ.0,
+                                false,
+                                DUPLICATE_SAME_ACCESS,
+                            )
+                            .is_ok();
+                            if !dup_ok {
+                                v.shown
+                                    .preview_mut()
+                                    .document_mut()
+                                    .plugin_failed("无法读取插件输出句柄".to_string());
+                                return (true, false);
+                            }
+                            let f = std::fs::File::from_raw_handle(local_h.0);
+                            if GetFileType(local_h) != FILE_TYPE_DISK {
+                                drop(f);
+                                v.shown
+                                    .preview_mut()
+                                    .document_mut()
+                                    .plugin_failed("插件输出句柄类型无效".to_string());
+                                return (true, false);
+                            }
+                            let mut ctx = v.settings.open_context(v.pdfium.clone());
+                            ctx.host = super::platform::host();
+                            ctx.copy_files = v.shown.pinned();
+                            ctx.show_all = v.shown.shows_all();
+                            let opened = if kind == qlite::extensions::PluginOutputKind::Pdf {
+                                qlite::documents::pdf::open_from_file(f, &ctx)
+                            } else {
+                                let cap = qlite::extensions::MAX_PLUGIN_OUTPUT_BYTES;
+                                let mut bytes = Vec::new();
+                                match f.take(cap as u64 + 1).read_to_end(&mut bytes) {
+                                    Ok(_) if bytes.len() > cap => Err("插件输出文件超过 32 MB 上限".to_string()),
+                                    Ok(_) if bytes.is_empty() => Err("插件输出内容为空".to_string()),
+                                    Ok(_) => qlite::documents::open_plugin_output(bytes, kind, &ready.path, &ctx),
+                                    Err(e) => Err(format!("读取插件输出失败：{e}")),
+                                }
+                            };
+                            match opened {
+                                Ok(converted_doc) => {
+                                    if v.shown.preview_mut().document_mut().apply_plugin_output(converted_doc) {
+                                        if let Some(vkey) = v.shown.preview().document().view_key() {
+                                            v.shown.preview_mut().set_mode(v.settings.view_mode(vkey));
+                                        }
+                                        let rerun = v.search_open && !v.search_query.is_empty();
+                                        if v.search_open {
+                                            v.search_hits.clear();
+                                            v.search_index = None;
+                                            v.shown.preview_mut().set_search_highlight("", None);
+                                        }
+                                        v.has_outline = v.shown.preview().outline().len() >= 2;
+                                        return (true, rerun);
+                                    }
+                                    v.shown
+                                        .preview_mut()
+                                        .document_mut()
+                                        .plugin_failed("当前视图拒绝加载插件结果".to_string());
+                                }
+                                Err(reason) => {
+                                    v.shown.preview_mut().document_mut().plugin_failed(reason);
+                                }
+                            }
+                            (true, false)
+                        });
+                        if matched {
+                            let _ = KillTimer(hwnd, UPGRADE_TIMER);
+                            if rerun_search {
+                                run_search_query(hwnd, false);
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        LRESULT(matched as isize)
                     }
                     // Background clean Word COM -> PDF conversion finished.
                     Some((handover::WORD_PDF_READY, Some(data))) => {
@@ -4767,7 +5242,7 @@ unsafe fn paint(hwnd: HWND) {
             } else {
                 let _ = KillTimer(hwnd, MEDIA_TIMER);
             }
-            if v.shown.preview().document().docx_upgrading() {
+            if v.shown.preview().document().docx_upgrading() || v.shown.preview().document().plugin_pending().is_some() {
                 SetTimer(hwnd, UPGRADE_TIMER, UPGRADE_MS, None);
             } else {
                 let _ = KillTimer(hwnd, UPGRADE_TIMER);
@@ -4864,7 +5339,7 @@ unsafe fn paint(hwnd: HWND) {
                 can_filter_search,
                 search_filter_active,
                 docx_exact_mode: doc.docx_exact_mode(),
-                docx_upgrading: doc.docx_upgrading(),
+                docx_upgrading: doc.docx_upgrading() || doc.plugin_pending().is_some(),
                 html_rendered_mode: doc.html_rendered_mode(),
                 is_hex,
                 can_toggle_hex,

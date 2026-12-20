@@ -50,7 +50,7 @@ pub trait FrontEnd {
 /// How a run ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// This program isn't a `qlite.exe` in a folder (a renamed copy): nothing to update.
+    /// This program isn't a `qview.exe` in a folder (a renamed copy): nothing to update.
     NotQliteCopy,
     /// The source couldn't give a release (`chosen`: it was a zip, else GitHub).
     NoRelease { chosen: bool, why: String },
@@ -87,7 +87,7 @@ impl Outcome {
     pub fn log(&self, rollback: bool) -> (String, String) {
         let v = |v: &Option<Version>| v.map_or_else(|| "?".to_string(), |v| v.to_string());
         let (to, result) = match self {
-            Outcome::NotQliteCopy => ("?".to_string(), "failed: not a qlite.exe copy".to_string()),
+            Outcome::NotQliteCopy => ("?".to_string(), "failed: not a qview.exe copy".to_string()),
             Outcome::NoRelease { why, .. } => ("?".to_string(), format!("failed: {why}")),
             Outcome::UpToDate(to) => (to.to_string(), "already up to date".to_string()),
             Outcome::Older(to) => (to.to_string(), "failed: latest release is older than the installed one".to_string()),
@@ -101,9 +101,9 @@ impl Outcome {
     }
 }
 
-/// The folder of `exe` if it is a `qlite.exe` (the only name the swap replaces).
+/// The folder of `exe` if it is a `qview.exe` (the only name the swap replaces).
 pub fn copy_dir(exe: &Path) -> Option<&Path> {
-    exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("qlite.exe")).then(|| exe.parent()).flatten()
+    exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("qview.exe")).then(|| exe.parent()).flatten()
 }
 
 /// Whether two folders are the same one as Windows names them (letter case and a trailing

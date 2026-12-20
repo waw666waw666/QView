@@ -1,0 +1,22 @@
+# QView 官方主题扩展包 (.qview-theme)
+id = "tokyo-night"
+name = "Tokyo Night (东京夜色)"
+version = "1.0.0"
+author = "QView"
+description = "东京夜色柔和深靛暗色主题，清晰层次与霓虹克制蓝，适合夜间深度工作"
+kind = "theme"
+homepage = "https://github.com/waw666waw666/QView"
+
+[colors]
+dark = true
+win_bg = "#1A1B26"
+bar_bg = "#16161E"
+content_bg = "#1F2335"
+text = "#C0CAF5"
+accent = "#7AA2F7"
+border = "#292E42"
+toc_bg = "#181A24"
+code_bg = "#161822"
+quote_bg = "#24283B"
+text_2 = "#A9B1D6"
+text_muted = "#7882A8"

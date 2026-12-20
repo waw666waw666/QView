@@ -361,6 +361,7 @@ thread_local! {
     static SCHEME: Cell<Scheme> = const { Cell::new(Scheme::LightClassic) };
     static ACCENT: Cell<Accent> = const { Cell::new(Accent::Ink) };
     static HOST: Cell<Option<HostColours>> = const { Cell::new(None) };
+    static CUSTOM_UI: Cell<Option<UiColors>> = const { Cell::new(None) };
 }
 
 /// A hosted Preview's colours (see `crate::host_frame`), on top of light or dark; None again
@@ -452,9 +453,27 @@ pub fn set_accent(accent: Accent) {
     ACCENT.with(|a| a.set(accent));
 }
 
-/// Chrome and surface colour tokens for this thread's active [`Scheme`] and [`Accent`].
+/// Sets or clears an external custom theme override for this thread.
+/// When `Some`, [`ui_colors`] returns it and [`is_dark`] reflects its polarity;
+/// when `None`, restores the active built-in [`Scheme`]'s polarity.
+pub fn set_custom_ui(colors: Option<UiColors>) {
+    CUSTOM_UI.with(|c| c.set(colors));
+    match colors {
+        Some(ui) => DARK.with(|d| d.set(ui.dark)),
+        None => DARK.with(|d| d.set(scheme().is_dark())),
+    }
+}
+
+/// Active external custom theme colors, if any.
+pub fn custom_ui() -> Option<UiColors> {
+    CUSTOM_UI.with(Cell::get)
+}
+
+/// Chrome and surface colour tokens for this thread's active custom theme or [`Scheme`] + [`Accent`].
 pub fn ui_colors() -> UiColors {
-    UiColors::for_scheme(scheme(), accent())
+    CUSTOM_UI
+        .with(Cell::get)
+        .unwrap_or_else(|| UiColors::for_scheme(scheme(), accent()))
 }
 
 /// Colours of the surround and of the views drawn straight on it (folder list, File card,

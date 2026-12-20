@@ -1,8 +1,8 @@
 [package]
 name = "qlite"
-version = "0.3.0"
+version = "1.0.0"
 edition = "2021"
-description = "Minimal-RAM Windows file previewer"
+description = "Modern minimal-RAM Windows spacebar file previewer (fork of qlite)"
 license = "GPL-3.0-or-later"
 
 [lib]

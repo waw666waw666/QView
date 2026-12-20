@@ -233,9 +233,17 @@ unsafe fn get(api: &Api, session: &Handle, url: &str, cap: usize, deadline: Inst
         return Err(last_error("can't make the request"));
     }
     let request = Handle(api, request);
-    // Redirects are followed by hand (see `download`), so none leaves https unseen.
-    let disable = WINHTTP_DISABLE_REDIRECTS;
-    (api.set_option)(request.1, WINHTTP_OPTION_DISABLE_FEATURE, std::ptr::from_ref(&disable).cast(), 4);
+    // Redirects are followed by hand (see `download` / `fetch_https`), so none leaves https or
+    // allowlisted hosts unseen. Also disable automatic authentication and cookies, and enforce
+    // HIGH autologon policy so WinHTTP never leaks Windows NTLM/Negotiate credentials on 401.
+    let disable: u32 = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES;
+    if (api.set_option)(request.1, WINHTTP_OPTION_DISABLE_FEATURE, std::ptr::from_ref(&disable).cast(), 4) == 0 {
+        return Err(last_error("can't disable redirects/auth/cookies"));
+    }
+    let autologon: u32 = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+    if (api.set_option)(request.1, WINHTTP_OPTION_AUTOLOGON_POLICY, std::ptr::from_ref(&autologon).cast(), 4) == 0 {
+        return Err(last_error("can't set autologon security policy"));
+    }
     if (api.send)(request.1, PCWSTR::null(), 0, null(), 0, 0, 0) == 0 || (api.receive)(request.1, null_mut()) == 0 {
         return Err(last_error("the request failed"));
     }
@@ -330,6 +338,46 @@ fn download(api: &Api, session: &Handle, url: &str, cap: usize) -> Result<Vec<u8
         }
     }
     Err("too many redirects".to_string())
+}
+
+/// Downloads `url` over HTTPS up to `cap` bytes with a 60-second deadline, manually
+/// following up to [`MAX_REDIRECTS`] strictly allowlisted HTTPS redirects. Reuses the lazy
+/// `winhttp.dll` loader so non-network processes never pull in WinHTTP.
+pub fn fetch_https(url: &str, cap: usize) -> Result<Vec<u8>, String> {
+    if !qlite::extensions::is_allowed_store_url(url) {
+        return Err("仅允许访问受信任的官方 HTTPS 商店域名".to_string());
+    }
+    let api = api()?;
+    let session = unsafe { session(api)? };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut cur = url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        if Instant::now() > deadline {
+            return Err("网络请求超时".to_string());
+        }
+        if !qlite::extensions::is_allowed_store_url(&cur) {
+            return Err("目标地址不在受信任的官方 HTTPS 域名白名单中，已拦截".to_string());
+        }
+        let reply = unsafe { get(api, &session, &cur, cap, deadline)? };
+        match reply.status {
+            200 => return Ok(reply.body),
+            301 | 302 | 303 | 307 | 308 => {
+                let next = reply
+                    .location
+                    .as_deref()
+                    .and_then(|loc| update::resolve_location(&cur, loc));
+                match next {
+                    Some(next_url) if qlite::extensions::is_allowed_store_url(&next_url) => {
+                        cur = next_url;
+                    }
+                    _ => return Err("重定向目标不在受信任的官方 HTTPS 域名白名单中，已拦截".to_string()),
+                }
+            }
+            404 => return Err(format!("远程资源不存在 (HTTP 404)：{cur}")),
+            s => return Err(format!("服务器返回异常状态码 HTTP {s}")),
+        }
+    }
+    Err("重定向次数过多".to_string())
 }
 
 // Update now.

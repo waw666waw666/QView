@@ -80,15 +80,15 @@ fn names(dir: &Path) -> Vec<String> {
 }
 
 fn new_files() -> Files {
-    vec![("qlite.exe", b"MZ new exe".to_vec()), ("pdfium.dll", b"MZ new dll".to_vec())]
+    vec![("qview.exe", b"MZ new exe".to_vec()), ("pdfium.dll", b"MZ new dll".to_vec())]
 }
 
-/// An installed copy: its folder, and its qlite.exe's path.
+/// An installed copy: its folder, and its qview.exe's path.
 fn copy(tag: &str) -> (TempDir, PathBuf) {
     let dir = TempDir::new(tag);
-    std::fs::write(dir.join("qlite.exe"), "MZ old exe").unwrap();
+    std::fs::write(dir.join("qview.exe"), "MZ old exe").unwrap();
     std::fs::write(dir.join("pdfium.dll"), "MZ old dll").unwrap();
-    let exe = dir.join("qlite.exe");
+    let exe = dir.join("qview.exe");
     (dir, exe)
 }
 
@@ -101,14 +101,15 @@ fn read(dir: &TempDir, name: &str) -> String {
 }
 
 #[test]
-fn only_a_program_named_qlite_exe_is_a_copy_to_update() {
-    assert_eq!(copy_dir(Path::new("/opt/qlite/qlite.exe")), Some(Path::new("/opt/qlite")));
-    assert_eq!(copy_dir(Path::new("/opt/qlite/QLite.EXE")), Some(Path::new("/opt/qlite")));
-    assert_eq!(copy_dir(Path::new("/opt/qlite/qlite-test.exe")), None);
-    assert_eq!(copy_dir(Path::new("qlite.exe")), Some(Path::new("")));
+fn only_a_program_named_qview_exe_is_a_copy_to_update() {
+    assert_eq!(copy_dir(Path::new("/opt/qview/qview.exe")), Some(Path::new("/opt/qview")));
+    assert_eq!(copy_dir(Path::new("/opt/qview/QView.EXE")), Some(Path::new("/opt/qview")));
+    assert_eq!(copy_dir(Path::new("/opt/qview/qview-test.exe")), None);
+    assert_eq!(copy_dir(Path::new("/opt/qlite/qlite.exe")), None);
+    assert_eq!(copy_dir(Path::new("qview.exe")), Some(Path::new("")));
 
     let (dir, _) = copy("run-renamed");
-    let renamed = dir.join("my-qlite.exe");
+    let renamed = dir.join("my-qview.exe");
     let mut source = Fake::latest(newer());
     assert_eq!(run::install(&renamed, &mut source, &mut front(&dir)), Outcome::NotQliteCopy);
     assert!(!source.asked_for_files, "nothing is downloaded for a copy that can't be updated");
@@ -122,13 +123,13 @@ fn the_latest_release_is_installed_only_when_it_is_newer() {
         let mut source = Fake::latest(version);
         assert_eq!(run::install(&exe, &mut source, &mut front(&dir)), want);
         assert!(!source.asked_for_files);
-        assert_eq!(read(&dir, "qlite.exe"), "MZ old exe");
+        assert_eq!(read(&dir, "qview.exe"), "MZ old exe");
     }
     let (dir, exe) = copy("run-newer");
     let mut log = front(&dir);
     let outcome = run::install(&exe, &mut Fake::latest(newer()), &mut log);
     assert_eq!(outcome, Outcome::Installed { to: newer(), left_alone: vec![] });
-    assert_eq!((read(&dir, "qlite.exe").as_str(), read(&dir, "qlite.exe.old").as_str()), ("MZ new exe", "MZ old exe"));
+    assert_eq!((read(&dir, "qview.exe").as_str(), read(&dir, "qview.exe.old").as_str()), ("MZ new exe", "MZ old exe"));
     assert_eq!(
         log.steps,
         [format!("Folder({:?})", dir.path()), "AskingLatest".to_string(), format!("Downloading({:?})", newer()), format!("Installing({:?})", newer())]
@@ -154,12 +155,12 @@ fn previews_close_only_once_the_files_are_written_and_the_lock_is_held() {
     let pid = std::process::id();
     assert_eq!(
         log.swap.unwrap(),
-        ["pdfium.dll".to_string(), format!("pdfium.dll.new-{pid}"), "qlite-update.lock".to_string(), "qlite.exe".to_string(), format!("qlite.exe.new-{pid}")]
+        ["pdfium.dll".to_string(), format!("pdfium.dll.new-{pid}"), "qlite-update.lock".to_string(), "qview.exe".to_string(), format!("qview.exe.new-{pid}")]
     );
 
     // An update that stops before the swap never closes them.
     let (dir, exe) = copy("run-no-swap");
-    std::fs::write(dir.join("qlite.exe.old"), "my notes").unwrap();
+    std::fs::write(dir.join("qview.exe.old"), "my notes").unwrap();
     let mut log = front(&dir);
     assert!(matches!(run::install(&exe, &mut Fake::latest(newer()), &mut log), Outcome::Failed { .. }));
     assert!(log.swap.is_none());
@@ -173,7 +174,7 @@ fn previews_close_only_once_the_files_are_written_and_the_lock_is_held() {
 fn each_ending_has_its_exit_code_and_log_line() {
     let v = Version(0, 2, 0, None);
     let cases = [
-        (Outcome::NotQliteCopy, exit::INSTALL, "?", "failed: not a qlite.exe copy"),
+        (Outcome::NotQliteCopy, exit::INSTALL, "?", "failed: not a qview.exe copy"),
         (Outcome::NoRelease { chosen: true, why: "bad zip".into() }, exit::SOURCE, "?", "failed: bad zip"),
         (Outcome::NoRelease { chosen: false, why: "offline".into() }, exit::DOWNLOAD, "?", "failed: offline"),
         (Outcome::UpToDate(v), exit::OK, "0.2.0", "already up to date"),
@@ -195,26 +196,26 @@ fn each_ending_has_its_exit_code_and_log_line() {
 fn a_rollback_runs_through_the_same_endings() {
     let (dir, exe) = copy("run-rollback");
     assert!(matches!(run::rollback(&exe, &mut front(&dir)), Outcome::NoPrevious(_)));
-    std::fs::write(dir.join("qlite.exe.old"), "MZ before exe").unwrap();
+    std::fs::write(dir.join("qview.exe.old"), "MZ before exe").unwrap();
     std::fs::write(dir.join("pdfium.dll.old"), "MZ before dll").unwrap();
     let mut log = front(&dir);
     assert_eq!(run::rollback(&exe, &mut log), Outcome::RolledBack);
-    assert_eq!(read(&dir, "qlite.exe"), "MZ before exe");
+    assert_eq!(read(&dir, "qview.exe"), "MZ before exe");
     assert_eq!(log.steps.last().unwrap(), "RollingBack");
 }
 
 #[test]
 fn a_zip_is_a_chosen_release_checked_against_its_sums() {
     let rel = TempDir::new("run-zip");
-    let zip = rel.join("qlite-0.2.0-win-x64.zip");
-    write_zip(&zip, &[("qlite-0.2.0/qlite.exe", b"MZ zip exe"), ("qlite-0.2.0/pdfium.dll", b"MZ zip dll")]);
+    let zip = rel.join("QView-0.2.0-win-x64.zip");
+    write_zip(&zip, &[("QView-0.2.0/qview.exe", b"MZ zip exe"), ("QView-0.2.0/pdfium.dll", b"MZ zip dll")]);
     let digest: String = sha256(&std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-    std::fs::write(rel.join("SHA256SUMS.txt"), format!("{digest}  qlite-0.2.0-win-x64.zip\n")).unwrap();
+    std::fs::write(rel.join("SHA256SUMS.txt"), format!("{digest}  QView-0.2.0-win-x64.zip\n")).unwrap();
     let (dir, exe) = copy("run-zip-copy");
     let mut source = LocalZip::new(zip.clone());
     let mut log = front(&dir);
     assert!(matches!(run::install(&exe, &mut source, &mut log), Outcome::Installed { to: Version(0, 2, 0, None), .. }));
-    assert_eq!(read(&dir, "qlite.exe"), "MZ zip exe");
+    assert_eq!(read(&dir, "qview.exe"), "MZ zip exe");
     assert!(log.steps.contains(&format!("CheckingZip({zip:?})")));
 
     std::fs::write(rel.join("SHA256SUMS.txt"), "").unwrap();

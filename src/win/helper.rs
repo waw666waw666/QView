@@ -32,9 +32,9 @@ use qlite::handover::{How, SHOW_PATH};
 use super::container::Delivered;
 use qlite::launch::{self, Kind, Launch, Plan, Reason, Security};
 use qlite::handover::{
-    default_app_reply, SiblingRequest, ViewerExit, ViewerPathRequest, DEFAULT_APP_REPLY, HELPER_WINDOW_CLASS,
-    PREVIEW_KEY_CHANGED, RAISE_IF_SHOWING, SIBLING_EMPTY, THEME, TOGGLE_MEDIA_PAUSE, UI_SETTINGS_CHANGED, VIEW,
-    VIEWER_MUTEX,
+    default_app_reply, install_extension_done, InstallExtRequest, SiblingRequest, ViewerExit, ViewerPathRequest,
+    DEFAULT_APP_REPLY, HELPER_WINDOW_CLASS, INSTALL_EXTENSION_DONE, PREVIEW_KEY_CHANGED, RAISE_IF_SHOWING,
+    SIBLING_EMPTY, SWITCH_SETTINGS_TAB, THEME, TOGGLE_MEDIA_PAUSE, UI_SETTINGS_CHANGED, VIEW, VIEWER_MUTEX,
 };
 use qlite::helper::intake::{self, Request};
 use qlite::helper::runtime::{Apply, Clock, Delivery, Inbox, Log, Logged, Runtime, Shell, Tray, ViewerProcess, Wake};
@@ -89,23 +89,46 @@ fn apply_hook_settings(k: &qlite::settings::HookKeys) {
     quicklook_pipe::enable(k.apps.on(FileManager::QuickLookApps), post);
 }
 
+/// Reads the user's `settings.toml`, enriches it with in-memory `[runtime]` custom theme
+/// colors and active plugin routes, and broadcasts `UI_SETTINGS_CHANGED` to every open Preview.
+fn broadcast_ui_settings(custom_theme_override: Option<&str>) {
+    let Some(path) = qlite::settings::default_path() else { return };
+    let Ok(raw_text) = std::fs::read_to_string(&path) else { return };
+    let custom_theme = match custom_theme_override {
+        Some(id) => id.to_string(),
+        None => qlite::settings::load_text(&raw_text, super::trust::admin_file().text())
+            .settings
+            .ui
+            .custom_theme,
+    };
+    let enriched = qlite::settings::enrich_handover_text(
+        &raw_text,
+        &custom_theme,
+        qlite::extensions::extensions_dir().as_deref(),
+    );
+    let payload = Path::new(&enriched);
+    for hwnd in open_previews() {
+        win_instance::send(hwnd, UI_SETTINGS_CHANGED, Some(payload));
+    }
+}
+
+/// Synchronously reloads Helper settings and broadcasts enriched `UI_SETTINGS_CHANGED` to
+/// every open Preview. Always called off the keyboard hook thread.
+fn reload_settings_sync() {
+    let loaded = super::load_settings();
+    set_sandbox(loaded.settings.sandbox, loaded.settings.container);
+    super::container::set_trusted(loaded.settings.trusted_servers.clone());
+    let custom_theme = loaded.settings.ui.custom_theme.clone();
+    post(Event::SettingsLoaded(loaded));
+    broadcast_ui_settings(Some(&custom_theme));
+}
+
 /// The settings window saved: read the file again, off the hook thread (a slow profile
 /// folder must never hold up a key press). The worker then applies what changed (see
-/// `qlite::helper`'s `SettingsLoaded`), and every open Preview receives the fresh
-/// `settings.toml` text so live/pinned Viewers update UI layout and theme immediately.
+/// `qlite::helper`'s `SettingsLoaded`), and every open Preview receives the fresh enriched
+/// `settings.toml` text so live/pinned Viewers update UI layout, theme, and plugins immediately.
 fn reload_settings() {
-    std::thread::spawn(|| {
-        let loaded = super::load_settings();
-        set_sandbox(loaded.settings.sandbox, loaded.settings.container);
-        super::container::set_trusted(loaded.settings.trusted_servers.clone());
-        post(Event::SettingsLoaded(loaded));
-        if let Some(text) = qlite::settings::default_path().and_then(|p| std::fs::read_to_string(p).ok()) {
-            let payload = Path::new(&text);
-            for hwnd in open_previews() {
-                win_instance::send(hwnd, UI_SETTINGS_CHANGED, Some(payload));
-            }
-        }
-    });
+    std::thread::spawn(reload_settings_sync);
 }
 
 /// `[security] sandbox`, as last read: Viewers are then started at low integrity.
@@ -157,6 +180,10 @@ fn look_up(url: String) -> bool {
 static LAST_OPEN_EXTERNAL: AtomicU64 = AtomicU64::new(0);
 static LAST_REVEAL_EXPLORER: AtomicU64 = AtomicU64::new(0);
 static LAST_NAVIGATE_SIBLING: AtomicU64 = AtomicU64::new(0);
+static LAST_INSTALL_EXTENSION: AtomicU64 = AtomicU64::new(0);
+static LAST_OPEN_SETTINGS: AtomicU64 = AtomicU64::new(0);
+/// Prevents stacking multiple Helper-owned plugin install confirmation dialogs simultaneously.
+static INSTALL_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
 const SHELL_ACTION_GAP_MS: u64 = 500;
 const SIBLING_ACTION_GAP_MS: u64 = 120;
 
@@ -315,6 +342,36 @@ fn in_untrusted_temp_full(path: &Path) -> bool {
         }
     }
     false
+}
+
+/// Shared check for `decoder_broker.rs`: true if `path` lies inside an AppContainer `AC\Temp`
+/// or `LocalLow` writable directory.
+pub(super) fn is_untrusted_temp_path(path: &Path) -> bool {
+    in_untrusted_temp_full(path)
+}
+
+/// Shared check for `decoder_broker.rs`: true if `path` matches or lies under a file or folder
+/// this Helper actually handed to a live Viewer (or recorded in `container::GIVEN_BY_US`),
+/// without parent-directory traversal. Pure in-memory / process-handle check (zero disk/SMB I/O).
+pub(super) fn is_authorized_viewer_path(path: &Path) -> bool {
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let norm = strip_verbatim(path);
+    let text = norm.to_string_lossy();
+    if super::container::given_by_us(&text) {
+        return true;
+    }
+    let table = SHOWN_TO_VIEWER.lock().unwrap_or_else(|e| e.into_inner());
+    table.iter().filter(|v| v.alive()).any(|v| {
+        v.paths.iter().any(|shown| {
+            let shown_norm = strip_verbatim(shown);
+            let shown_text = shown_norm.to_string_lossy();
+            qlite::helper::grant::same(&shown_text, &text)
+                || qlite::helper::grant::child_under_dir(&shown_text, &text).is_some()
+                || path_under_ci(&norm, &shown_norm)
+        })
+    })
 }
 
 struct PreparedShellAction {
@@ -499,6 +556,249 @@ fn reveal_explorer(req: ViewerPathRequest) -> bool {
             let mut cmd = Command::new(explorer);
             cmd.raw_arg(format!("/select,\"{text}\""));
             let _ = cmd.spawn();
+        })
+        .is_ok()
+}
+
+/// Extension allowlist for `INSTALL_EXTENSION`: strictly `.qview-ext` or `.qview-theme`, no ADS.
+fn is_extension_package_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    if text.get(2..).is_some_and(|rest| rest.contains(':')) {
+        return false;
+    }
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("qview-ext") || ext.eq_ignore_ascii_case("qview-theme")
+    })
+}
+
+fn send_install_ext_done(hwnd_raw: isize, pid: u32, ok: bool, msg: &str) {
+    let target_hwnd = HWND(hwnd_raw as *mut _);
+    if win_instance::our_preview_pid(target_hwnd, Some(pid)).is_none() {
+        return;
+    }
+    let payload = install_extension_done(ok, msg);
+    let _ = win_instance::send(target_hwnd, INSTALL_EXTENSION_DONE, Some(Path::new(&payload)));
+}
+
+/// Reads an extension package directly from a single already-opened non-reparse handle
+/// (capped at `MAX_EXT_ZIP_BYTES`, eliminating any second path re-open TOCTOU).
+fn read_verified_ext_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+    let cap = qlite::extensions::MAX_EXT_ZIP_BYTES;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .map_err(|e| format!("无法读取扩展文件：{e}"))?;
+    let meta = file.metadata().map_err(|e| format!("无法读取扩展文件信息：{e}"))?;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 || !meta.is_file() {
+        return Err("扩展包为非普通文件或重解析点，已拦截安装".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("扩展包文件为空".to_string());
+    }
+    if meta.len() > cap as u64 {
+        return Err("扩展包超过 32 MB 体积上限".to_string());
+    }
+    let real = super::container::anchor_final_path(&file)
+        .ok_or_else(|| "无法验证扩展包真实路径".to_string())?;
+    if !is_extension_package_path(&real) || in_untrusted_temp_full(&real) {
+        return Err("扩展包类型或来源不受信任".to_string());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取扩展文件失败：{e}"))?;
+    if bytes.is_empty() {
+        return Err("扩展包文件为空".to_string());
+    }
+    if bytes.len() > cap {
+        return Err("扩展包超过 32 MB 体积上限".to_string());
+    }
+    Ok(bytes)
+}
+
+/// Helper-owned modal Win32 confirmation gate required before installing any extension package
+/// containing executable plugin code (`ExtKind::Plugin` / `ExtKind::Bundle`).
+fn confirm_plugin_install(info: &qlite::extensions::PackageInspection) -> bool {
+    let m = &info.manifest;
+    let (exts, entry) = match m.plugin.as_ref() {
+        Some(p) => (
+            p.extensions
+                .iter()
+                .map(|e| format!(".{e}"))
+                .collect::<Vec<_>>()
+                .join("、"),
+            p.entry.as_str(),
+        ),
+        None => (String::new(), ""),
+    };
+    let entry_sha = info.entry_sha256_hex.as_deref().unwrap_or(&info.sha256_hex);
+    let text = format!(
+        "确定要信任并安装此可执行格式插件吗？\n\n\
+         扩展名称：{}\n\
+         扩展 ID：{}\n\
+         声明接管后缀：{}\n\
+         插件入口文件：{}\n\
+         扩展包 SHA-256：\n{}\n\
+         入口文件 SHA-256：\n{}\n\n\
+         警告：格式插件在预览上述后缀文件时会作为本机外部程序运行。\
+         仅在您完全信任该扩展来源时选择「是」。",
+        m.name, m.id, exts, entry, info.sha256_hex, entry_sha
+    );
+    let wide_text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND;
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(wide_text.as_ptr()),
+            windows::core::w!("QView 插件安装安全确认"),
+            style,
+        ) == IDYES
+    }
+}
+
+/// Installs a `.qview-ext` or `.qview-theme` package currently previewed by a verified Viewer:
+/// reads bytes from a single non-reparse handle (no TOCTOU), pins against `req.sha256`,
+/// displays a Helper-owned modal confirmation dialog whenever executable plugin code is present,
+/// applies any theme immediately, broadcasts enriched settings, and replies via [`INSTALL_EXTENSION_DONE`].
+fn install_extension(req: InstallExtRequest) -> bool {
+    if !is_extension_package_path(&req.path) || in_untrusted_temp_lexical(&req.path) {
+        return false;
+    }
+    let path_req = ViewerPathRequest {
+        pid: req.pid,
+        hwnd: req.hwnd,
+        anchor: req.anchor,
+        path: req.path.clone(),
+    };
+    let Some(prepared) = prepare_shell_action(&path_req, false) else {
+        return false;
+    };
+    let hwnd_raw = req.hwnd;
+    if !take_cooldown(&LAST_INSTALL_EXTENSION, SHELL_ACTION_GAP_MS) {
+        // Reply asynchronously off the hook thread so the Viewer never hangs on "正在安装..."
+        // and never deadlocks against SMTO_BLOCK.
+        let pid = prepared.pid;
+        return std::thread::Builder::new()
+            .name("install-ext-cooldown".into())
+            .spawn(move || {
+                send_install_ext_done(hwnd_raw, pid, false, "操作过于频繁，请稍后重试");
+            })
+            .is_ok();
+    }
+    let expected_sha256 = req.sha256;
+    std::thread::Builder::new()
+        .name("install-extension".into())
+        .stack_size(256 << 10)
+        .spawn(move || {
+            struct PromptGuard;
+            impl Drop for PromptGuard {
+                fn drop(&mut self) {
+                    INSTALL_PROMPT_OPEN.store(false, Ordering::Release);
+                }
+            }
+
+            let pid = prepared.pid;
+            let raw_path = prepared.path.clone();
+            let Some(verified) = verify_shell_action(prepared, false) else {
+                send_install_ext_done(hwnd_raw, pid, false, "扩展包路径安全校验未通过");
+                return;
+            };
+            if !is_extension_package_path(&verified)
+                || in_untrusted_temp_full(&raw_path)
+                || in_untrusted_temp_full(&verified)
+            {
+                send_install_ext_done(hwnd_raw, pid, false, "扩展包类型或来源不受信任");
+                return;
+            }
+            let bytes = match read_verified_ext_bytes(&verified) {
+                Ok(b) => b,
+                Err(reason) => {
+                    send_install_ext_done(hwnd_raw, pid, false, &reason);
+                    return;
+                }
+            };
+            let filename = verified
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("extension")
+                .to_string();
+            let info = match qlite::extensions::inspect_bytes(&bytes, &filename) {
+                Ok(i) => i,
+                Err(reason) => {
+                    send_install_ext_done(hwnd_raw, pid, false, &reason);
+                    return;
+                }
+            };
+            if info.sha256_hex != expected_sha256 {
+                send_install_ext_done(
+                    hwnd_raw,
+                    pid,
+                    false,
+                    "扩展包校验指纹（SHA-256）不匹配，文件可能已被篡改",
+                );
+                return;
+            }
+            // Executable format plugins / bundles require an explicit Helper-owned confirmation dialog.
+            // Pure ExtKind::Theme packages have zero executable code and install smoothly in 1 click.
+            if info.manifest.kind.has_plugin() {
+                if INSTALL_PROMPT_OPEN
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    send_install_ext_done(hwnd_raw, pid, false, "已有插件安装确认窗口正在等待处理");
+                    return;
+                }
+                let _prompt_guard = PromptGuard;
+                if !confirm_plugin_install(&info) {
+                    send_install_ext_done(hwnd_raw, pid, false, "已取消插件安装");
+                    return;
+                }
+            }
+            let Some(ext_root) = qlite::extensions::extensions_dir() else {
+                send_install_ext_done(hwnd_raw, pid, false, "无法定位扩展安装目录");
+                return;
+            };
+            match qlite::extensions::install_from_bytes(&ext_root, &bytes, &filename, Some(&expected_sha256)) {
+                Ok(ext) => {
+                    if ext.manifest.kind.has_theme() {
+                        if let Some(settings_path) = qlite::settings::default_path() {
+                            let edits = qlite::settings::unlocked(
+                                vec![qlite::settings::Edit::Set {
+                                    section: "ui",
+                                    key: "custom_theme",
+                                    value: format!("\"{}\"", ext.manifest.id),
+                                }],
+                                &super::locked_keys(),
+                            );
+                            let _ = super::settings_save::locked(|| {
+                                qlite::settings::save_edits(&settings_path, &edits)
+                            });
+                        }
+                    }
+                    // Reload Helper settings and broadcast enriched UI_SETTINGS_CHANGED before
+                    // sending INSTALL_EXTENSION_DONE so open Viewers immediately receive the new
+                    // theme colors and plugin routes.
+                    reload_settings_sync();
+                    let msg = if ext.manifest.kind.has_theme() && ext.manifest.kind.has_plugin() {
+                        format!("已安装组合扩展「{}」并应用主题", ext.manifest.name)
+                    } else if ext.manifest.kind.has_theme() {
+                        format!("已安装并应用主题「{}」", ext.manifest.name)
+                    } else {
+                        format!("已安装格式插件「{}」", ext.manifest.name)
+                    };
+                    send_install_ext_done(hwnd_raw, pid, true, &msg);
+                }
+                Err(reason) => {
+                    send_install_ext_done(hwnd_raw, pid, false, &reason);
+                }
+            }
         })
         .is_ok()
 }
@@ -1074,14 +1374,20 @@ extern "system" fn pin_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             Some(Request::OpenExternal(req)) => open_external(req),
             Some(Request::RevealExplorer(req)) => reveal_explorer(req),
             Some(Request::NavigateSibling(req)) => navigate_sibling(req),
-            // Open QView Settings & Layout Customizer window via worker's open_settings().
-            Some(Request::OpenSettings) => {
-                post(Event::Tray(TrayCommand::OpenSettings));
-                true
+            // Open QView Settings & Layout Customizer window (optionally targeting a named tab)
+            // off the keyboard hook thread so SendMessageTimeoutW / process spawn never blocks input.
+            Some(Request::OpenSettings(tab)) => {
+                std::thread::Builder::new()
+                    .name("open-settings".into())
+                    .spawn(move || open_settings_window(tab.as_deref(), true))
+                    .is_ok()
             }
+            // Install an extension package currently previewed by a verified Viewer (off the hook thread).
+            Some(Request::InstallExtension(req)) => install_extension(req),
             // Asynchronous friendly default-app lookup for Viewer Open-button tooltips.
             Some(Request::QueryDefaultApp { hwnd: viewer_hwnd, ext }) => query_default_app(viewer_hwnd, ext),
-            Some(Request::SpawnDecoder(_) | Request::File(_) | Request::WordPdf(_)) | None => false,
+            Some(Request::SpawnDecoder(_) | Request::File(_) | Request::WordPdf(_) | Request::PluginConvert(_))
+            | None => false,
         };
         return LRESULT(handled as isize);
     }
@@ -1356,16 +1662,27 @@ impl Shell for Win32 {
     }
 }
 
-/// The text of the user's settings file and of the administrator's (if any), for a Viewer in
+/// The text of the user's settings file (enriched with in-memory `[runtime]` custom theme
+/// colors and active plugin routes) and of the administrator's (if any), for a Viewer in
 /// the AppContainer. None if the user's can't be read: that Viewer then starts at low
 /// integrity and reads them itself.
 fn container_texts(user: Option<&Path>) -> Option<(String, Option<String>)> {
-    let user = match user {
+    let raw_user = match user {
         Some(p) => std::fs::read_to_string(p).ok()?,
         None => String::new(),
     };
+    let admin = super::trust::admin_file().text().map(str::to_string);
+    let custom_theme = qlite::settings::load_text(&raw_user, admin.as_deref())
+        .settings
+        .ui
+        .custom_theme;
+    let enriched = qlite::settings::enrich_handover_text(
+        &raw_user,
+        &custom_theme,
+        qlite::extensions::extensions_dir().as_deref(),
+    );
     // Whether both fit in the Viewer's one launch value is checked when it is made.
-    Some((user, super::trust::admin_file().text().map(str::to_string)))
+    Some((enriched, admin))
 }
 
 /// Ends the Viewer behind a Preview window that has stopped answering. Its exit code is not
@@ -1546,6 +1863,56 @@ impl ViewerProcess for Win32 {
     }
 }
 
+/// Opens the QView Settings window (or brings an already-open one forward), optionally
+/// jumping directly to `tab` via `SWITCH_SETTINGS_TAB` or `--tab <t>`.
+fn open_settings_window(tab: Option<&str>, from_ipc: bool) {
+    let tab = tab.map(str::trim).filter(|s| !s.is_empty());
+    // Bring an already-open Settings window forward instead of spawning a duplicate.
+    unsafe {
+        if let Ok(open) = FindWindowW(windows::core::w!("qlite_settings"), windows::core::PCWSTR::null()) {
+            if !open.0.is_null() {
+                let _ = ShowWindow(open, SW_RESTORE);
+                let _ = SetForegroundWindow(open);
+                if let Some(t) = tab {
+                    let _ = win_instance::send(open, SWITCH_SETTINGS_TAB, Some(Path::new(t)));
+                }
+                return;
+            }
+        }
+    }
+    if from_ipc && !take_cooldown(&LAST_OPEN_SETTINGS, SHELL_ACTION_GAP_MS) {
+        return;
+    }
+    // The settings window is a process of its own, so the Helper's memory doesn't grow
+    // for it. Should it fail to start, the file opens in Notepad as before.
+    let started = std::env::current_exe().and_then(|exe| {
+        let mut cmd = Command::new(exe);
+        cmd.arg("--settings");
+        if let Some(t) = tab {
+            cmd.arg("--tab").arg(t);
+        }
+        // The new settings window after an update gets the flag this one has: only `--debug`.
+        if qlite::cli::debug_flag(&std::env::args().skip(1).collect::<Vec<_>>()) {
+            cmd.arg("--debug");
+        }
+        let given = Launch { settings_path: qlite::settings::default_path(), ..Launch::default() };
+        if let Some(value) = given.encode() {
+            cmd.env(launch::ENV, value);
+        }
+        // The tray menu made this process the foreground one; let the window take over.
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+        let _spawning = super::low_spawn::spawn_lock();
+        cmd.spawn()
+    });
+    if started.is_err() {
+        if let Some(path) = qlite::settings::default_path() {
+            tray::open_in_notepad(&path);
+        }
+    }
+}
+
 impl Tray for Win32 {
     fn notice(&mut self, text: &str) {
         tray::notify(text);
@@ -1557,58 +1924,27 @@ impl Tray for Win32 {
         tray::set_startup(command);
     }
     fn open_settings(&mut self) {
-        // Bring an already-open Settings window forward instead of spawning a duplicate.
-        unsafe {
-            if let Ok(open) = FindWindowW(windows::core::w!("qlite_settings"), windows::core::PCWSTR::null()) {
-                if !open.0.is_null() {
-                    let _ = ShowWindow(open, SW_RESTORE);
-                    let _ = SetForegroundWindow(open);
-                    return;
-                }
-            }
-        }
-        // The settings window is a process of its own, so the Helper's memory doesn't grow
-        // for it. Should it fail to start, the file opens in Notepad as before.
-        let started = std::env::current_exe().and_then(|exe| {
-            let mut cmd = Command::new(exe);
-            cmd.arg("--settings");
-            // The new settings window after an update gets the flag this one has: only `--debug`.
-            if qlite::cli::debug_flag(&std::env::args().skip(1).collect::<Vec<_>>()) {
-                cmd.arg("--debug");
-            }
-            let given = Launch { settings_path: qlite::settings::default_path(), ..Launch::default() };
-            if let Some(value) = given.encode() {
-                cmd.env(launch::ENV, value);
-            }
-            // The tray menu made this process the foreground one; let the window take over.
-            unsafe {
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
-            }
-            let _spawning = super::low_spawn::spawn_lock();
-            cmd.spawn()
-        });
-        if started.is_err() {
-            if let Some(path) = qlite::settings::default_path() {
-                tray::open_in_notepad(&path);
-            }
-        }
+        open_settings_window(None, false);
     }
     fn save_setting(&mut self, change: &qlite::settings::Change) {
         if let Some(path) = qlite::settings::default_path() {
             // Never a value the administrator's file sets.
-            let edits = qlite::settings::unlocked(change.edits(), &super::locked_keys());
+            let mut raw_edits = change.edits();
+            // Explicitly toggling to a built-in light/dark scheme or "跟随系统" clears any active custom theme override.
+            if matches!(change, qlite::settings::Change::Scheme(_) | qlite::settings::Change::Theme(_)) {
+                raw_edits.push(qlite::settings::Edit::Set {
+                    section: "ui",
+                    key: "custom_theme",
+                    value: "\"\"".to_string(),
+                });
+            }
+            let edits = qlite::settings::unlocked(raw_edits, &super::locked_keys());
             let _ = super::settings_save::locked(|| qlite::settings::save_edits(&path, &edits));
         }
         if let qlite::settings::Change::Scheme(s) = *change {
             let choice = if s.is_dark() { Choice::Dark } else { Choice::Light };
             tray::set_theme(choice);
-            if let Some(path) = qlite::settings::default_path() {
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    for hwnd in open_previews() {
-                        win_instance::send(hwnd, qlite::handover::UI_SETTINGS_CHANGED, Some(std::path::Path::new(&text)));
-                    }
-                }
-            }
+            broadcast_ui_settings(None);
         }
     }
     fn push_view(&mut self, key: &'static str, mode: qlite::documents::ViewMode) {
@@ -1638,13 +1974,7 @@ impl Tray for Win32 {
             }
         }
         self.show_theme(choice);
-        if let Some(path) = qlite::settings::default_path() {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                for hwnd in open_previews() {
-                    win_instance::send(hwnd, qlite::handover::UI_SETTINGS_CHANGED, Some(std::path::Path::new(&text)));
-                }
-            }
-        }
+        broadcast_ui_settings(None);
     }
     fn exit(&mut self) {
         tray::quit();

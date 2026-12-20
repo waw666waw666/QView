@@ -38,6 +38,20 @@ pub enum Pin {
 }
 
 impl ShownFile {
+    /// Refreshes the open context after live settings / extension updates so subsequent
+    /// reloads, file swaps, and plugin route lookups reflect the latest configuration.
+    pub fn update_context(&mut self, settings: &crate::settings::Settings) {
+        self.ctx.types = settings.types;
+        self.ctx.autoplay = settings.autoplay;
+        self.ctx.volume = settings.volume;
+        self.ctx.program_hash = settings.program_hash;
+        self.ctx.virustotal = settings.virustotal;
+        self.ctx.trusted_servers = settings.trusted_servers.clone();
+        self.ctx.md_filter_ai = settings.ui.md_filter_ai;
+        self.ctx.docx_exact_mode = settings.ui.docx_exact_mode;
+        self.ctx.plugin_routes = settings.ui.runtime_plugin_routes.clone();
+    }
+
     /// A volume the user set on the shown media preview since the last call, for the window
     /// to save. The next file this Preview opens, and a reload, play at it.
     pub fn take_volume(&mut self) -> Option<u8> {

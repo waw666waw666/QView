@@ -44,6 +44,7 @@ pub mod doc;
 pub mod drawing;
 pub mod eps;
 pub mod epub;
+pub mod ext_pack;
 pub mod docx;
 pub mod file_card;
 pub mod file_icons;
@@ -78,6 +79,7 @@ pub mod picture_decoding;
 pub mod pictures;
 pub mod pin_button;
 pub mod platform;
+pub mod plugin_doc;
 pub mod ppt;
 pub mod program;
 pub mod pptx;
@@ -479,6 +481,29 @@ pub trait Document {
     fn search_filter_active(&self) -> bool {
         false
     }
+
+    /// If this document is waiting on an external converter plugin, returns `(plugin_id, plugin_name)`.
+    fn plugin_pending(&self) -> Option<(String, String)> {
+        None
+    }
+
+    /// Hot-swaps a converted plugin output document into a [`plugin_doc::PluginDoc`].
+    fn apply_plugin_output(&mut self, _doc: Box<dyn Document>) -> bool {
+        false
+    }
+
+    /// Records a plugin conversion failure on a [`plugin_doc::PluginDoc`].
+    fn plugin_failed(&mut self, _reason: String) {}
+
+    /// Updates an extension preview card after Helper finishes installing the package.
+    fn install_extension_done(&mut self, _ok: bool, _msg: &str) -> bool {
+        false
+    }
+
+    /// SHA-256 hex digest of an inspected `.qview-ext` / `.qview-theme` package (for pinned IPC install).
+    fn extension_sha256(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// One search match inside a document for `Ctrl+F` navigation.
@@ -538,6 +563,8 @@ pub struct OpenContext {
     pub md_filter_ai: bool,
     /// DOCX: automatically request background clean Word exact print-page conversion.
     pub docx_exact_mode: bool,
+    /// Active installed converter plugin routes (populated via Helper handover or local scan).
+    pub plugin_routes: Vec<crate::extensions::PluginRoute>,
 }
 
 impl Default for OpenContext {
@@ -559,6 +586,7 @@ impl Default for OpenContext {
             show_all: false,
             md_filter_ai: true,
             docx_exact_mode: true,
+            plugin_routes: Vec::new(),
         }
     }
 }
@@ -848,6 +876,9 @@ pub fn open(path: &Path, ctx: &OpenContext) -> Box<dyn Document> {
     if REFUSE_FILES.load(std::sync::atomic::Ordering::Relaxed) {
         return file_card::not_on_disk(path, SANDBOX_FAILED);
     }
+    if !file_access::is_dir(path) && ext_pack::is_ext_pack_path(path) {
+        return ext_pack::open(path, ctx).unwrap_or_else(|reason| file_card::open(path, Some(&reason)));
+    }
     match format_for(path) {
         Some(f) => {
             if f.name == text::FORMAT.name && html_doc::is_html_path(path) && ctx.types.shown(f.name) == Shown::Preview {
@@ -923,11 +954,27 @@ pub fn switched_off(name: &str) -> String {
     }
 }
 
-/// What [`open`] shows for a file no format claims: a known binary format by its header,
-/// else text if its start looks like text, else the File card. Also for a file whose
-/// extension a format shares with unrelated files (`.db`, `.img`) when its first bytes aren't
-/// that format's.
+fn plugin_route_for<'a>(path: &Path, ctx: &'a OpenContext) -> Option<&'a crate::extensions::PluginRoute> {
+    if ctx.plugin_routes.is_empty() {
+        return None;
+    }
+    let ext = extension(path);
+    if ext.is_empty() {
+        return None;
+    }
+    ctx.plugin_routes.iter().find(|r| r.ext.eq_ignore_ascii_case(&ext))
+}
+
+/// What [`open`] shows for a file no format claims: a matching installed converter plugin
+/// route first, else a known binary format by its header, else text if its start looks like
+/// text, else the File card. Also for a file whose extension a format shares with unrelated
+/// files (`.db`, `.img`) when its first bytes aren't that format's.
 pub(crate) fn unclaimed(path: &Path, ctx: &OpenContext) -> Box<dyn Document> {
+    if let Some(route) = plugin_route_for(path, ctx) {
+        if file_access::metadata(path).is_ok_and(|m| m.is_file()) {
+            return plugin_doc::PluginDoc::open(path, route, ctx);
+        }
+    }
     if let Some(format) = sniff_magic_format(path) {
         return hand_off(format, path, ctx).unwrap_or_else(|reason| file_card::open(path, Some(&reason)));
     }
@@ -935,6 +982,252 @@ pub(crate) fn unclaimed(path: &Path, ctx: &OpenContext) -> Box<dyn Document> {
         (text::FORMAT.open)(path, ctx).unwrap_or_else(|reason| file_card::open(path, Some(&reason)))
     } else {
         file_card::open(path, None)
+    }
+}
+
+/// Turns an already-opened read-only converted output [`std::fs::File`] handle (duplicated
+/// from the Helper's DecoderBroker, AppContainer-safe) into a native QView [`Document`].
+/// Supports every [`crate::extensions::PluginOutputKind`] including `Pdf`.
+pub fn open_plugin_output_file(
+    file: std::fs::File,
+    kind: crate::extensions::PluginOutputKind,
+    source_path: &Path,
+    ctx: &OpenContext,
+) -> Result<Box<dyn Document>, String> {
+    let len = file.metadata().map_err(|e| format!("无法读取插件输出文件：{e}"))?.len();
+    if len > crate::extensions::MAX_PLUGIN_OUTPUT_BYTES as u64 {
+        return Err("插件输出超过 32 MB 体积上限".to_string());
+    }
+    if kind == crate::extensions::PluginOutputKind::Pdf {
+        if len == 0 {
+            return Err("插件输出的 PDF 为空".to_string());
+        }
+        #[cfg(windows)]
+        {
+            return pdf::open_from_file(file, ctx);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (file, ctx);
+            return Err("PDF 预览仅支持 Windows".to_string());
+        }
+    }
+    let mut bytes = vec![0u8; len as usize];
+    if len > 0 {
+        file_access::read_exact_at(&file, &mut bytes, 0)
+            .map_err(|e| format!("读取插件输出内容失败：{e}"))?;
+    }
+    open_plugin_output(bytes, kind, source_path, ctx)
+}
+
+/// Turns converted plugin output bytes directly into a native QView [`Document`] without
+/// touching disk (AppContainer-safe). For [`crate::extensions::PluginOutputKind::Pdf`], call
+/// [`open_plugin_output_file`] with the duplicated read-only broker handle.
+pub fn open_plugin_output(
+    bytes: Vec<u8>,
+    kind: crate::extensions::PluginOutputKind,
+    source_path: &Path,
+    ctx: &OpenContext,
+) -> Result<Box<dyn Document>, String> {
+    use crate::extensions::{PluginOutputKind, MAX_PLUGIN_OUTPUT_BYTES};
+    use std::sync::Arc;
+
+    if bytes.len() > MAX_PLUGIN_OUTPUT_BYTES {
+        return Err("插件输出超过 32 MB 体积上限".to_string());
+    }
+
+    match kind {
+        PluginOutputKind::Markdown => {
+            if bytes.len() as u64 > markdown::MAX_BYTES {
+                return Ok(Box::new(text::from_bytes(Some(FileBytes::Owned(bytes.into_boxed_slice())), "md")));
+            }
+            let raw = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+            let md_text = String::from_utf8_lossy(raw).into_owned();
+            let links = Arc::new(linked::Check::for_file(
+                source_path,
+                linked::Trusted { servers: ctx.trusted_servers.clone(), this_file: Vec::new() },
+            ));
+            let pal = theme::palette();
+            let budget = if ctx.show_all { flow::Budget::for_all(true) } else { flow::Budget::new(2_500_000) };
+            let flowed = markdown::parse_with_budget(&md_text, &links, &pal, ctx.md_filter_ai, budget, ctx.show_all);
+            let doc = flow::FlowDocument::plain(
+                "markdown",
+                flowed,
+                pal,
+                PluginMdSource { text: md_text, links, md_filter_ai: ctx.md_filter_ai, show_all: ctx.show_all },
+                reparse_plugin_md,
+                ctx.host,
+            )
+            .with_reading_layout(Some(720), 175)
+            .with_md_filter_ai(ctx.md_filter_ai);
+            Ok(Box::new(doc))
+        }
+        PluginOutputKind::Html => {
+            if bytes.len() as u64 > html_doc::MAX_BYTES {
+                return Ok(Box::new(text::from_bytes(Some(FileBytes::Owned(bytes.into_boxed_slice())), "html")));
+            }
+            let html_text = decode_plugin_html_bytes(&bytes);
+            let links = Arc::new(linked::Check::for_file(
+                source_path,
+                linked::Trusted { servers: ctx.trusted_servers.clone(), this_file: Vec::new() },
+            ));
+            let pal = theme::palette();
+            let (flowed, data_pictures) = parse_plugin_html(&html_text, &links, &pal, ctx.show_all);
+            let doc = flow::FlowDocument::plain(
+                "html",
+                flowed,
+                pal,
+                PluginHtmlSource { text: html_text, links, data_pictures, show_all: ctx.show_all },
+                reparse_plugin_html,
+                ctx.host,
+            )
+            .with_reading_layout(Some(820), 165);
+            Ok(Box::new(doc))
+        }
+        PluginOutputKind::Text => {
+            let map = if bytes.is_empty() { None } else { Some(FileBytes::Owned(bytes.into_boxed_slice())) };
+            Ok(Box::new(text::from_bytes(map, "txt")))
+        }
+        PluginOutputKind::Image => {
+            if bytes.is_empty() {
+                return Err("插件输出的图片为空".to_string());
+            }
+            if looks_like_svg(&bytes) {
+                let s = svg::Svg::from_bytes(&bytes, None)?;
+                return image::open_picture(source_path, Box::new(s));
+            }
+            if webp::is_webp(&bytes) {
+                let (w, h) = codec::picture::size(&bytes)
+                    .ok_or_else(|| "无法解析插件输出的 WebP 图片尺寸".to_string())?;
+                let src = InMemoryWebpSource { bytes, size: Size { width: w, height: h } };
+                return image::open_picture(source_path, Box::new(src));
+            }
+            let ext_hint = if bytes.starts_with(b"\x89PNG") {
+                "png"
+            } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                "jpg"
+            } else if bytes.starts_with(b"GIF8") {
+                "gif"
+            } else if bytes.starts_with(b"BM") {
+                "bmp"
+            } else {
+                "png"
+            };
+            let virtual_path = source_path.with_extension(ext_hint);
+            let src = (ctx.host.platform.open_image_bytes)(&virtual_path, FileBytes::Owned(bytes.into_boxed_slice()))?;
+            image::open_picture(source_path, src)
+        }
+        PluginOutputKind::Pdf => {
+            let _ = (bytes, source_path, ctx);
+            Err("PDF 插件输出需通过文件句柄 open_plugin_output_file 加载".to_string())
+        }
+    }
+}
+
+struct PluginMdSource {
+    text: String,
+    links: std::sync::Arc<linked::Check>,
+    md_filter_ai: bool,
+    show_all: bool,
+}
+
+impl flow::PictureSource for PluginMdSource {
+    fn load(&mut self, key: &str) -> Option<Vec<u8>> {
+        markdown::read_picture(&self.links, Path::new(key))
+    }
+}
+
+fn reparse_plugin_md(src: &PluginMdSource, pal: &theme::Palette) -> Option<flow::Flowed> {
+    let budget = if src.show_all { flow::Budget::for_all(true) } else { flow::Budget::new(2_500_000) };
+    Some(markdown::parse_with_budget(&src.text, &src.links, pal, src.md_filter_ai, budget, src.show_all))
+}
+
+struct PluginHtmlSource {
+    text: String,
+    links: std::sync::Arc<linked::Check>,
+    data_pictures: Vec<Vec<u8>>,
+    show_all: bool,
+}
+
+impl flow::PictureSource for PluginHtmlSource {
+    fn load(&mut self, key: &str) -> Option<Vec<u8>> {
+        if let Some(i) = key.strip_prefix("data:").and_then(|n| n.parse::<usize>().ok()) {
+            return self.data_pictures.get(i).cloned();
+        }
+        self.links.read_picture(Path::new(key), 16 << 20)
+    }
+}
+
+fn decode_plugin_html_bytes(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+        return char::decode_utf16(units).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units = rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]));
+        return char::decode_utf16(units).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => (locale::get().ansi_decode)(bytes),
+    }
+}
+
+fn parse_plugin_html(
+    source: &str,
+    links: &std::sync::Arc<linked::Check>,
+    pal: &theme::Palette,
+    show_all: bool,
+) -> (flow::Flowed, Vec<Vec<u8>>) {
+    use std::io::Read;
+    let budget = if show_all { flow::Budget::for_all(true) } else { flow::Budget::new(2_500_000) };
+    let mut size_of = |key: &str| {
+        let mut head = Vec::new();
+        links.open_picture(Path::new(key)).ok()?.take(codec::picture::HEAD as u64).read_to_end(&mut head).ok()?;
+        codec::picture::size(&head)
+    };
+    let mut local = |src: &str| match links.resolve(src) {
+        linked::Target::Open(path) => Some(path.to_string_lossy().into_owned()),
+        linked::Target::Skipped(_) | linked::Target::Never => None,
+    };
+    let parsed = mail::html::page_blocks_in(source, budget, pal, &mut size_of, &mut local);
+    let used = parsed.budget.used();
+    let mut flowed = parsed.budget.finish_in(parsed.blocks, pal);
+    if flowed.capped && !show_all {
+        let more = source.chars().count().saturating_sub(used) as u64;
+        flowed.offer = Some(flow::budget::cost(used, Some(more), flow::budget::CHAR_BYTES));
+    }
+    (flowed, parsed.data_pictures)
+}
+
+fn reparse_plugin_html(src: &PluginHtmlSource, pal: &theme::Palette) -> Option<flow::Flowed> {
+    Some(parse_plugin_html(&src.text, &src.links, pal, src.show_all).0)
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let s = String::from_utf8_lossy(&head[..head.len().min(512)]);
+    let t = s.trim_start();
+    t.starts_with("<svg")
+        || t.starts_with("<SVG")
+        || (t.starts_with("<?xml") && t.to_ascii_lowercase().contains("<svg"))
+}
+
+struct InMemoryWebpSource {
+    bytes: Vec<u8>,
+    size: Size,
+}
+
+impl image::Source for InMemoryWebpSource {
+    fn size(&self) -> Size {
+        self.size
+    }
+
+    fn decode(&mut self, max: Size, bg: Color) -> Result<Bitmap, String> {
+        webp::decode_bytes(&self.bytes, max, bg)
     }
 }
 
@@ -1027,5 +1320,81 @@ mod magic_tests {
         std::fs::write(&p, b"PK\x03\x04not an iso").unwrap();
         let doc = open(&p, &OpenContext::default());
         assert_eq!(doc.kind(), "file-card");
+    }
+
+    #[test]
+    fn ext_pack_and_plugin_routes_dispatch_cleanly() {
+        use crate::documents::platform::{Platform, PORTABLE};
+        use crate::extensions::{PluginOutputKind, PluginRoute};
+
+        let dir = TempDir::new("ext-plugin");
+        let theme_path = dir.0.join("nord.qview-theme");
+        std::fs::write(
+            &theme_path,
+            r##"
+id = "nord-frost"
+name = "北欧冷雾"
+version = "1.0.0"
+author = "QView"
+kind = "theme"
+
+[colors]
+dark = true
+win_bg = "#2E3440"
+bar_bg = "#272C36"
+content_bg = "#2E3440"
+text = "#ECEFF4"
+accent = "#88C0D0"
+border = "#3B4252"
+"##,
+        )
+        .unwrap();
+
+        let doc = open(&theme_path, &OpenContext { host: Host::INLINE, ..OpenContext::default() });
+        assert_eq!(doc.kind(), "ext-pack");
+
+        // A ZIP-backed .xmind file claimed by an installed plugin must route to PluginDoc, not generic ZIP.
+        let xmind_path = dir.0.join("map.xmind");
+        std::fs::write(&xmind_path, b"PK\x03\x04fake-xmind").unwrap();
+        fn always_ok(_: &str, _: &Path) -> bool {
+            true
+        }
+        static PLUGIN_OK: Platform = Platform { request_plugin_convert: always_ok, ..PORTABLE };
+        const PLUGIN_HOST: Host = Host { platform: &PLUGIN_OK, ..Host::INLINE };
+        let ctx = OpenContext {
+            host: PLUGIN_HOST,
+            plugin_routes: vec![PluginRoute {
+                ext: "xmind".into(),
+                plugin_id: "xmind-outline".into(),
+                plugin_name: "XMind".into(),
+            }],
+            ..OpenContext::default()
+        };
+        let pdoc = open(&xmind_path, &ctx);
+        assert_eq!(pdoc.kind(), "plugin-loading");
+        assert_eq!(pdoc.plugin_pending(), Some(("xmind-outline".into(), "XMind".into())));
+
+        // open_plugin_output covers Markdown, HTML, Text, and SVG images purely in memory.
+        let md_doc = open_plugin_output("# 标题\n正文".as_bytes().to_vec(), PluginOutputKind::Markdown, &xmind_path, &ctx).unwrap();
+        assert_eq!(md_doc.kind(), "markdown");
+        let html_doc = open_plugin_output("<h1>页面</h1><p>内容</p>".as_bytes().to_vec(), PluginOutputKind::Html, &xmind_path, &ctx).unwrap();
+        assert_eq!(html_doc.kind(), "html");
+        let txt_doc = open_plugin_output(b"plain output\n".to_vec(), PluginOutputKind::Text, &xmind_path, &ctx).unwrap();
+        assert_eq!(txt_doc.kind(), "text");
+        let svg_doc = open_plugin_output(
+            b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><rect width='40' height='40' fill='red'/></svg>".to_vec(),
+            PluginOutputKind::Image,
+            &xmind_path,
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(svg_doc.kind(), "image");
+
+        // open_plugin_output_file reads directly from an open File handle.
+        let out_md = dir.0.join("converted.md");
+        std::fs::write(&out_md, "# From Handle\n").unwrap();
+        let file = std::fs::File::open(&out_md).unwrap();
+        let hdoc = open_plugin_output_file(file, PluginOutputKind::Markdown, &xmind_path, &ctx).unwrap();
+        assert_eq!(hdoc.kind(), "markdown");
     }
 }

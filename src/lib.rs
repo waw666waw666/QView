@@ -10,6 +10,7 @@ pub mod cli;
 pub mod copy_out;
 pub mod debug;
 pub mod documents;
+pub mod extensions;
 pub mod file_managers;
 pub mod file_dialog;
 pub mod handover;

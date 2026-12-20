@@ -1,0 +1,22 @@
+# QView 官方主题扩展包 (.qview-theme)
+id = "nord-frost"
+name = "Nord Frost (北欧冷雾)"
+version = "1.0.0"
+author = "QView"
+description = "北欧冷雾深蓝灰暗色主题，克制冰蓝强调色，适合低光环境与代码审阅"
+kind = "theme"
+homepage = "https://github.com/waw666waw666/QView"
+
+[colors]
+dark = true
+win_bg = "#2E3440"
+bar_bg = "#272C36"
+content_bg = "#2E3440"
+text = "#ECEFF4"
+accent = "#88C0D0"
+border = "#3B4252"
+toc_bg = "#292E39"
+code_bg = "#242933"
+quote_bg = "#353C4A"
+text_2 = "#D8DEE9"
+text_muted = "#9AA5B8"

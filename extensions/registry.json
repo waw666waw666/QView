@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "catppuccin-latte",
+      "name": "Catppuccin Latte (奶白浅紫)",
+      "version": "1.0.0",
+      "author": "QView",
+      "description": "柔和奶白与淡紫强调色浅色主题，低对比眩光，适合全天阅读文档与代码",
+      "kind": "theme",
+      "download_url": "https://raw.githubusercontent.com/waw666waw666/QView/main/extensions/dist/catppuccin-latte.qview-theme",
+      "mirror_url": "https://cdn.jsdelivr.net/gh/waw666waw666/QView@main/extensions/dist/catppuccin-latte.qview-theme",
+      "sha256": "c2b621f0ad2d7018daafac930c1c167c75321cd5663aa4567b13ff97640952bb",
+      "size_bytes": 565,
+      "swatches": ["#EFF1F5", "#E6E9EF", "#EFF1F5", "#4C4F69", "#8839EF"],
+      "extensions": []
+    },
+    {
+      "id": "ink-jade",
+      "name": "Ink Jade (竹韵宣纸)",
+      "version": "1.0.0",
+      "author": "QView",
+      "description": "竹韵宣纸淡青护眼浅色主题，温润微绿底色与黛墨正文，适合长文精读",
+      "kind": "theme",
+      "download_url": "https://raw.githubusercontent.com/waw666waw666/QView/main/extensions/dist/ink-jade.qview-theme",
+      "mirror_url": "https://cdn.jsdelivr.net/gh/waw666waw666/QView@main/extensions/dist/ink-jade.qview-theme",
+      "sha256": "d950984b9c83d910077e4963540c51dd5373faedaeb5b130519af156ce81786f",
+      "size_bytes": 546,
+      "swatches": ["#F4F6F1", "#EBF0E7", "#F7F9F4", "#24302A", "#2F7D63"],
+      "extensions": []
+    },
+    {
+      "id": "nord-frost",
+      "name": "Nord Frost (北欧冷雾)",
+      "version": "1.0.0",
+      "author": "QView",
+      "description": "北欧冷雾深蓝灰暗色主题，克制冰蓝强调色，适合低光环境与代码审阅",
+      "kind": "theme",
+      "download_url": "https://raw.githubusercontent.com/waw666waw666/QView/main/extensions/dist/nord-frost.qview-theme",
+      "mirror_url": "https://cdn.jsdelivr.net/gh/waw666waw666/QView@main/extensions/dist/nord-frost.qview-theme",
+      "sha256": "3425c0dcec8ee634feb5d95a55d3fc1bf4c668f107726367b7f8386362b8a906",
+      "size_bytes": 549,
+      "swatches": ["#2E3440", "#272C36", "#2E3440", "#ECEFF4", "#88C0D0"],
+      "extensions": []
+    },
+    {
+      "id": "tokyo-night",
+      "name": "Tokyo Night (东京夜色)",
+      "version": "1.0.0",
+      "author": "QView",
+      "description": "东京夜色柔和深靛暗色主题，清晰层次与霓虹克制蓝，适合夜间深度工作",
+      "kind": "theme",
+      "download_url": "https://raw.githubusercontent.com/waw666waw666/QView/main/extensions/dist/tokyo-night.qview-theme",
+      "mirror_url": "https://cdn.jsdelivr.net/gh/waw666waw666/QView@main/extensions/dist/tokyo-night.qview-theme",
+      "sha256": "3d844b270c241ce12e0676a8a594a9fc5e0dcfd19c01b432d40553a8b3283ef9",
+      "size_bytes": 554,
+      "swatches": ["#1A1B26", "#16161E", "#1F2335", "#C0CAF5", "#7AA2F7"],
+      "extensions": []
+    },
+    {
+      "id": "gguf-inspector",
+      "name": "GGUF 模型头检视器",
+      "version": "1.0.0",
+      "author": "QView",
+      "description": "仅读取 .gguf 文件二进制头部而不加载权重，瞬时展示模型架构、量化类型、上下文长度与元数据表",
+      "kind": "plugin",
+      "download_url": "https://raw.githubusercontent.com/waw666waw666/QView/main/extensions/dist/gguf-inspector.qview-ext",
+      "mirror_url": "https://cdn.jsdelivr.net/gh/waw666waw666/QView@main/extensions/dist/gguf-inspector.qview-ext",
+      "sha256": "7bb2c4378c7ac572eb4139a08c31fdbb019eeb1091b21f35ac754aff8c0a9054",
+      "size_bytes": 4939,
+      "swatches": [],
+      "extensions": ["gguf"]
+    },
+    {
+      "id": "xmind-outline",
+      "name": "XMind 思维导图大纲",
+      "version": "1.0.0",
+      "author": "QView",
+      "description": "解析 .xmind（Zen/2020+ JSON 与 XMind 8 XML）为结构化 Markdown 大纲与原生 Mermaid 流程图",
+      "kind": "plugin",
+      "download_url": "https://raw.githubusercontent.com/waw666waw666/QView/main/extensions/dist/xmind-outline.qview-ext",
+      "mirror_url": "https://cdn.jsdelivr.net/gh/waw666waw666/QView@main/extensions/dist/xmind-outline.qview-ext",
+      "sha256": "ba0e298378af69419e289215a08f88e3dbc5732d7c908a2cef8eaa07833ee241",
+      "size_bytes": 4641,
+      "swatches": [],
+      "extensions": ["xmind"]
+    }
+  ]
+}

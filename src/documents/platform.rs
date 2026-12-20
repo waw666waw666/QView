@@ -80,6 +80,9 @@ pub struct Platform {
     /// Asks the Helper's non-sandboxed WordWorker to convert `path` (.docx) into an exact
     /// print-page PDF and deliver a read-only handle back via `WORD_PDF_READY`.
     pub request_word_pdf: fn(&Path) -> bool,
+    /// Asks the Helper's DecoderBroker to run trusted installed plugin `plugin_id` on `path`
+    /// and deliver a read-only converted output handle back via `PLUGIN_CONVERT_READY`.
+    pub request_plugin_convert: fn(&str, &Path) -> bool,
     /// Opens an external `http://` or `https://` URL in the user's browser (deferred safely outside UI borrows).
     pub open_url: fn(&str),
     /// Triggers a named viewer UI action from a document card/link (e.g. `"open_external"`,
@@ -111,6 +114,7 @@ pub const PORTABLE: Platform = Platform {
     copy_out: |_, _, done| done(CopyOutcome::Failed("Copying files out needs Windows".to_string())),
     on_network: |_| false,
     request_word_pdf: |_| false,
+    request_plugin_convert: |_, _| false,
     open_url: |_| {},
     trigger_action: |_| {},
 };

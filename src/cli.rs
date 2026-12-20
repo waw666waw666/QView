@@ -63,6 +63,8 @@ pub enum Role {
     Settings {
         /// `--updated-from <version>`: the window of an update opens on the About tab.
         updated_from: Option<String>,
+        /// `--tab <name>`: opens the settings window directly on a named tab (e.g. `"extensions"`).
+        tab: Option<String>,
     },
     /// Dedicated background worker for clean Word COM -> PDF conversion.
     WordWorker,
@@ -144,6 +146,7 @@ pub fn parse(args: Vec<String>) -> Role {
     let mut decode = None;
     let mut settings = false;
     let mut updated_from = None;
+    let mut tab = None;
     let mut word_worker = false;
     let (mut admin, mut rollback, mut admin_window, mut admin_settings, mut test_copy) = (false, false, false, false, false);
     let mut copy_out: Option<(Option<isize>, Option<usize>)> = None;
@@ -193,6 +196,11 @@ pub fn parse(args: Vec<String>) -> Role {
             "--rollback" => rollback = true,
             "--test-copy" => test_copy = true,
             "--updated-from" => updated_from = it.next(),
+            "--tab" => {
+                if it.peek().is_some_and(|v| !v.starts_with("--")) {
+                    tab = it.next();
+                }
+            }
             "--pdfium" => pdfium = it.next().map(PathBuf::from),
             "--decode-photo" => decode = it.next().map(|p| PhotoInput::File(PathBuf::from(p))),
             "--decode-photo-stdin" => decode = Some(PhotoInput::Stdin),
@@ -224,7 +232,7 @@ pub fn parse(args: Vec<String>) -> Role {
         return Role::AdminUpdate(AdminUpdate { zip: file, rollback, test: test_copy });
     }
     if settings {
-        return Role::Settings { updated_from };
+        return Role::Settings { updated_from, tab };
     }
     // Never a Viewer or a second Helper: with no file, `--switch` has nothing to show.
     if close {
@@ -407,8 +415,8 @@ mod tests {
     fn normalize_file_arg_decodes_local_and_unc_file_uris() {
         assert_eq!(normalize_file_arg("file:///D:/a/b.md"), PathBuf::from(r"D:\a\b.md"));
         assert_eq!(
-            normalize_file_arg("file:///D:/VsCodeProjects/QView/README.md#L10-L20"),
-            PathBuf::from(r"D:\VsCodeProjects\QView\README.md")
+            normalize_file_arg("file:///C:/Docs/QView/README.md#L10-L20"),
+            PathBuf::from(r"C:\Docs\QView\README.md")
         );
         assert_eq!(
             normalize_file_arg("FILE:///C:/Users/foo/hello%20world/%E4%B8%AD%E6%96%87.md"),
@@ -469,8 +477,8 @@ mod tests {
 
     #[test]
     fn parse_normalizes_file_uris_for_viewer_toggle_and_switch() {
-        let uri = "file:///D:/VsCodeProjects/QView/%E6%B5%8B%E8%AF%95.md#L10-L20";
-        let expected = PathBuf::from(r"D:\VsCodeProjects\QView\测试.md");
+        let uri = "file:///C:/Docs/QView/%E6%B5%8B%E8%AF%95.md#L10-L20";
+        let expected = PathBuf::from(r"C:\Docs\QView\测试.md");
         assert!(matches!(parse(args(&[uri])), Role::Viewer(v) if v.file == expected && !v.toggle));
         assert!(matches!(parse(args(&["--", uri])), Role::Viewer(v) if v.file == expected));
         assert!(matches!(parse(args(&["--toggle", uri])), Role::Viewer(v) if v.file == expected && v.toggle));
