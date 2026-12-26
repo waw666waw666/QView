@@ -1,17 +1,36 @@
-# QView
+<h1 align="center">QView</h1>
 
-**A modern, minimal-RAM Windows spacebar file previewer.** Select any file in File Explorer and press `Space` to preview it instantly.
+<p align="center">
+  <strong>A modern, minimal-RAM Windows spacebar file previewer.</strong><br>
+  Select any file in File Explorer and press <code>Space</code> to preview it instantly.
+</p>
 
-[![License](https://img.shields.io/badge/License-GPL--3.0--or--later-22272e?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/waw666waw666/QView?style=flat-square&color=4F6EF7)](https://github.com/waw666waw666/QView/releases/latest)
-[![Platform](https://img.shields.io/badge/Windows_10%2F11_x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](#)
-[![Rust](https://img.shields.io/badge/Rust-Direct2D_%2F_GDI-E43717?style=flat-square&logo=rust&logoColor=white)](#)
-[![Memory](https://img.shields.io/badge/Idle-3--4_MB-2EA44F?style=flat-square)](#)
-[![Build](https://github.com/waw666waw666/QView/actions/workflows/build.yml/badge.svg)](https://github.com/waw666waw666/QView/actions/workflows/build.yml)
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-22272e?style=flat-square" alt="License"></a>
+  <a href="https://github.com/waw666waw666/QView/releases/latest"><img src="https://img.shields.io/github/v/release/waw666waw666/QView?style=flat-square&amp;color=4F6EF7" alt="Release"></a>
+  <img src="https://img.shields.io/badge/Windows_10%2F11_x64-0078D4?style=flat-square&amp;logo=windows11&amp;logoColor=white" alt="Platform">
+  <img src="https://img.shields.io/badge/Rust-Direct2D_%2F_GDI-E43717?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Rust">
+  <img src="https://img.shields.io/badge/Idle-3--4_MB-2EA44F?style=flat-square" alt="Memory">
+  <a href="https://github.com/waw666waw666/QView/actions/workflows/build.yml"><img src="https://github.com/waw666waw666/QView/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+</p>
 
-[简体中文](README.md) | [English](README_EN.md)
+<p align="center">
+  <a href="README.md">简体中文</a> |
+  <a href="README_EN.md">English</a>
+</p>
 
-![QView Markdown preview](assets/screenshots/preview-md.png)
+<p align="center">
+  <img src="assets/screenshots/preview-md.png" alt="QView Markdown preview" width="860">
+</p>
+
+<p align="center">
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#core-features">Core features</a> ·
+  <a href="#supported-formats">Supported formats</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#project-layout">Project layout</a> ·
+  <a href="#more-documentation">More documentation</a>
+</p>
 
 ---
 

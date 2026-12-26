@@ -1,17 +1,36 @@
-# QView
+<h1 align="center">QView</h1>
 
-**现代极速、极低内存占用的 Windows 空格文件预览器。** 在资源管理器中选中任意文件，按下 `Space`，即刻无感预览。
+<p align="center">
+  <strong>现代极速、极低内存占用的 Windows 空格文件预览器。</strong><br>
+  在资源管理器中选中任意文件，按下 <code>Space</code>，即刻无感预览。
+</p>
 
-[![License](https://img.shields.io/badge/License-GPL--3.0--or--later-22272e?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/waw666waw666/QView?style=flat-square&color=4F6EF7)](https://github.com/waw666waw666/QView/releases/latest)
-[![Platform](https://img.shields.io/badge/Windows_10%2F11_x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](#)
-[![Rust](https://img.shields.io/badge/Rust-Direct2D_%2F_GDI-E43717?style=flat-square&logo=rust&logoColor=white)](#)
-[![Memory](https://img.shields.io/badge/Idle-3--4_MB-2EA44F?style=flat-square)](#)
-[![Build](https://github.com/waw666waw666/QView/actions/workflows/build.yml/badge.svg)](https://github.com/waw666waw666/QView/actions/workflows/build.yml)
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-22272e?style=flat-square" alt="License"></a>
+  <a href="https://github.com/waw666waw666/QView/releases/latest"><img src="https://img.shields.io/github/v/release/waw666waw666/QView?style=flat-square&amp;color=4F6EF7" alt="Release"></a>
+  <img src="https://img.shields.io/badge/Windows_10%2F11_x64-0078D4?style=flat-square&amp;logo=windows11&amp;logoColor=white" alt="Platform">
+  <img src="https://img.shields.io/badge/Rust-Direct2D_%2F_GDI-E43717?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Rust">
+  <img src="https://img.shields.io/badge/Idle-3--4_MB-2EA44F?style=flat-square" alt="Memory">
+  <a href="https://github.com/waw666waw666/QView/actions/workflows/build.yml"><img src="https://github.com/waw666waw666/QView/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+</p>
 
-[简体中文](README.md) | [English](README_EN.md)
+<p align="center">
+  <a href="README.md">简体中文</a> |
+  <a href="README_EN.md">English</a>
+</p>
 
-![QView Markdown 预览](assets/screenshots/preview-md.png)
+<p align="center">
+  <img src="assets/screenshots/preview-md.png" alt="QView Markdown 预览" width="860">
+</p>
+
+<p align="center">
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#核心特性">核心特性</a> ·
+  <a href="#支持格式">支持格式</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#项目结构">项目结构</a> ·
+  <a href="#更多文档">更多文档</a>
+</p>
 
 ---
 
