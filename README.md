@@ -2,6 +2,16 @@
 
 **现代极速、极低内存占用的 Windows 空格文件预览器。** 在资源管理器中选中任意文件，按下 `Space`，即刻无感预览。
 
+[![License](https://img.shields.io/badge/License-GPL--3.0--or--later-22272e?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/Windows_10%2F11_x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](#)
+[![Rust](https://img.shields.io/badge/Rust-Direct2D_%2F_GDI-E43717?style=flat-square&logo=rust&logoColor=white)](#)
+[![Memory](https://img.shields.io/badge/Idle-3--4_MB-2EA44F?style=flat-square)](#)
+[![Build](https://github.com/waw666waw666/QView/actions/workflows/build.yml/badge.svg)](https://github.com/waw666waw666/QView/actions/workflows/build.yml)
+
+[简体中文](README.md) | [English Summary](#english-summary)
+
+---
+
 > **开源致谢与修改声明（GPL-3.0 §5(a)）**：本项目于 **2026-12** 基于 **[DavidMoffatt-web/qlite](https://github.com/DavidMoffatt-web/qlite)**（`v0.3.0`，`GPL-3.0-or-later`）深度修改与派生重构。QView 完整保留了上游约 3 MB 常驻内存、纯原生 Rust 渲染与 Windows AppContainer 沙箱隔离的核心引擎，并在此基础上全面重建了现代交互界面、DOCX/PPTX 后台无感精确打印页引擎、中文排版与 GBK/IME 适配、LaTeX/Mermaid/HTML/Hex 文档内核、拖拽式布局定制器以及统一扩展中心。遵循 `GPL-3.0-or-later` 协议开源发布。
 
 ---
@@ -30,6 +40,8 @@
 | HTML / 二进制 Hex 查看 | **HTML 渲染/源码双模 + 虚拟化 Hex 十六进制视图** | 仅 HTML / 需插件 | 仅基础视图 | 仅源码 / 文件卡片 |
 | 中文与 GBK / IME 体验 | **GBK/ANSI 自动解码 + CJK 精确折行 + IME 组合输入** | 依赖系统组件 | 一般 | 英文优先 |
 | 界面布局与扩展生态 | **拖拽式工具栏布局 + 主题包/插件统一扩展中心** | 插件生态（.NET） | 不可定制 | 仅固定经典界面 |
+
+> **数据说明**：后台常驻内存（约 3–4 MB）、QuickLook 4.x 与 PowerToys Peek 的内存区间来自上游 qlite `v0.3.0` 在 2026-12-15 的可复现实测基准（174 个真实文件，方法、语料与原始 CSV 见 [BENCHMARKS.md](BENCHMARKS.md) 与 `bench/`）；QView v1.0.0 的 174 文件完整复测尚未运行，表中 QView 的常驻内存为 2026-12-24 在 Windows 11 本机实测的空闲托盘进程私有内存（4.41 MB，参考 qlite 的 2.6–3.5 MB）。功能行描述当前版本能力，不代表性能测试结论。
 
 ---
 
