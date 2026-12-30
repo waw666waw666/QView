@@ -29,7 +29,7 @@ use super::{
     linked::{Check, Target},
     math_render, mermaid_render,
     theme::{self, Palette},
-    Align, Document, Family, Format, OpenContext,
+    Align, Document, EditBlockKind, Family, Format, OpenContext, SourceSpan,
 };
 
 pub const EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "mkdn"];
@@ -74,12 +74,14 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
 
 /// The file, its picture links judged by `links`.
 fn open_checked(path: &Path, ctx: &OpenContext, links: Arc<Check>) -> Result<Box<dyn Document>, String> {
-    let bytes = crate::documents::file_access::read(path).map_err(|e| format!("This file can't be read: {e}"))?;
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    let text = String::from_utf8_lossy(bytes);
+    let raw_bytes = crate::documents::file_access::read(path).map_err(|e| format!("This file can't be read: {e}"))?;
+    let body = raw_bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw_bytes);
+    let editable_utf8 = !body.contains(&0) && std::str::from_utf8(body).is_ok();
+    let text = flow::normalize_newlines(&String::from_utf8_lossy(body));
     let pal = theme::palette();
     let flowed = parse_with_budget(&text, &links, &pal, ctx.md_filter_ai, budget_for(ctx.show_all), ctx.show_all);
-    let doc = FlowDocument::plain(
+    let capped = flowed.capped;
+    let mut doc = FlowDocument::plain(
         "markdown",
         flowed,
         pal,
@@ -89,21 +91,37 @@ fn open_checked(path: &Path, ctx: &OpenContext, links: Arc<Check>) -> Result<Box
     )
     .with_reading_layout(Some(READING_MAX_WIDTH), READING_LINE_SPACING_PCT)
     .with_md_filter_ai(ctx.md_filter_ai);
+    if editable_utf8 && !capped {
+        doc = doc.with_markdown_edit(&raw_bytes, reparse_from_text);
+    }
     Ok(Box::new(doc))
 }
 
-/// Parses the file again in `pal`'s colours, when the theme changes.
+/// Parses the file again in `pal`'s colours, when the theme changes (read-only fallback).
 fn reparse(src: &LocalPictures, pal: &Palette) -> Option<Flowed> {
     let bytes = crate::documents::file_access::read(&src.path).ok()?;
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let text = flow::normalize_newlines(&String::from_utf8_lossy(bytes));
     Some(parse_with_budget(
-        &String::from_utf8_lossy(bytes),
+        &text,
         &src.links,
         pal,
         src.md_filter_ai,
         budget_for(src.show_all),
         src.show_all,
     ))
+}
+
+/// Parses normalized in-memory Markdown text in `pal`'s colours (used by in-place edit mode).
+fn reparse_from_text(src: &LocalPictures, text: &str, pal: &Palette) -> Flowed {
+    parse_with_budget(
+        text,
+        &src.links,
+        pal,
+        src.md_filter_ai,
+        budget_for(src.show_all),
+        src.show_all,
+    )
 }
 
 /// Pictures named by their path on disk (links judged when parsed), and the file itself, to
@@ -137,9 +155,25 @@ enum AiBlockKind {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Segment<'a> {
-    Markdown(&'a str),
-    AiBlock { kind: AiBlockKind, content: &'a str },
-    DisplayMath(&'a str),
+    Markdown {
+        text: &'a str,
+        base_offset: usize,
+    },
+    AiBlock {
+        kind: AiBlockKind,
+        content: &'a str,
+        outer_start: usize,
+        outer_end: usize,
+        inner_start: usize,
+        inner_end: usize,
+    },
+    DisplayMath {
+        content: &'a str,
+        outer_start: usize,
+        outer_end: usize,
+        inner_start: usize,
+        inner_end: usize,
+    },
 }
 
 /// Parses a CommonMark fenced code opening (` ``` ` or `~~~` with 0..=3 leading spaces).
@@ -267,12 +301,49 @@ fn skip_inline_code_span(b: &[u8], c: usize) -> usize {
     c + n
 }
 
+/// Trims one immediate leading/trailing newline around an AI block's inner content so
+/// `<think>\n...\n</think>` edits cleanly without synthetic blank lines while preserving
+/// single-line `<think>...</think>` verbatim.
+fn ai_inner_bounds(src: &str, content_start: usize, content_end: usize) -> (usize, usize) {
+    let b = src.as_bytes();
+    let mut is = content_start;
+    let mut ie = content_end;
+    if is + 2 <= ie && b.get(is) == Some(&b'\r') && b.get(is + 1) == Some(&b'\n') {
+        is += 2;
+    } else if is < ie && b.get(is) == Some(&b'\n') {
+        is += 1;
+    }
+    if ie >= is + 2 && b.get(ie - 2) == Some(&b'\r') && b.get(ie - 1) == Some(&b'\n') {
+        ie -= 2;
+    } else if ie > is && b.get(ie - 1) == Some(&b'\n') {
+        ie -= 1;
+    }
+    (is, ie)
+}
+
+/// True if `line` is a top-level (0..=3 leading spaces, no leading tab) `$$` display-math fence.
+/// Four or more leading spaces or a leading tab denote a CommonMark indented code block.
+fn is_display_math_fence(line: &str) -> bool {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+        if i >= 4 {
+            return false;
+        }
+    }
+    if b.get(i) == Some(&b'\t') {
+        return false;
+    }
+    line[i..].trim_end_matches([' ', '\t']) == "$$"
+}
+
 /// Splits Markdown text into alternating normal Markdown slices and extracted AI blocks,
 /// strictly ignoring any tags inside ```` ``` ```` or `~~~` code fences or inline code spans.
 fn split_ai_segments(src: &str) -> Vec<Segment<'_>> {
     let mut out = Vec::new();
     let mut fence: Option<(u8, usize)> = None;
-    let mut active_ai: Option<(AiBlockKind, &'static str, usize)> = None;
+    let mut active_ai: Option<(AiBlockKind, &'static str, usize, usize)> = None;
     let mut md_start = 0usize;
     let mut pos = 0usize;
 
@@ -298,7 +369,7 @@ fn split_ai_segments(src: &str) -> Vec<Segment<'_>> {
         // Fence-like multi-line display math (`$$\n...\n$$`) outside code fences and AI tags.
         // Stop lookahead at any fenced code opening so an unclosed `$$` never pairs with a `$$`
         // inside a code fence and total work stays strictly O(N).
-        if active_ai.is_none() && line.trim() == "$$" {
+        if active_ai.is_none() && is_display_math_fence(line) {
             let mut scan = line_end;
             let mut found_close = None;
             while scan < src.len() {
@@ -307,7 +378,7 @@ fn split_ai_segments(src: &str) -> Vec<Segment<'_>> {
                 if parse_fence_open(next_line).is_some() {
                     break;
                 }
-                if next_line.trim() == "$$" {
+                if is_display_math_fence(next_line) {
                     found_close = Some((scan, next_end));
                     break;
                 }
@@ -316,9 +387,15 @@ fn split_ai_segments(src: &str) -> Vec<Segment<'_>> {
             if let Some((close_start, close_end)) = found_close {
                 let before = &src[md_start..pos];
                 if !before.trim().is_empty() {
-                    out.push(Segment::Markdown(before));
+                    out.push(Segment::Markdown { text: before, base_offset: md_start });
                 }
-                out.push(Segment::DisplayMath(&src[line_end..close_start]));
+                out.push(Segment::DisplayMath {
+                    content: &src[line_end..close_start],
+                    outer_start: pos,
+                    outer_end: close_end,
+                    inner_start: line_end,
+                    inner_end: close_start,
+                });
                 pos = close_end;
                 md_start = close_end;
                 continue;
@@ -328,11 +405,21 @@ fn split_ai_segments(src: &str) -> Vec<Segment<'_>> {
         let b = line.as_bytes();
         let mut c = 0usize;
         while c < b.len() {
-            if let Some((kind, close_tag, content_start)) = active_ai {
+            if let Some((kind, close_tag, open_start, content_start)) = active_ai {
                 if let Some((rel_s, rel_e)) = find_ai_close(&line[c..], close_tag) {
-                    out.push(Segment::AiBlock { kind, content: &src[content_start..pos + c + rel_s] });
+                    let close_s = pos + c + rel_s;
+                    let close_e = pos + c + rel_e;
+                    let (inner_start, inner_end) = ai_inner_bounds(src, content_start, close_s);
+                    out.push(Segment::AiBlock {
+                        kind,
+                        content: &src[content_start..close_s],
+                        outer_start: open_start,
+                        outer_end: close_e,
+                        inner_start,
+                        inner_end,
+                    });
                     active_ai = None;
-                    md_start = pos + c + rel_e;
+                    md_start = close_e;
                     c += rel_e;
                 } else {
                     break;
@@ -343,9 +430,9 @@ fn split_ai_segments(src: &str) -> Vec<Segment<'_>> {
                 if let Some((kind, close_tag, tag_end)) = match_ai_open(&line[c..]) {
                     let before = &src[md_start..pos + c];
                     if !before.trim().is_empty() {
-                        out.push(Segment::Markdown(before));
+                        out.push(Segment::Markdown { text: before, base_offset: md_start });
                     }
-                    active_ai = Some((kind, close_tag, pos + c + tag_end));
+                    active_ai = Some((kind, close_tag, pos + c, pos + c + tag_end));
                     c += tag_end;
                 } else {
                     c += 1;
@@ -357,12 +444,20 @@ fn split_ai_segments(src: &str) -> Vec<Segment<'_>> {
         pos = line_end;
     }
 
-    if let Some((kind, _, content_start)) = active_ai {
-        out.push(Segment::AiBlock { kind, content: &src[content_start..] });
+    if let Some((kind, _, open_start, content_start)) = active_ai {
+        let (inner_start, inner_end) = ai_inner_bounds(src, content_start, src.len());
+        out.push(Segment::AiBlock {
+            kind,
+            content: &src[content_start..],
+            outer_start: open_start,
+            outer_end: src.len(),
+            inner_start,
+            inner_end,
+        });
     } else if md_start < src.len() {
         let rest = &src[md_start..];
         if !rest.is_empty() {
-            out.push(Segment::Markdown(rest));
+            out.push(Segment::Markdown { text: rest, base_offset: md_start });
         }
     }
     out
@@ -437,6 +532,196 @@ pub fn parse_with(text: &str, links: &Arc<Check>, pal: &Palette, md_filter_ai: b
     parse_with_budget(text, links, pal, md_filter_ai, budget_for(false), false)
 }
 
+fn heading_span(src: &str, outer_s: usize, outer_e: usize, level: u8) -> SourceSpan {
+    let slice = &src[outer_s..outer_e];
+    let mut rel_e = slice.len();
+    while rel_e > 0 && matches!(slice.as_bytes()[rel_e - 1], b'\n' | b'\r') {
+        rel_e -= 1;
+    }
+    let trimmed_end = &slice[..rel_e];
+    let mut rel_s = 0usize;
+    while rel_s < trimmed_end.len() && trimmed_end.as_bytes()[rel_s] == b' ' {
+        rel_s += 1;
+    }
+    if trimmed_end.as_bytes().get(rel_s) == Some(&b'#') {
+        while rel_s < trimmed_end.len() && trimmed_end.as_bytes()[rel_s] == b'#' {
+            rel_s += 1;
+        }
+        while rel_s < trimmed_end.len() && matches!(trimmed_end.as_bytes()[rel_s], b' ' | b'\t') {
+            rel_s += 1;
+        }
+        let mut ce = rel_e;
+        while ce > rel_s && matches!(slice.as_bytes()[ce - 1], b' ' | b'\t') {
+            ce -= 1;
+        }
+        let mut hash_start = ce;
+        while hash_start > rel_s && slice.as_bytes()[hash_start - 1] == b'#' {
+            hash_start -= 1;
+        }
+        if hash_start < ce
+            && (hash_start == rel_s || matches!(slice.as_bytes()[hash_start - 1], b' ' | b'\t'))
+        {
+            let mut sp = hash_start;
+            while sp > rel_s && matches!(slice.as_bytes()[sp - 1], b' ' | b'\t') {
+                sp -= 1;
+            }
+            rel_e = sp;
+        }
+    } else if let Some(nl) = trimmed_end.rfind('\n') {
+        rel_s = 0;
+        rel_e = nl;
+        while rel_e > 0 && slice.as_bytes()[rel_e - 1] == b'\r' {
+            rel_e -= 1;
+        }
+    }
+    let inner_s = outer_s + rel_s.min(rel_e);
+    let inner_e = outer_s + rel_e;
+    SourceSpan {
+        outer_start: outer_s,
+        outer_end: outer_e,
+        inner_start: inner_s,
+        inner_end: inner_e,
+        kind: EditBlockKind::Heading(level),
+    }
+}
+
+fn code_fence_span(src: &str, outer_s: usize, outer_e: usize, lang: &str) -> Option<SourceSpan> {
+    let slice = src.get(outer_s..outer_e)?;
+    let first_nl = memchr::memchr(b'\n', slice.as_bytes())?;
+    let inner_s = outer_s + first_nl + 1;
+    if inner_s > outer_e {
+        return None;
+    }
+    let open_line = slice[..first_nl].trim_end_matches('\r');
+    let (fch, fcnt) = parse_fence_open(open_line)?;
+    let body_and_close = &slice[first_nl + 1..];
+    let mut trim_e = body_and_close.len();
+    while trim_e > 0 && matches!(body_and_close.as_bytes()[trim_e - 1], b'\n' | b'\r') {
+        trim_e -= 1;
+    }
+    let last_line_start = memchr::memrchr(b'\n', &body_and_close.as_bytes()[..trim_e]).map_or(0, |i| i + 1);
+    let last_line = body_and_close[last_line_start..trim_e].trim_end_matches('\r');
+    let inner_e = if is_fence_close(last_line, fch, fcnt) {
+        inner_s + last_line_start
+    } else {
+        outer_e
+    };
+    Some(SourceSpan {
+        outer_start: outer_s,
+        outer_end: outer_e,
+        inner_start: inner_s,
+        inner_end: inner_e.max(inner_s),
+        kind: EditBlockKind::CodeFence { lang: lang.to_string() },
+    })
+}
+
+fn display_math_span(src: &str, abs_s: usize, abs_e: usize) -> Option<SourceSpan> {
+    let slice = src.get(abs_s..abs_e)?;
+    if slice.len() >= 4 && slice.starts_with("$$") && slice.ends_with("$$") {
+        Some(SourceSpan {
+            outer_start: abs_s,
+            outer_end: abs_e,
+            inner_start: abs_s + 2,
+            inner_end: abs_e - 2,
+            kind: EditBlockKind::MathBlock,
+        })
+    } else {
+        None
+    }
+}
+
+fn table_cell_span(src: &str, abs_s: usize, abs_e: usize) -> Option<SourceSpan> {
+    let bytes = src.as_bytes();
+    if abs_s > abs_e || abs_e > bytes.len() || !src.is_char_boundary(abs_s) || !src.is_char_boundary(abs_e) {
+        return None;
+    }
+    if abs_s == abs_e {
+        if bytes.get(abs_s.wrapping_sub(1)) != Some(&b'|') || bytes.get(abs_e) != Some(&b'|') {
+            return None;
+        }
+        return Some(SourceSpan {
+            outer_start: abs_s,
+            outer_end: abs_e,
+            inner_start: abs_s,
+            inner_end: abs_e,
+            kind: EditBlockKind::TableCell,
+        });
+    }
+    let mut outer_e = abs_e;
+    while outer_e > abs_s && matches!(bytes[outer_e - 1], b'\n' | b'\r') {
+        outer_e -= 1;
+    }
+    let mut inner_s = abs_s;
+    while inner_s < outer_e && matches!(bytes[inner_s], b' ' | b'\t') {
+        inner_s += 1;
+    }
+    let mut inner_e = outer_e;
+    while inner_e > inner_s && matches!(bytes[inner_e - 1], b' ' | b'\t') {
+        inner_e -= 1;
+    }
+    if inner_s == inner_e {
+        if outer_e - abs_s >= 2 {
+            inner_s = abs_s + 1;
+            inner_e = abs_s + 1;
+        } else {
+            inner_s = abs_s;
+            inner_e = outer_e;
+        }
+    }
+    Some(SourceSpan {
+        outer_start: abs_s,
+        outer_end: outer_e,
+        inner_start: inner_s,
+        inner_end: inner_e,
+        kind: EditBlockKind::TableCell,
+    })
+}
+
+fn line_start_of(src: &str, pos: usize) -> usize {
+    let pos = pos.min(src.len());
+    memchr::memrchr(b'\n', &src.as_bytes()[..pos]).map_or(0, |i| i + 1)
+}
+
+fn find_task_bracket(src: &str, abs_s: usize, abs_e: usize) -> Option<(usize, usize)> {
+    let slice = src.get(abs_s..abs_e)?;
+    let rel = slice.find('[')?;
+    let s = abs_s + rel;
+    let e = s + 3;
+    let tok = src.get(s..e)?;
+    (tok.starts_with('[') && tok.ends_with(']')).then_some((s, e))
+}
+
+fn extract_list_marker(src: &str, abs_s: usize, abs_e: usize) -> String {
+    let Some(slice) = src.get(abs_s..abs_e) else {
+        return "- ".to_string();
+    };
+    let line = slice.split('\n').next().unwrap_or("");
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    let start = i;
+    if i < b.len() && matches!(b[i], b'-' | b'*' | b'+') {
+        i += 1;
+    } else {
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < b.len() && matches!(b[i], b'.' | b')') {
+            i += 1;
+        }
+    }
+    while i < b.len() && matches!(b[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i > start {
+        line[start..i].to_string()
+    } else {
+        "- ".to_string()
+    }
+}
+
 /// Like [`parse_with`], using an explicit character [`Budget`] and `show_all` flag.
 pub fn parse_with_budget(
     text: &str,
@@ -448,6 +733,8 @@ pub fn parse_with_budget(
 ) -> Flowed {
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
     let mut b = Builder {
+        src: text,
+        base_offset: 0,
         checks: Some(links.clone()),
         pal: *pal,
         budget,
@@ -459,16 +746,17 @@ pub fn parse_with_budget(
             break;
         }
         match seg {
-            Segment::Markdown(md) => {
-                for ev in Parser::new_ext(md, opts) {
+            Segment::Markdown { text: md, base_offset } => {
+                b.base_offset = base_offset;
+                for (ev, range) in Parser::new_ext(md, opts).into_offset_iter() {
                     if b.budget.spent() {
                         break;
                     }
-                    b.event(ev);
+                    b.event(ev, range);
                 }
                 b.flush();
             }
-            Segment::DisplayMath(math) => {
+            Segment::DisplayMath { content: math, outer_start, outer_end, inner_start, inner_end } => {
                 b.flush();
                 let raw = b.budget.text(math.trim()).to_string();
                 if !raw.is_empty() {
@@ -477,10 +765,17 @@ pub fn parse_with_budget(
                         title: "LaTeX 公式".to_string(),
                         raw,
                         show_source: false,
+                        source_span: Some(SourceSpan {
+                            outer_start,
+                            outer_end,
+                            inner_start,
+                            inner_end,
+                            kind: EditBlockKind::MathBlock,
+                        }),
                     }));
                 }
             }
-            Segment::AiBlock { kind, content } => {
+            Segment::AiBlock { kind, content, outer_start, outer_end, inner_start, inner_end } => {
                 b.flush();
                 let trimmed = content.trim();
                 let summary = match kind {
@@ -496,17 +791,19 @@ pub fn parse_with_budget(
                 let body = match kind {
                     AiBlockKind::Think => {
                         let base_tables = b.tables.len();
+                        let prev_base = b.base_offset;
                         b.out.push(Container::default());
                         let think_out = b.out.len();
                         let prev = std::mem::replace(&mut b.in_think, true);
-                        for ev in Parser::new_ext(trimmed, opts) {
+                        for (ev, range) in Parser::new_ext(trimmed, opts).into_offset_iter() {
                             if b.budget.spent() {
                                 break;
                             }
-                            b.event(ev);
+                            b.event(ev, range);
                         }
                         b.unwind_to(think_out, base_tables);
                         b.in_think = prev;
+                        b.base_offset = prev_base;
                         b.out.pop().map(|c| c.blocks).unwrap_or_default()
                     }
                     AiBlockKind::UpdateVariable => {
@@ -536,7 +833,18 @@ pub fn parse_with_budget(
                         }
                     }
                 };
-                b.blocks().push(Block::ThinkBox { summary, body, expanded: !md_filter_ai });
+                b.blocks().push(Block::ThinkBox {
+                    summary,
+                    body,
+                    expanded: !md_filter_ai,
+                    source_span: Some(SourceSpan {
+                        outer_start,
+                        outer_end,
+                        inner_start,
+                        inner_end,
+                        kind: EditBlockKind::AiBlock,
+                    }),
+                });
             }
         }
     }
@@ -556,6 +864,14 @@ struct List {
     next: Option<u64>,
 }
 
+/// Metadata for an open Markdown list item so its first paragraph carries its marker and outer span.
+struct ItemMeta {
+    outer_start: usize,
+    marker: String,
+    task: Option<bool>,
+    first_para: bool,
+}
+
 /// Blocks being collected: the document, a table cell, or an AI think container.
 #[derive(Default)]
 struct Container {
@@ -567,10 +883,15 @@ struct TableBuild {
     rows: Vec<Vec<Cell>>,
     head: bool,
     in_cell: bool,
+    cell_range: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
-struct Builder {
+struct Builder<'a> {
+    /// Full normalized Markdown source (for byte-exact `SourceSpan` slicing).
+    src: &'a str,
+    /// Byte offset of the current `Segment::Markdown` inside `src`.
+    base_offset: usize,
     /// Judges picture links.
     checks: Option<Arc<Check>>,
     pal: Palette,
@@ -579,9 +900,16 @@ struct Builder {
     /// The paragraph being filled.
     cur: Option<Para>,
     lists: Vec<List>,
+    item_stack: Vec<ItemMeta>,
     quote: i32,
     /// A list item's label, waiting for the item's first paragraph.
     label: Option<String>,
+    /// Pending task-list checkbox byte span `(start, end, checked)` for the next paragraph.
+    pending_task_span: Option<(usize, usize, bool)>,
+    /// Active `Tag::Paragraph` absolute byte span.
+    para_range: Option<(usize, usize)>,
+    /// Accumulated inline event byte span for the open paragraph (tight list items & split paras).
+    cur_inline_span: Option<(usize, usize)>,
     /// Item paragraphs in a tight list sit closer together.
     tight: bool,
     bold: u32,
@@ -590,18 +918,34 @@ struct Builder {
     /// Active nested link stack; `Some(url)` for clickable `http://` / `https://` links.
     link_urls: Vec<Option<String>>,
     heading: Option<HeadingLevel>,
+    heading_range: Option<(usize, usize)>,
     /// Inside a picture: its text is the description, kept here.
     image: Option<(String, String)>,
-    /// Inside a code block: `(lang, raw_content)`.
-    code: Option<(String, String)>,
+    /// Inside a code block: `(lang, raw_content, abs_range, fenced)`.
+    code: Option<(String, String, Option<(usize, usize)>, bool)>,
     tables: Vec<TableBuild>,
     /// Alignment of the cell being filled.
     cell_align: Align,
-    /// True while parsing inside a `<think>` block (skips outline recording).
+    /// True while parsing inside a `<think>` block (skips outline and inner span recording).
     in_think: bool,
 }
 
-impl Builder {
+impl Builder<'_> {
+    fn abs_range(&self, r: std::ops::Range<usize>) -> (usize, usize) {
+        (self.base_offset + r.start, self.base_offset + r.end)
+    }
+
+    fn record_inline_range(&mut self, r: &std::ops::Range<usize>) {
+        if self.in_think || r.start > r.end {
+            return;
+        }
+        let (s, e) = self.abs_range(r.clone());
+        self.cur_inline_span = Some(match self.cur_inline_span {
+            Some((cs, ce)) => (cs.min(s), ce.max(e)),
+            None => (s, e),
+        });
+    }
+
     fn blocks(&mut self) -> &mut Vec<Block> {
         if self.out.is_empty() {
             self.out.push(Container::default());
@@ -670,6 +1014,7 @@ impl Builder {
                 align: self.cell_align,
                 quote_bar: (self.quote > 0).then_some(if self.pal.dark { self.pal.freeze } else { self.pal.accent }),
                 bg: (self.quote > 0).then_some(self.pal.panel),
+                task_span: self.pending_task_span.take(),
                 ..Para::default()
             };
             if let Some(label) = self.label.take() {
@@ -707,7 +1052,62 @@ impl Builder {
     }
 
     fn flush(&mut self) {
-        if let Some(p) = self.cur.take() {
+        self.flush_inner(true);
+    }
+
+    fn flush_partial(&mut self) {
+        self.flush_inner(false);
+    }
+
+    fn flush_inner(&mut self, use_para_range: bool) {
+        let para_range = self.para_range.take();
+        let inline_span = self.cur_inline_span.take();
+        if let Some(mut p) = self.cur.take() {
+            let in_table_cell = self.tables.last().is_some_and(|t| t.in_cell);
+            if !self.in_think && !in_table_cell && p.source_span.is_none() {
+                let span_bounds = if use_para_range {
+                    para_range.or(inline_span)
+                } else {
+                    inline_span
+                };
+                if let Some((is, mut ie)) = span_bounds {
+                    if is <= ie
+                        && ie <= self.src.len()
+                        && self.src.is_char_boundary(is)
+                        && self.src.is_char_boundary(ie)
+                    {
+                        while ie > is && matches!(self.src.as_bytes()[ie - 1], b'\n' | b'\r') {
+                            ie -= 1;
+                        }
+                        let (outer_s, inner_s, outer_e, kind) =
+                            if self.item_stack.last().is_some_and(|it| it.first_para) {
+                                let item = self.item_stack.last_mut().expect("checked");
+                                item.first_para = false;
+                                let s = item.outer_start.min(is);
+                                let s = if self.src.is_char_boundary(s) { s } else { is };
+                                (
+                                    s,
+                                    s,
+                                    ie,
+                                    EditBlockKind::ListItem { marker: item.marker.clone(), task: item.task },
+                                )
+                            } else if self.quote > 0 {
+                                let qs = line_start_of(self.src, is).min(is);
+                                let s = if self.src.is_char_boundary(qs) { qs } else { is };
+                                (s, s, ie, EditBlockKind::Quote)
+                            } else {
+                                (is, is, ie, EditBlockKind::Paragraph)
+                            };
+                        p.source_span = Some(SourceSpan {
+                            outer_start: outer_s,
+                            outer_end: outer_e,
+                            inner_start: inner_s,
+                            inner_end: ie,
+                            kind,
+                        });
+                    }
+                }
+            }
             self.blocks().push(Block::Para(p));
         }
     }
@@ -717,7 +1117,7 @@ impl Builder {
     /// budget truncation never drops the root document.
     fn unwind_to(&mut self, target_out_len: usize, target_tables_len: usize) {
         if let Some(level) = self.heading {
-            self.end(TagEnd::Heading(level));
+            self.end(TagEnd::Heading(level), 0..0);
         }
         self.flush();
         if self.code.is_some() {
@@ -726,30 +1126,40 @@ impl Builder {
         self.image = None;
         while self.tables.len() > target_tables_len {
             if self.tables.last().is_some_and(|t| t.in_cell) {
-                self.end(TagEnd::TableCell);
+                self.end(TagEnd::TableCell, 0..0);
             }
             if self.tables.last().is_some_and(|t| t.head) {
-                self.end(TagEnd::TableHead);
+                self.end(TagEnd::TableHead, 0..0);
             }
-            self.end(TagEnd::Table);
+            self.end(TagEnd::Table, 0..0);
         }
         while self.out.len() > target_out_len {
             if let Some(c) = self.out.pop() {
                 self.blocks().extend(c.blocks);
             }
         }
+        if target_out_len == 1 && target_tables_len == 0 {
+            self.item_stack.clear();
+            self.pending_task_span = None;
+            self.para_range = None;
+            self.cur_inline_span = None;
+            self.heading_range = None;
+        }
     }
 
-    fn event(&mut self, ev: Event) {
+    fn event(&mut self, ev: Event, range: std::ops::Range<usize>) {
         if let Some((_, alt)) = self.image.as_mut() {
             match ev {
-                Event::End(TagEnd::Image) => self.end_image(),
+                Event::End(TagEnd::Image) => {
+                    self.record_inline_range(&range);
+                    self.end_image();
+                }
                 Event::Text(t) | Event::Code(t) | Event::InlineMath(t) | Event::DisplayMath(t) => alt.push_str(&t),
                 _ => {}
             }
             return;
         }
-        if let Some((_, code)) = self.code.as_mut() {
+        if let Some((_, code, _, _)) = self.code.as_mut() {
             match ev {
                 Event::End(TagEnd::CodeBlock) => self.end_code(),
                 Event::Text(t) => code.push_str(&t),
@@ -758,10 +1168,14 @@ impl Builder {
             return;
         }
         match ev {
-            Event::Start(tag) => self.start(tag),
-            Event::End(tag) => self.end(tag),
-            Event::Text(t) => self.text(&t, self.run()),
+            Event::Start(tag) => self.start(tag, range),
+            Event::End(tag) => self.end(tag, range),
+            Event::Text(t) => {
+                self.record_inline_range(&range);
+                self.text(&t, self.run());
+            }
             Event::Code(t) => {
+                self.record_inline_range(&range);
                 let style = RunStyle {
                     family: Some(Family::Mono),
                     size_pt: Some(CODE_PT),
@@ -772,6 +1186,7 @@ impl Builder {
                 self.text(&t, style);
             }
             Event::InlineMath(t) => {
+                self.record_inline_range(&range);
                 let formatted = math_render::format_inline_latex(&t);
                 if !formatted.is_empty() {
                     let ui = flow::ui_for(&self.pal);
@@ -787,6 +1202,7 @@ impl Builder {
             }
             Event::DisplayMath(t) => {
                 if self.heading.is_some() {
+                    self.record_inline_range(&range);
                     let formatted = math_render::format_inline_latex(&t);
                     if !formatted.is_empty() {
                         let style = RunStyle { family: Some(Family::Serif), italic: Some(true), ..self.run() };
@@ -795,40 +1211,88 @@ impl Builder {
                 } else {
                     let raw = self.budget.text(t.trim()).to_string();
                     if !raw.is_empty() {
-                        self.flush();
+                        self.flush_partial();
+                        let source_span = (!self.in_think).then(|| {
+                            let (s, e) = self.abs_range(range);
+                            display_math_span(self.src, s, e)
+                        }).flatten();
                         self.blocks().push(Block::Diagram(DiagramBlock {
                             kind: DiagramKind::Math,
                             title: "LaTeX 公式".to_string(),
                             raw,
                             show_source: false,
+                            source_span,
                         }));
                     }
                 }
             }
-            Event::Html(h) | Event::InlineHtml(h) => self.html(&h),
-            Event::FootnoteReference(r) => self.text(&format!("[{r}]"), self.run()),
-            Event::SoftBreak => self.text(" ", self.run()),
-            Event::HardBreak => self.para().inlines.push(Inline::Break),
+            Event::Html(h) | Event::InlineHtml(h) => {
+                self.record_inline_range(&range);
+                self.html(&h);
+            }
+            Event::FootnoteReference(r) => {
+                self.record_inline_range(&range);
+                self.text(&format!("[{r}]"), self.run());
+            }
+            Event::SoftBreak => {
+                self.record_inline_range(&range);
+                self.text(" ", self.run());
+            }
+            Event::HardBreak => {
+                self.record_inline_range(&range);
+                self.para().inlines.push(Inline::Break);
+            }
             Event::Rule => {
                 self.flush();
                 self.blocks().push(Block::Rule);
             }
             Event::TaskListMarker(done) => {
                 let mark = if done { "\u{2611}" } else { "\u{2610}" };
-                match self.cur.as_mut().and_then(|p| p.label.as_mut()) {
-                    Some((l, _)) => *l = mark.to_string(),
-                    None => self.label = Some(mark.to_string()),
+                let task_span = (!self.in_think)
+                    .then(|| {
+                        let (s, e) = self.abs_range(range);
+                        find_task_bracket(self.src, s, e).map(|(bs, be)| (bs, be, done))
+                    })
+                    .flatten();
+                if let Some(item) = self.item_stack.last_mut() {
+                    item.task = Some(done);
+                }
+                match self.cur.as_mut() {
+                    Some(p) => {
+                        match p.label.as_mut() {
+                            Some((l, _)) => *l = mark.to_string(),
+                            None => {
+                                p.hanging = STEP;
+                                p.label = Some((mark.to_string(), RunStyle { size_pt: Some(BODY_PT), ..RunStyle::default() }));
+                            }
+                        }
+                        if task_span.is_some() {
+                            p.task_span = task_span;
+                        }
+                    }
+                    None => {
+                        self.label = Some(mark.to_string());
+                        self.pending_task_span = task_span;
+                    }
                 }
             }
         }
     }
 
-    fn start(&mut self, tag: Tag) {
+    fn start(&mut self, tag: Tag, range: std::ops::Range<usize>) {
         match tag {
-            Tag::Paragraph => self.flush(),
+            Tag::Paragraph => {
+                self.flush();
+                if !self.in_think {
+                    self.para_range = Some(self.abs_range(range));
+                }
+            }
             Tag::Heading { level, .. } => {
                 self.flush();
                 self.heading = Some(level);
+                if !self.in_think {
+                    self.heading_range = Some(self.abs_range(range));
+                }
             }
             Tag::BlockQuote(_) => {
                 self.flush();
@@ -836,20 +1300,23 @@ impl Builder {
             }
             Tag::CodeBlock(kind) => {
                 self.flush();
-                let lang = match kind {
-                    CodeBlockKind::Fenced(info) => info
-                        .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string(),
-                    CodeBlockKind::Indented => String::new(),
+                let (lang, fenced) = match kind {
+                    CodeBlockKind::Fenced(info) => (
+                        info.split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        true,
+                    ),
+                    CodeBlockKind::Indented => (String::new(), false),
                 };
-                self.code = Some((lang, String::new()));
+                let abs = (!self.in_think).then(|| self.abs_range(range));
+                self.code = Some((lang, String::new(), abs, fenced));
             }
             Tag::HtmlBlock => self.flush(),
             Tag::List(start) => {
-                self.flush();
+                self.flush_partial();
                 self.lists.push(List { next: start });
             }
             Tag::Item => {
@@ -864,10 +1331,28 @@ impl Builder {
                 };
                 self.label = Some(label);
                 self.tight = true;
+                let (abs_s, abs_e) = self.abs_range(range);
+                let marker = if self.in_think {
+                    "- ".to_string()
+                } else {
+                    extract_list_marker(self.src, abs_s, abs_e)
+                };
+                self.item_stack.push(ItemMeta {
+                    outer_start: abs_s,
+                    marker,
+                    task: None,
+                    first_para: true,
+                });
             }
             Tag::Table(aligns) => {
                 self.flush();
-                self.tables.push(TableBuild { aligns, rows: Vec::new(), head: false, in_cell: false });
+                self.tables.push(TableBuild {
+                    aligns,
+                    rows: Vec::new(),
+                    head: false,
+                    in_cell: false,
+                    cell_range: None,
+                });
             }
             Tag::TableHead => {
                 if let Some(t) = self.tables.last_mut() {
@@ -881,6 +1366,7 @@ impl Builder {
                 }
             }
             Tag::TableCell => {
+                let cell_abs = (!self.in_think).then(|| self.abs_range(range));
                 if let Some(t) = self.tables.last_mut() {
                     let col = t.rows.last().map_or(0, Vec::len);
                     self.cell_align = match t.aligns.get(col) {
@@ -889,19 +1375,35 @@ impl Builder {
                         _ => Align::Left,
                     };
                     t.in_cell = true;
+                    t.cell_range = cell_abs;
                     self.out.push(Container::default());
                 }
             }
-            Tag::Emphasis => self.italic += 1,
-            Tag::Strong => self.bold += 1,
-            Tag::Strikethrough => self.strike += 1,
-            Tag::Link { dest_url, .. } => self.link_urls.push(external_http_url(&dest_url)),
-            Tag::Image { dest_url, .. } => self.image = Some((dest_url.to_string(), String::new())),
+            Tag::Emphasis => {
+                self.record_inline_range(&range);
+                self.italic += 1;
+            }
+            Tag::Strong => {
+                self.record_inline_range(&range);
+                self.bold += 1;
+            }
+            Tag::Strikethrough => {
+                self.record_inline_range(&range);
+                self.strike += 1;
+            }
+            Tag::Link { dest_url, .. } => {
+                self.record_inline_range(&range);
+                self.link_urls.push(external_http_url(&dest_url));
+            }
+            Tag::Image { dest_url, .. } => {
+                self.record_inline_range(&range);
+                self.image = Some((dest_url.to_string(), String::new()));
+            }
             _ => {}
         }
     }
 
-    fn end(&mut self, tag: TagEnd) {
+    fn end(&mut self, tag: TagEnd, range: std::ops::Range<usize>) {
         match tag {
             TagEnd::Paragraph => {
                 // A paragraph in a list item means a loose list: full spacing.
@@ -928,15 +1430,30 @@ impl Builder {
                     if level == HeadingLevel::H1 {
                         p.rule_below = Some(self.pal.rule);
                     }
+                    if !self.in_think {
+                        if let Some((os, oe)) = self.heading_range.take() {
+                            if os <= oe && oe <= self.src.len() && self.src.is_char_boundary(os) && self.src.is_char_boundary(oe) {
+                                p.source_span = Some(heading_span(self.src, os, oe, heading_level_num(level)));
+                            }
+                        }
+                    }
                     self.blocks().push(Block::Para(p));
+                } else {
+                    self.heading_range = None;
                 }
                 self.heading = None;
+                self.para_range = None;
+                self.cur_inline_span = None;
             }
             TagEnd::BlockQuote(_) => {
                 self.flush();
                 self.quote -= 1;
             }
-            TagEnd::HtmlBlock | TagEnd::Item => self.flush(),
+            TagEnd::HtmlBlock => self.flush(),
+            TagEnd::Item => {
+                self.flush();
+                self.item_stack.pop();
+            }
             TagEnd::List(_) => {
                 self.flush();
                 self.lists.pop();
@@ -950,13 +1467,35 @@ impl Builder {
             }
             TagEnd::TableCell => {
                 self.flush();
+                let end_abs = (!self.in_think && !(range.start == 0 && range.end == 0))
+                    .then(|| self.abs_range(range));
+                let align = self.cell_align;
+                let cell_run = self.run();
                 if let Some(t) = self.tables.last_mut() {
                     if t.in_cell {
                         t.in_cell = false;
-                        let c = self.out.pop().unwrap_or_default();
+                        let cell_abs = t.cell_range.take().or(end_abs);
+                        let mut blocks = self.out.pop().unwrap_or_default().blocks;
                         self.cell_align = Align::Left;
+                        let cell_span = if !self.in_think && self.quote == 0 {
+                            cell_abs.and_then(|(s, e)| table_cell_span(self.src, s, e))
+                        } else {
+                            None
+                        };
+                        if let Some(span) = cell_span {
+                            if let Some(Block::Para(p)) = blocks.first_mut() {
+                                p.source_span = Some(span);
+                            } else if blocks.is_empty() {
+                                blocks.push(Block::Para(Para {
+                                    align,
+                                    mark: cell_run,
+                                    source_span: Some(span),
+                                    ..Para::default()
+                                }));
+                            }
+                        }
                         if let Some(row) = t.rows.last_mut() {
-                            row.push(Cell { span: 1, shade: None, blocks: c.blocks });
+                            row.push(Cell { span: 1, shade: None, blocks });
                         }
                     }
                 }
@@ -991,7 +1530,12 @@ impl Builder {
 
     /// A code block: syntax-coloured card with header language tag and copy button.
     fn end_code(&mut self) {
-        let (lang, code) = self.code.take().unwrap_or_default();
+        let (lang, code, code_range, fenced) = self.code.take().unwrap_or_default();
+        let source_span = if fenced && !self.in_think && self.quote == 0 {
+            code_range.and_then(|(s, e)| code_fence_span(self.src, s, e, &lang))
+        } else {
+            None
+        };
         let raw = code.trim_end_matches('\n').to_string();
         if lang.eq_ignore_ascii_case("mermaid") && !raw.trim().is_empty() {
             let raw = self.budget.text(&raw).to_string();
@@ -1001,6 +1545,18 @@ impl Builder {
                 title,
                 raw,
                 show_source: false,
+                source_span,
+            }));
+            return;
+        }
+        if lang.eq_ignore_ascii_case("math") && !raw.trim().is_empty() {
+            let raw = self.budget.text(&raw).to_string();
+            self.blocks().push(Block::Diagram(DiagramBlock {
+                kind: DiagramKind::Math,
+                title: "LaTeX 公式".to_string(),
+                raw,
+                show_source: false,
+                source_span,
             }));
             return;
         }
@@ -1036,6 +1592,7 @@ impl Builder {
             border: ui.border_strong,
             header_bg: ui.surface,
             muted: ui.text_muted,
+            source_span,
         });
     }
 
@@ -1149,7 +1706,7 @@ mod tests {
             .blocks
             .iter()
             .filter_map(|b| match b {
-                Block::ThinkBox { summary, body, expanded } => Some((summary.as_str(), body.len(), *expanded)),
+                Block::ThinkBox { summary, body, expanded, .. } => Some((summary.as_str(), body.len(), *expanded)),
                 _ => None,
             })
             .collect();
@@ -1549,7 +2106,7 @@ After fence.
 ";
         let segs = split_ai_segments(md);
         assert!(
-            !segs.iter().any(|s| matches!(s, Segment::DisplayMath(_))),
+            !segs.iter().any(|s| matches!(s, Segment::DisplayMath { .. })),
             "unclosed $$ must not pair with $$ inside code fence: {segs:?}"
         );
         let pal = Palette::LIGHT;
@@ -1570,7 +2127,421 @@ After fence.
             many.push_str("$$\nplain\n```\n$$\n```\n");
         }
         let many_segs = split_ai_segments(&many);
-        assert!(!many_segs.iter().any(|s| matches!(s, Segment::DisplayMath(_))));
+        assert!(!many_segs.iter().any(|s| matches!(s, Segment::DisplayMath { .. })));
+    }
+
+    fn editable_doc_from(raw_bytes: &[u8], filter_ai: bool) -> FlowDocument<NoPictures> {
+        let body = raw_bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw_bytes);
+        let text = flow::normalize_newlines(&String::from_utf8_lossy(body));
+        let pal = Palette::LIGHT;
+        let flowed = parse_with(&text, &dummy_check(), &pal, filter_ai);
+        FlowDocument::new("markdown", flowed, NoPictures, Host::INLINE)
+            .with_reading_layout(Some(READING_MAX_WIDTH), READING_LINE_SPACING_PCT)
+            .with_md_filter_ai(filter_ai)
+            .with_markdown_edit(raw_bytes, |_, s, p| parse_with(s, &dummy_check(), p, true))
+    }
+
+    #[test]
+    fn lossless_block_spans_and_splicing_preserve_surrounding_markdown_bytes() {
+        let md = "\
+# 主标题
+
+第一段含 **加粗** 与 `code`。
+
+> 引用内容
+
+- 列表项一
+- 列表项二
+
+```rust
+fn main() {
+    let x = 1;
+}
+```
+
+$$
+E = mc^2
+$$
+
+<think>
+内部推理步骤
+</think>
+
+| 名称 | 数量 |
+|---|---|
+| 苹果 | 3 |
+| 香蕉 | 5 |
+";
+        let mut doc = editable_doc_from(md.as_bytes(), false);
+        assert!(doc.supports_edit());
+        assert!(!doc.edit_dirty());
+        let vp = Viewport::new(960, 2400);
+        let frame = doc.view(&vp, &FixedMeasure);
+
+        let center_of = |f: &crate::documents::Frame, needle: &str| -> (i32, i32) {
+            let rect = f
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Text { rect, text, style } if !style.hidden && text.contains(needle) => Some(*rect),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text {needle:?} in {:?}", f.texts()));
+            (rect.x + rect.w / 2, rect.y + rect.h / 2)
+        };
+
+        // 1. Heading edit preserves `# ` prefix and trailing newline.
+        let (hx, hy) = center_of(&frame, "主标题");
+        let h_target = doc.edit_hit_at(&vp, &FixedMeasure, hx, hy).expect("heading target");
+        assert_eq!(h_target.span.kind, EditBlockKind::Heading(1));
+        assert_eq!(h_target.text, "主标题");
+        assert!(h_target.bold);
+        assert!(doc.apply_edit_span(&h_target.span, "新标题"));
+        assert!(doc.edit_dirty());
+        let s1 = String::from_utf8(doc.edit_save_bytes().unwrap()).unwrap();
+        assert!(s1.starts_with("# 新标题\n\n第一段含 **加粗** 与 `code`。"), "{s1}");
+
+        // 2. Paragraph edit preserves surrounding blocks byte-for-byte.
+        let f1 = doc.view(&vp, &FixedMeasure);
+        let (px, py) = center_of(&f1, "加粗");
+        let p_target = doc.edit_hit_at(&vp, &FixedMeasure, px, py).expect("para target");
+        assert_eq!(p_target.span.kind, EditBlockKind::Paragraph);
+        assert_eq!(p_target.text, "第一段含 **加粗** 与 `code`。");
+        assert!(p_target.caret_utf16 >= 5 && p_target.caret_utf16 <= 11, "caret={}", p_target.caret_utf16);
+        assert!(doc.apply_edit_span(&p_target.span, "更新后的段落。"));
+
+        // 3. Blockquote edit includes `> ` symmetrically for line-1 smart Enter.
+        let f2 = doc.view(&vp, &FixedMeasure);
+        let (qx, qy) = center_of(&f2, "引用内容");
+        let q_target = doc.edit_hit_at(&vp, &FixedMeasure, qx, qy).expect("quote target");
+        assert_eq!(q_target.span.kind, EditBlockKind::Quote);
+        assert_eq!(q_target.text, "> 引用内容");
+        assert!(doc.apply_edit_span(&q_target.span, "> 新引用"));
+
+        // 4. List item edit includes `- ` symmetrically and preserves sibling item.
+        let f3 = doc.view(&vp, &FixedMeasure);
+        let (lx, ly) = center_of(&f3, "列表项一");
+        let l_target = doc.edit_hit_at(&vp, &FixedMeasure, lx, ly).expect("list target");
+        assert!(matches!(l_target.span.kind, EditBlockKind::ListItem { .. }));
+        assert_eq!(l_target.text, "- 列表项一");
+        assert!(doc.apply_edit_span(&l_target.span, "- 改后列表一"));
+
+        // 5. Fenced code block preserves ```` ```rust ```` opening & closing fences.
+        let f4 = doc.view(&vp, &FixedMeasure);
+        let (cx, cy) = center_of(&f4, "let");
+        let c_target = doc.edit_hit_at(&vp, &FixedMeasure, cx, cy).expect("code target");
+        assert_eq!(c_target.span.kind, EditBlockKind::CodeFence { lang: "rust".into() });
+        assert!(c_target.mono);
+        assert!(c_target.text.contains("let x = 1;"));
+        assert!(doc.apply_edit_span(&c_target.span, "fn main() {\n    let x = 42;\n}"));
+
+        // 6. Display math edit preserves `$$` delimiters.
+        let f5 = doc.view(&vp, &FixedMeasure);
+        let math_rect = f5
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, style } if !style.hidden && text == "E" && style.family == Family::Serif => Some(*rect),
+                _ => None,
+            })
+            .expect("display math E glyph");
+        let m_target = doc
+            .edit_hit_at(&vp, &FixedMeasure, math_rect.x + math_rect.w / 2, math_rect.y + math_rect.h / 2)
+            .expect("math target");
+        assert_eq!(m_target.span.kind, EditBlockKind::MathBlock);
+        assert!(m_target.mono);
+        assert!(doc.apply_edit_span(&m_target.span, "a^2 + b^2 = c^2"));
+
+        // 7. AI `<think>` block edit preserves `<think>` / `</think>` tags.
+        let f6 = doc.view(&vp, &FixedMeasure);
+        let (tx, ty) = center_of(&f6, "内部推理步骤");
+        let t_target = doc.edit_hit_at(&vp, &FixedMeasure, tx, ty).expect("think target");
+        assert_eq!(t_target.span.kind, EditBlockKind::AiBlock);
+        assert_eq!(t_target.text, "内部推理步骤");
+        assert!(doc.apply_edit_span(&t_target.span, "精简后的推理"));
+
+        // 8. Table cell edit touches only that cell and escapes pipes/newlines.
+        let f7 = doc.view(&vp, &FixedMeasure);
+        let (kx, ky) = center_of(&f7, "苹果");
+        let cell_target = doc.edit_hit_at(&vp, &FixedMeasure, kx, ky).expect("cell target");
+        assert_eq!(cell_target.span.kind, EditBlockKind::TableCell);
+        assert_eq!(cell_target.text, "苹果");
+        assert!(doc.apply_edit_span(&cell_target.span, "红富士 | 脆甜\n优质"));
+
+        let final_md = String::from_utf8(doc.edit_save_bytes().unwrap()).unwrap();
+        let expected = "\
+# 新标题
+
+更新后的段落。
+
+> 新引用
+
+- 改后列表一
+- 列表项二
+
+```rust
+fn main() {
+    let x = 42;
+}
+```
+
+$$
+a^2 + b^2 = c^2
+$$
+
+<think>
+精简后的推理
+</think>
+
+| 名称 | 数量 |
+|---|---|
+| 红富士 \\| 脆甜 优质 | 3 |
+| 香蕉 | 5 |
+";
+        assert_eq!(final_md, expected);
+    }
+
+    #[test]
+    fn task_checkbox_one_click_toggle_with_undo_redo_and_first_target() {
+        let md = "# 任务\n\n- [ ] 第一项\n- [x] 第二项\n";
+        let mut doc = editable_doc_from(md.as_bytes(), true);
+        let vp = Viewport::new(900, 800);
+        let f1 = doc.view(&vp, &FixedMeasure);
+
+        let first = doc.edit_first_target(&vp, &FixedMeasure).expect("first target");
+        assert_eq!(first.span.kind, EditBlockKind::Heading(1));
+        assert_eq!(first.text, "任务");
+
+        // Locate unchecked checkbox rect (`\u{2610}`).
+        let box_rect = f1
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, style } if style.hidden && text == "\u{2610}" => Some(*rect),
+                _ => None,
+            })
+            .expect("unchecked checkbox");
+        let (bx, by) = (box_rect.x + box_rect.w / 2, box_rect.y + box_rect.h / 2);
+        assert!(doc.clickable_at(&vp, &FixedMeasure, bx, by));
+        assert!(doc.click(&vp, &FixedMeasure, bx, by).is_some());
+        assert!(doc.edit_dirty());
+        assert_eq!(
+            String::from_utf8(doc.edit_save_bytes().unwrap()).unwrap(),
+            "# 任务\n\n- [x] 第一项\n- [x] 第二项\n"
+        );
+
+        // Clicking again toggles `[x]` back to `[ ]`.
+        let f2 = doc.view(&vp, &FixedMeasure);
+        let first_checked = f2
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, style } if style.hidden && text == "\u{2611}" => Some(*rect),
+                _ => None,
+            })
+            .expect("checked checkbox");
+        assert!(doc.click(&vp, &FixedMeasure, first_checked.x + first_checked.w / 2, first_checked.y + first_checked.h / 2).is_some());
+        assert_eq!(
+            String::from_utf8(doc.edit_save_bytes().unwrap()).unwrap(),
+            "# 任务\n\n- [ ] 第一项\n- [x] 第二项\n"
+        );
+
+        // Undo brings back `[x]`, undo again brings back `[ ]`, redo restores `[x]`.
+        assert!(doc.edit_undo());
+        assert_eq!(
+            String::from_utf8(doc.edit_save_bytes().unwrap()).unwrap(),
+            "# 任务\n\n- [x] 第一项\n- [x] 第二项\n"
+        );
+        assert!(doc.edit_undo());
+        assert!(!doc.edit_dirty());
+        assert!(!doc.edit_undo());
+        assert!(doc.edit_redo());
+        assert!(doc.edit_dirty());
+        assert_eq!(
+            String::from_utf8(doc.edit_save_bytes().unwrap()).unwrap(),
+            "# 任务\n\n- [x] 第一项\n- [x] 第二项\n"
+        );
+    }
+
+    #[test]
+    fn markdown_edit_preserves_utf8_bom_crlf_and_survives_theme_switch() {
+        let raw = b"\xEF\xBB\xBF# Title\r\n\r\nHello world\r\n";
+        let mut doc = editable_doc_from(raw, true);
+        let vp = Viewport::new(900, 600);
+        let f = doc.view(&vp, &FixedMeasure);
+        let p_rect = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text.contains("Hello") => Some(*rect),
+                _ => None,
+            })
+            .expect("hello para");
+        let target = doc.edit_hit_at(&vp, &FixedMeasure, p_rect.x + 2, p_rect.y + 2).expect("target");
+        assert_eq!(target.text, "Hello world");
+        assert!(doc.apply_edit_span(&target.span, "Updated line"));
+
+        // Toggling dark mode must re-parse from in-memory edits instead of losing them.
+        let prev_dark = theme::is_dark();
+        theme::set_dark(!prev_dark);
+        let f_themed = doc.view(&vp, &FixedMeasure);
+        theme::set_dark(prev_dark);
+        assert!(f_themed.texts().join(" ").contains("Updated line"));
+
+        let saved = doc.edit_save_bytes().unwrap();
+        assert_eq!(saved, b"\xEF\xBB\xBF# Title\r\n\r\nUpdated line\r\n");
+
+        doc.mark_edit_saved();
+        assert!(!doc.edit_dirty());
+
+        let target2 = doc.edit_first_target(&vp, &FixedMeasure).unwrap();
+        assert!(doc.apply_edit_span(&target2.span, "Temp Title"));
+        assert!(doc.edit_dirty());
+        assert!(doc.discard_edits());
+        assert!(!doc.edit_dirty());
+        assert_eq!(doc.edit_save_bytes().unwrap(), b"\xEF\xBB\xBF# Title\r\n\r\nUpdated line\r\n");
+    }
+
+    #[test]
+    fn indented_display_math_is_ignored_as_code_block() {
+        let md = "Intro\n\n    $$\n    x = 1\n    $$\n\n\t$$\n\ty = 2\n\t$$\n";
+        let segs = split_ai_segments(md);
+        assert!(
+            !segs.iter().any(|s| matches!(s, Segment::DisplayMath { .. })),
+            "4-space and tab indented $$ must not parse as DisplayMath: {segs:?}"
+        );
+        let flowed = parse_with(md, &dummy_check(), &Palette::LIGHT, true);
+        assert!(
+            !flowed.blocks.iter().any(|b| matches!(b, Block::Diagram(d) if d.kind == DiagramKind::Math)),
+            "indented $$ must render as code block, not Math diagram"
+        );
+    }
+
+    #[test]
+    fn ragged_table_row_synthetic_empty_cell_has_no_span_while_real_empty_cell_does() {
+        let md = "| A | B | C |\n|---|---|---|\n| 1 | 2 |\n| x || z |\n";
+        let flowed = parse_with(md, &dummy_check(), &Palette::LIGHT, true);
+        let Block::Table(t) = &flowed.blocks[0] else { panic!("expected table") };
+        // Row 1 is ragged (`| 1 | 2 |`): synthetic 3rd cell must have no editable span.
+        assert_eq!(t.rows[1].len(), 3);
+        let synth_has_span = t.rows[1][2]
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Para(p) if p.source_span.is_some()));
+        assert!(!synth_has_span, "synthetic empty cell past trailing `|` must not be editable");
+        // Row 2 has a genuine zero-width empty cell (`| x || z |`): must have an editable span.
+        assert_eq!(t.rows[2].len(), 3);
+        let real_empty_span = t.rows[2][1]
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Para(p) => p.source_span.clone(),
+                _ => None,
+            });
+        assert!(real_empty_span.is_some(), "genuine `||` empty cell must remain editable");
+    }
+
+    #[test]
+    fn table_cell_trailing_odd_backslash_and_code_fence_auto_widening_preserve_syntax() {
+        let md = "| Path | Val |\n|---|---|\n|old|1|\n\n  ```md\nhello\n  ```\n";
+        let mut doc = editable_doc_from(md.as_bytes(), true);
+        let vp = Viewport::new(900, 1200);
+        let f0 = doc.view(&vp, &FixedMeasure);
+        let center_of = |f: &crate::documents::Frame, needle: &str| -> (i32, i32) {
+            let rect = f
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Text { rect, text, style } if !style.hidden && text.contains(needle) => Some(*rect),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {needle:?} in {:?}", f.texts()));
+            (rect.x + rect.w / 2, rect.y + rect.h / 2)
+        };
+
+        // 1. Trailing odd backslash in an unpadded cell `|old|1|` must not escape the closing `|`.
+        let (tx, ty) = center_of(&f0, "old");
+        let cell_target = doc.edit_hit_at(&vp, &FixedMeasure, tx, ty).expect("cell target");
+        assert!(doc.apply_edit_span(&cell_target.span, r"C:\dir\"));
+        let after_cell = String::from_utf8(doc.edit_save_bytes().unwrap()).unwrap();
+        assert!(after_cell.contains("|C:\\dir\\ |1|"), "{after_cell}");
+        let reparsed = parse_with(&after_cell, &dummy_check(), &Palette::LIGHT, true);
+        let Block::Table(t) = &reparsed.blocks[0] else { panic!("table broke: {after_cell}") };
+        assert_eq!(t.rows[1].len(), 2, "table columns must stay intact");
+
+        // 2. Inserting nested triple backticks into a 3-backtick code fence auto-widens to 4 backticks
+        //    while preserving leading indentation and info string.
+        let f1 = doc.view(&vp, &FixedMeasure);
+        let (cx, cy) = center_of(&f1, "hello");
+        let code_target = doc.edit_hit_at(&vp, &FixedMeasure, cx, cy).expect("code target");
+        assert!(doc.apply_edit_span(&code_target.span, "```python\nprint(1)\n```"));
+        let after_code = String::from_utf8(doc.edit_save_bytes().unwrap()).unwrap();
+        assert!(
+            after_code.contains("  ````md\n```python\nprint(1)\n```\n  ````\n"),
+            "fence must widen to 4 backticks with indent and lang preserved: {after_code:?}"
+        );
+        let reparsed2 = parse_with(&after_code, &dummy_check(), &Palette::LIGHT, true);
+        let code_boxes: Vec<_> = reparsed2
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::CodeBox { lang, raw, .. } => Some((lang.as_str(), raw.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(code_boxes, vec![("md", "```python\nprint(1)\n```")]);
+    }
+
+    #[test]
+    fn quote_and_task_list_symmetric_editing_keeps_multi_para_isolation_and_checkbox_toggle() {
+        let md = "> 第一段引用\n>\n> 第二段引用\n\n- [ ] buy milk\n- [x] ship code\n";
+        let mut doc = editable_doc_from(md.as_bytes(), true);
+        let vp = Viewport::new(900, 1200);
+        let f0 = doc.view(&vp, &FixedMeasure);
+        let center_of = |f: &crate::documents::Frame, needle: &str| -> (i32, i32) {
+            let rect = f
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Text { rect, text, style } if !style.hidden && text.contains(needle) => Some(*rect),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {needle:?} in {:?}", f.texts()));
+            (rect.x + rect.w / 2, rect.y + rect.h / 2)
+        };
+
+        // 1. Second paragraph of a multi-paragraph blockquote edits ONLY itself with its `> ` prefix,
+        //    and non-empty continuation lines lacking `>` automatically get `> ` prefixed.
+        let (q2x, q2y) = center_of(&f0, "第二段引用");
+        let q2_target = doc.edit_hit_at(&vp, &FixedMeasure, q2x, q2y).expect("quote para 2");
+        assert_eq!(q2_target.span.kind, EditBlockKind::Quote);
+        assert_eq!(q2_target.text, "> 第二段引用");
+        assert!(doc.apply_edit_span(&q2_target.span, "> 改后二段\n续行自动补前缀\n> 显式保留"));
+        let s1 = String::from_utf8(doc.edit_save_bytes().unwrap()).unwrap();
+        assert!(
+            s1.starts_with("> 第一段引用\n>\n> 改后二段\n> 续行自动补前缀\n> 显式保留\n"),
+            "{s1:?}"
+        );
+
+        // 2. Task list item double-click exposes `- [ ] buy milk` symmetrically for line-1 smart Enter.
+        let f1 = doc.view(&vp, &FixedMeasure);
+        let (tx, ty) = center_of(&f1, "buy milk");
+        let t_target = doc.edit_hit_at(&vp, &FixedMeasure, tx, ty).expect("task item target");
+        assert!(matches!(t_target.span.kind, EditBlockKind::ListItem { task: Some(false), .. }));
+        assert_eq!(t_target.text, "- [ ] buy milk");
+
+        // 3. Single-click on the vector checkbox STILL toggles `[ ]` -> `[x]` cleanly.
+        let box_rect = f1
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, style } if style.hidden && text == "\u{2610}" => Some(*rect),
+                _ => None,
+            })
+            .expect("unchecked task box");
+        assert!(doc.click(&vp, &FixedMeasure, box_rect.x + box_rect.w / 2, box_rect.y + box_rect.h / 2).is_some());
+        let s2 = String::from_utf8(doc.edit_save_bytes().unwrap()).unwrap();
+        assert!(s2.contains("- [x] buy milk\n- [x] ship code\n"), "{s2:?}");
     }
 }
 

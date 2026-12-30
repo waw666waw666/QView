@@ -1295,3 +1295,204 @@ fn extensions_hardening_rejects_bat_cmd_malformed_json_zip_collisions_bad_store_
     assert!(direct_loaded.settings.ui.runtime_theme_colors.is_none());
     assert!(direct_loaded.settings.ui.runtime_plugin_routes.is_empty());
 }
+
+#[test]
+fn intake_validates_save_doc_ocr_image_and_clipboard_preview_contracts() {
+    use qlite::handover::{
+        is_allowed_edit_ext, is_allowed_ocr_ext, ocr_image_ready, ocr_image_request,
+        parse_ocr_image_ready, parse_ocr_image_request, parse_save_doc_request, save_doc_request,
+        OcrImageReady, FILE_REFUSED, HANDOVER_PROMPTED, MAX_SAVE_DOC_BYTES, OCR_IMAGE_REQUEST,
+        SAVE_DOC_REQUEST,
+    };
+    use qlite::helper::{Action, Event, Helper, TrayCommand};
+
+    // 0. HANDOVER_PROMPTED constant & shared edit/OCR extension allowlists.
+    assert_eq!(HANDOVER_PROMPTED, 3);
+    assert_ne!(HANDOVER_PROMPTED, 0);
+    assert_ne!(HANDOVER_PROMPTED, 1);
+    assert_ne!(HANDOVER_PROMPTED, FILE_REFUSED);
+
+    for safe_edit in [
+        r"D:\Notes\guide.md",
+        r"D:\Notes\readme.txt",
+        r"D:\Notes\cfg.jsonc",
+        r"D:\Notes\config.toml",
+        r"D:\Notes\data.yaml",
+        r"D:\Notes\fix.diff",
+        r"D:\Notes\subs.srt",
+    ] {
+        assert!(is_allowed_edit_ext(Path::new(safe_edit)), "must allow edit {safe_edit}");
+    }
+    for blocked_edit in [
+        r"D:\Code\run.ps1",
+        r"D:\Code\run.bat",
+        r"D:\Code\run.cmd",
+        r"D:\Code\build.sh",
+        r"D:\Code\app.js",
+        r"D:\Code\tool.py",
+        r"D:\Code\index.html",
+        r"D:\Code\.env",
+        r"D:\Code\prod.env",
+        r"D:\Code\.gitignore",
+        r"D:\Code\.bashrc",
+        r"D:\Code\note.md.",
+        r"D:\Code\note.md ",
+        r"D:\Code\note.md:ads",
+        r"D:\Code\..\note.md",
+    ] {
+        assert!(!is_allowed_edit_ext(Path::new(blocked_edit)), "must reject edit {blocked_edit}");
+    }
+    for safe_ocr in [
+        r"D:\Pics\a.png",
+        r"D:\Pics\a.jpg",
+        r"D:\Pics\a.jpe",
+        r"D:\Pics\a.dib",
+        r"D:\Pics\a.webp",
+        r"D:\Pics\a.heic",
+        r"D:\Pics\a.avif",
+    ] {
+        assert!(is_allowed_ocr_ext(Path::new(safe_ocr)), "must allow OCR {safe_ocr}");
+    }
+    for blocked_ocr in [
+        r"D:\Pics\a.pdf",
+        r"D:\Pics\a.svg",
+        r"D:\Pics\a.exe",
+        r"D:\Pics\a.png:ads",
+        r"D:\Pics\..\a.png",
+    ] {
+        assert!(!is_allowed_ocr_ext(Path::new(blocked_ocr)), "must reject OCR {blocked_ocr}");
+    }
+
+    // 1. SAVE_DOC_REQUEST: accepted ONLY on Window::DecoderBroker, refused on Window::Helper.
+    let doc_path = Path::new(r"D:\Notes\设计记录.md");
+    let save_msg = save_doc_request(4321, 0x0022_0400, 0x1a4, 1_700_000_000_000_000_000, 512, false, 0x200, 4096, doc_path);
+    assert!(matches!(
+        read(Window::DecoderBroker, SAVE_DOC_REQUEST, Some(&save_msg)),
+        Some(Request::SaveDoc(req))
+            if req.pid == 4321
+                && req.hwnd == 0x0022_0400
+                && req.anchor == 0x1a4
+                && req.expected_mtime_ns == 1_700_000_000_000_000_000
+                && req.expected_len == 512
+                && !req.force
+                && req.section == 0x200
+                && req.byte_len == 4096
+                && req.path == doc_path
+    ));
+    let force_save = save_doc_request(4321, 0x0022_0400, 0, 0, 0, true, 0x200, MAX_SAVE_DOC_BYTES, doc_path);
+    assert!(matches!(
+        read(Window::DecoderBroker, SAVE_DOC_REQUEST, Some(&force_save)),
+        Some(Request::SaveDoc(req)) if req.force && req.anchor == 0 && req.byte_len == MAX_SAVE_DOC_BYTES
+    ));
+    assert!(read(Window::Helper, SAVE_DOC_REQUEST, Some(&save_msg)).is_none());
+
+    let over_cap = format!(r"4321|1000|4|0|0|0|8|{}|D:\Notes\a.md", MAX_SAVE_DOC_BYTES + 1);
+    for bad in [
+        None,
+        Some(""),
+        Some(r"0|1000|4|0|0|0|8|16|D:\Notes\a.md"),
+        Some(r"4321|0|4|0|0|0|8|16|D:\Notes\a.md"),
+        Some(r"4321|1000|-4|0|0|0|8|16|D:\Notes\a.md"),
+        Some(r"4321|1000|6|0|0|0|8|16|D:\Notes\a.md"),
+        Some(r"4321|1000|4|0|0|2|8|16|D:\Notes\a.md"),
+        Some(r"4321|1000|4|0|0|0|0|16|D:\Notes\a.md"),
+        Some(r"4321|1000|4|0|0|0|-4|16|D:\Notes\a.md"),
+        Some(r"4321|1000|4|0|0|0|6|16|D:\Notes\a.md"),
+        Some(over_cap.as_str()),
+        Some(r"4321|1000|4|0|0|0|8|16|relative\a.md"),
+        Some(r"4321|1000|4|0|0|0|8|16|C:\"),
+        Some(r"4321|1000|4|0|0|0|8|16|\\.\pipe\qview"),
+        Some(r"4321|1000|4|0|0|0|8|16|\\?\C:\a.md"),
+        Some("4321|1000|4|0|0|0|8|16|C:\\a\0.md"),
+    ] {
+        assert!(
+            read(Window::DecoderBroker, SAVE_DOC_REQUEST, bad).is_none(),
+            "SAVE_DOC_REQUEST accepted {bad:?}"
+        );
+        if let Some(raw) = bad {
+            assert!(parse_save_doc_request(raw).is_none(), "parse_save_doc_request accepted {raw:?}");
+        }
+    }
+
+    // 2. OCR_IMAGE_REQUEST: 5-field `pid|hwnd|anchor|rot|path`, accepted ONLY on Window::DecoderBroker.
+    let img_path = Path::new(r"D:\Screenshots\截图 2026.png");
+    let ocr_msg = ocr_image_request(5678, 0x0033_0100, 0x1c0, 1, img_path);
+    assert!(matches!(
+        read(Window::DecoderBroker, OCR_IMAGE_REQUEST, Some(&ocr_msg)),
+        Some(Request::OcrImage(req))
+            if req.pid == 5678
+                && req.hwnd == 0x0033_0100
+                && req.anchor == 0x1c0
+                && req.rotate_steps == 1
+                && req.path == img_path
+    ));
+    let ocr_no_anchor = ocr_image_request(5678, 0x0033_0100, 0, 7, img_path);
+    assert!(matches!(
+        read(Window::DecoderBroker, OCR_IMAGE_REQUEST, Some(&ocr_no_anchor)),
+        Some(Request::OcrImage(req)) if req.anchor == 0 && req.rotate_steps == 3
+    ));
+    assert!(read(Window::Helper, OCR_IMAGE_REQUEST, Some(&ocr_msg)).is_none());
+
+    for bad in [
+        None,
+        Some(""),
+        Some(r"5678|1000|4|D:\Pics\a.png"),
+        Some(r"0|1000|4|0|D:\Pics\a.png"),
+        Some(r"5678|0|4|0|D:\Pics\a.png"),
+        Some(r"5678|1000|-1|0|D:\Pics\a.png"),
+        Some(r"5678|1000|-4|0|D:\Pics\a.png"),
+        Some(r"5678|1000|6|0|D:\Pics\a.png"),
+        Some(r"5678|1000|4|4|D:\Pics\a.png"),
+        Some(r"5678|1000|4|-1|D:\Pics\a.png"),
+        Some(r"5678|1000|4|cw|D:\Pics\a.png"),
+        Some(r"5678|1000|4|0|relative.png"),
+        Some(r"5678|1000|4|0|C:\"),
+        Some(r"5678|1000|4|0|\\.\pipe\ocr"),
+        Some(r"5678|1000|4|0|\\?\D:\Pics\a.png"),
+        Some("5678|1000|4|0|D:\\Pics\\a\0.png"),
+    ] {
+        assert!(
+            read(Window::DecoderBroker, OCR_IMAGE_REQUEST, bad).is_none(),
+            "OCR_IMAGE_REQUEST accepted {bad:?}"
+        );
+        if let Some(raw) = bad {
+            assert!(parse_ocr_image_request(raw).is_none(), "parse_ocr_image_request accepted {raw:?}");
+        }
+    }
+
+    // 3. OCR_IMAGE_READY round-trip preserves `|` delimiters, multiline text, and CJK characters.
+    let cjk_with_pipes = "第一行：状态 | 正常\n第二行：A | B | C\n合计：100%";
+    let ok_payload = ocr_image_ready(true, img_path, cjk_with_pipes);
+    assert_eq!(
+        parse_ocr_image_ready(&ok_payload),
+        Some(OcrImageReady {
+            ok: true,
+            path: img_path.to_path_buf(),
+            text: cjk_with_pipes.to_string(),
+        })
+    );
+    let err_payload = ocr_image_ready(false, img_path, "OCR 失败 | 缺少语言包");
+    assert_eq!(
+        parse_ocr_image_ready(&err_payload),
+        Some(OcrImageReady {
+            ok: false,
+            path: img_path.to_path_buf(),
+            text: "OCR 失败 | 缺少语言包".to_string(),
+        })
+    );
+    for bad_ready in [
+        r"2|D:\Pics\a.png|text",
+        r"ok|D:\Pics\a.png|text",
+        r"1|relative.png|text",
+        r"1|\\.\pipe\ocr|text",
+    ] {
+        assert!(parse_ocr_image_ready(bad_ready).is_none(), "parse_ocr_image_ready accepted {bad_ready:?}");
+    }
+
+    // 4. TrayCommand::PreviewClipboard dispatches Action::PreviewClipboard.
+    let mut helper = Helper::new();
+    assert_eq!(
+        helper.handle(Event::Tray(TrayCommand::PreviewClipboard)),
+        vec![Action::PreviewClipboard]
+    );
+}

@@ -56,6 +56,15 @@ pub enum HitZone {
     SearchClose,
     ExifClose,
     HelpClose,
+    EditToggle,
+    SaveBtn,
+    DoneEditBtn,
+    OcrBtn,
+    OcrCopyAll,
+    OcrClose,
+    PromptPrimary,
+    PromptSecondary,
+    PromptCancel,
 }
 
 /// Action returned by `ChromeState` mouse interactions for `viewer.rs` to execute.
@@ -85,12 +94,22 @@ pub enum ChromeAction {
     ToggleExifInfo,
     ToggleHelpOverlay,
     CopySelection,
+    CopyMarkdownTable,
     CopyImage,
+    CopyPdfPageImage,
     CopyFilePath,
     OpenSearch,
     ToggleWrap,
     ToggleHtmlMode,
     ToggleHexMode,
+    ToggleEdit,
+    SaveDoc,
+    DoneEdit,
+    RunOcr,
+    CopyOcrText,
+    PromptPrimary,
+    PromptSecondary,
+    PromptCancel,
     None,
 }
 
@@ -138,8 +157,24 @@ pub struct ChromeContext<'a> {
     pub image_checker: bool,
     pub default_app: Option<&'a str>,
     pub now_ticks: u32,
+    pub supports_edit: bool,
+    pub edit_mode: bool,
+    pub edit_dirty: bool,
+    pub can_ocr: bool,
+    pub ocr_running: bool,
+    pub is_grid_selection: bool,
+    pub inline_edit_frame: Option<Rect>,
 }
 
+struct PromptState {
+    title: String,
+    subtitle: String,
+    primary: &'static str,
+    secondary: &'static str,
+    cancel: &'static str,
+}
+
+#[derive(Clone)]
 struct BrickSpec {
     id: String,
     icon: UiIcon,
@@ -168,6 +203,7 @@ pub struct ChromeState {
     hover_top: bool,
     hover_bottom: bool,
     img_auto_hide: bool,
+    ocr_running_cached: bool,
     scale: f32,
     client_w: i32,
     client_h: i32,
@@ -181,6 +217,7 @@ pub struct ChromeState {
     topbar_rect: Rect,
     rail_rect: Option<Rect>,
     dock_rect: Option<Rect>,
+    bottom_dock_rect: Option<Rect>,
     toc_rect: Rect,
     toc_resizer_rect: Rect,
     scrollbar_track: Rect,
@@ -201,8 +238,22 @@ pub struct ChromeState {
     exif_card_rect: Option<Rect>,
     exif_close_rect: Rect,
     help_open: bool,
+    help_scroll: i32,
+    help_max_scroll: i32,
     help_card_rect: Option<Rect>,
     help_close_rect: Rect,
+    ocr_open: bool,
+    ocr_text: String,
+    ocr_scroll: i32,
+    ocr_max_scroll: i32,
+    ocr_wrap_cache: Option<(String, i32, i32, Vec<String>)>,
+    ocr_wrap_capped: bool,
+    ocr_card_rect: Option<Rect>,
+    ocr_copy_rect: Rect,
+    ocr_close_rect: Rect,
+    prompt: Option<PromptState>,
+    prompt_card_rect: Option<Rect>,
+    prompt_btn_rects: [Rect; 3],
     buttons: Vec<(Rect, HitZone, String, String)>,
     breadcrumb_hits: Vec<(Rect, usize)>,
     more_items: Vec<(Rect, ChromeAction)>,
@@ -234,6 +285,7 @@ impl ChromeState {
             hover_top: false,
             hover_bottom: false,
             img_auto_hide: false,
+            ocr_running_cached: false,
             scale: 1.0,
             client_w: 0,
             client_h: 0,
@@ -246,6 +298,7 @@ impl ChromeState {
             topbar_rect: Rect::default(),
             rail_rect: None,
             dock_rect: None,
+            bottom_dock_rect: None,
             toc_rect: Rect::default(),
             toc_resizer_rect: Rect::default(),
             scrollbar_track: Rect::default(),
@@ -266,8 +319,22 @@ impl ChromeState {
             exif_card_rect: None,
             exif_close_rect: Rect::default(),
             help_open: false,
+            help_scroll: 0,
+            help_max_scroll: 0,
             help_card_rect: None,
             help_close_rect: Rect::default(),
+            ocr_open: false,
+            ocr_text: String::new(),
+            ocr_scroll: 0,
+            ocr_max_scroll: 0,
+            ocr_wrap_cache: None,
+            ocr_wrap_capped: false,
+            ocr_card_rect: None,
+            ocr_copy_rect: Rect::default(),
+            ocr_close_rect: Rect::default(),
+            prompt: None,
+            prompt_card_rect: None,
+            prompt_btn_rects: [Rect::default(); 3],
             buttons: Vec::new(),
             breadcrumb_hits: Vec::new(),
             more_items: Vec::new(),
@@ -307,6 +374,7 @@ impl ChromeState {
 
     pub fn open_context_menu(&mut self, x: i32, y: i32) {
         self.more_open = false;
+        self.close_ocr();
         self.tooltip = None;
         self.tooltip_ready = false;
         self.pressed_hit = None;
@@ -344,9 +412,8 @@ impl ChromeState {
         self.context_menu_pos = None;
         self.context_menu_rect = None;
         self.context_menu_items.clear();
-        self.help_open = false;
-        self.help_card_rect = None;
-        self.help_close_rect = Rect::default();
+        self.close_help();
+        self.close_ocr();
         self.tooltip = None;
         self.tooltip_ready = false;
         self.pressed_hit = None;
@@ -378,12 +445,13 @@ impl ChromeState {
             self.context_menu_pos = None;
             self.context_menu_rect = None;
             self.context_menu_items.clear();
-            self.exif_open = false;
-            self.exif_card_rect = None;
-            self.exif_close_rect = Rect::default();
+            self.close_exif();
+            self.close_ocr();
             self.tooltip = None;
             self.tooltip_ready = false;
             self.pressed_hit = None;
+            self.help_scroll = 0;
+            self.help_max_scroll = 0;
             self.help_open = true;
             true
         }
@@ -392,8 +460,91 @@ impl ChromeState {
     pub fn close_help(&mut self) -> bool {
         if self.help_open {
             self.help_open = false;
+            self.help_scroll = 0;
+            self.help_max_scroll = 0;
             self.help_card_rect = None;
             self.help_close_rect = Rect::default();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_ocr_open(&self) -> bool {
+        self.ocr_open
+    }
+
+    pub fn ocr_text(&self) -> &str {
+        &self.ocr_text
+    }
+
+    pub fn open_ocr(&mut self, text: String) {
+        self.more_open = false;
+        self.context_menu_pos = None;
+        self.context_menu_rect = None;
+        self.context_menu_items.clear();
+        self.close_exif();
+        self.close_help();
+        self.tooltip = None;
+        self.tooltip_ready = false;
+        self.pressed_hit = None;
+        self.ocr_text = text;
+        self.ocr_scroll = 0;
+        self.ocr_max_scroll = 0;
+        self.ocr_wrap_cache = None;
+        self.ocr_wrap_capped = false;
+        self.ocr_open = true;
+    }
+
+    pub fn close_ocr(&mut self) -> bool {
+        if self.ocr_open {
+            self.ocr_open = false;
+            self.ocr_scroll = 0;
+            self.ocr_max_scroll = 0;
+            self.ocr_wrap_cache = None;
+            self.ocr_wrap_capped = false;
+            self.ocr_card_rect = None;
+            self.ocr_copy_rect = Rect::default();
+            self.ocr_close_rect = Rect::default();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_prompt_open(&self) -> bool {
+        self.prompt.is_some()
+    }
+
+    pub fn open_prompt(
+        &mut self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        primary: &'static str,
+        secondary: &'static str,
+        cancel: &'static str,
+    ) {
+        self.more_open = false;
+        self.context_menu_pos = None;
+        self.close_exif();
+        self.close_help();
+        self.close_ocr();
+        self.tooltip = None;
+        self.tooltip_ready = false;
+        self.pressed_hit = None;
+        self.prompt = Some(PromptState {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            primary,
+            secondary,
+            cancel,
+        });
+    }
+
+    pub fn close_prompt(&mut self) -> bool {
+        if self.prompt.take().is_some() {
+            self.prompt_card_rect = None;
+            self.prompt_btn_rects = [Rect::default(); 3];
             true
         } else {
             false
@@ -433,6 +584,28 @@ impl ChromeState {
         false
     }
 
+    pub fn scroll_help_pixels(&mut self, dy: i32) -> bool {
+        if self.help_open && self.help_max_scroll > 0 && dy != 0 {
+            let next = (self.help_scroll + dy).clamp(0, self.help_max_scroll);
+            if next != self.help_scroll {
+                self.help_scroll = next;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn scroll_ocr_pixels(&mut self, dy: i32) -> bool {
+        if self.ocr_open && self.ocr_max_scroll > 0 && dy != 0 {
+            let next = (self.ocr_scroll + dy).clamp(0, self.ocr_max_scroll);
+            if next != self.ocr_scroll {
+                self.ocr_scroll = next;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn is_chrome_dragging(&self) -> bool {
         self.toc_resizing || self.scroll_dragging || self.hscroll_dragging
     }
@@ -447,7 +620,9 @@ impl ChromeState {
             && !self.more_open
             && self.context_menu_pos.is_none()
             && !self.exif_open
+            && !self.ocr_open
             && !self.help_open
+            && self.prompt.is_none()
     }
 
     pub fn show_tooltip(&mut self) -> bool {
@@ -455,7 +630,9 @@ impl ChromeState {
             && !self.more_open
             && self.context_menu_pos.is_none()
             && !self.exif_open
+            && !self.ocr_open
             && !self.help_open
+            && self.prompt.is_none()
             && !self.is_chrome_dragging()
         {
             if !self.tooltip_ready {
@@ -500,8 +677,23 @@ impl ChromeState {
         self.exif_card_rect = None;
         self.exif_close_rect = Rect::default();
         self.help_open = false;
+        self.help_scroll = 0;
+        self.help_max_scroll = 0;
         self.help_card_rect = None;
         self.help_close_rect = Rect::default();
+        self.ocr_open = false;
+        self.ocr_running_cached = false;
+        self.ocr_text.clear();
+        self.ocr_scroll = 0;
+        self.ocr_max_scroll = 0;
+        self.ocr_wrap_cache = None;
+        self.ocr_wrap_capped = false;
+        self.ocr_card_rect = None;
+        self.ocr_copy_rect = Rect::default();
+        self.ocr_close_rect = Rect::default();
+        self.prompt = None;
+        self.prompt_card_rect = None;
+        self.prompt_btn_rects = [Rect::default(); 3];
         self.search_filter_rect = Rect::default();
         self.search_ime_anchor = None;
         self.hover_hit = None;
@@ -522,7 +714,7 @@ impl ChromeState {
             return false;
         }
         let near = client_y >= 0 && client_y < scale_px(54, self.scale);
-        let next = near || self.more_open;
+        let next = near || self.more_open || self.ocr_open || self.exif_open || self.ocr_running_cached;
         if next != self.hover_top {
             self.hover_top = next;
             return true;
@@ -602,6 +794,8 @@ impl ChromeState {
         self.topbar_rect = Rect::default();
         self.rail_rect = None;
         self.dock_rect = None;
+        self.bottom_dock_rect = None;
+        self.ocr_running_cached = ctx.ocr_running;
         self.toc_rect = Rect::default();
         self.toc_resizer_rect = Rect::default();
         self.scrollbar_track = Rect::default();
@@ -621,6 +815,11 @@ impl ChromeState {
         self.exif_close_rect = Rect::default();
         self.help_card_rect = None;
         self.help_close_rect = Rect::default();
+        self.ocr_card_rect = None;
+        self.ocr_copy_rect = Rect::default();
+        self.ocr_close_rect = Rect::default();
+        self.prompt_card_rect = None;
+        self.prompt_btn_rects = [Rect::default(); 3];
         self.settings_rect = None;
         self.more_popup_rect = None;
         self.context_menu_rect = None;
@@ -640,10 +839,18 @@ impl ChromeState {
         }
 
         let topbar_h = px(44);
-        let bar_visible = !self.img_auto_hide || self.hover_top || self.more_open;
-        let dock_visible = !self.img_auto_hide || self.hover_top || self.hover_bottom || self.more_open;
+        let bar_visible =
+            !self.img_auto_hide || self.hover_top || self.more_open || self.ocr_open || ctx.ocr_running || self.exif_open;
+        let dock_visible = !self.img_auto_hide
+            || self.hover_top
+            || self.hover_bottom
+            || self.more_open
+            || self.ocr_open
+            || ctx.ocr_running
+            || self.exif_open;
         let outer_bricks = collect_bricks(&ctx.ui_cfg.toolbar_outer, ctx, &ui);
         let overflow_bricks = collect_bricks(&ctx.ui_cfg.toolbar_overflow, ctx, &ui);
+        let mut dynamic_overflow: Vec<BrickSpec> = Vec::new();
         let show_labels = ctx.ui_cfg.show_labels && ctx.ui_cfg.toolbar_pos != ToolbarPos::LeftRail;
 
         // 1. Subtle 2px DOCX conversion progress bar or outline jump flash at top of doc_rect.
@@ -730,14 +937,59 @@ impl ChromeState {
         // 3. Subtle bottom-right clickable page pill (`第 X / Y 页` / inline page-jump) and zoom badge pill (`125%`).
         let hscroll_clear = if has_hscroll { px(12) } else { 0 };
         let bottom_base = doc_rect.bottom() - tab_strip_h - hscroll_clear;
-        let pill_bottom_y = if ctx.ui_cfg.settings_pos == SettingsPos::BottomRight {
+
+        // Pre-compute BottomCenter dock bounds so corner settings & bottom pills avoid collisions cleanly.
+        let bottom_dock_layout = if ctx.ui_cfg.toolbar_pos == ToolbarPos::BottomCenter
+            && dock_visible
+            && doc_rect.w > px(100)
+            && content_h > px(70)
+        {
+            let btn_h = px(34);
+            let gap = px(3);
+            let pad_x = px(8);
+            let sep_w = px(9);
+            let left_corner = if ctx.ui_cfg.settings_pos == SettingsPos::BottomLeft { px(56) } else { px(12) };
+            let right_corner = if ctx.ui_cfg.settings_pos == SettingsPos::BottomRight { px(56) } else { px(12) };
+            let span_left = (doc_rect.x + px(12)).max(left_corner);
+            let span_right = (doc_rect.right() - right_corner).min(ctx.client_w - right_corner);
+            let max_dock_w = (span_right - span_left).max(px(48));
+
+            let widths: Vec<i32> = outer_bricks.iter().map(|b| self.brick_width(b, show_labels, m)).collect();
+            let max_bricks_w = (max_dock_w - pad_x * 2 - sep_w - btn_h).max(0);
+            let mut fit_count = 0usize;
+            let mut used_w = 0i32;
+            for &bw in &widths {
+                let step = if fit_count == 0 { bw } else { gap + bw };
+                if used_w + step > max_bricks_w {
+                    break;
+                }
+                used_w += step;
+                fit_count += 1;
+            }
+            let dock_w = if fit_count > 0 {
+                (pad_x * 2 + used_w + sep_w + btn_h).min(max_dock_w)
+            } else {
+                (pad_x * 2 + btn_h).min(max_dock_w)
+            };
+            let dock_h = px(44);
+            let centered_x = span_left + ((span_right - span_left - dock_w) / 2).max(0);
+            let dock_x = centered_x.clamp(px(8), (ctx.client_w - dock_w - px(8)).max(px(8)));
+            let dock_y = (bottom_base - dock_h - px(14)).max(doc_rect.y + px(8));
+            let dock = Rect::new(dock_x, dock_y, dock_w, dock_h);
+            self.bottom_dock_rect = Some(dock);
+            Some((dock, widths, fit_count, used_w))
+        } else {
+            None
+        };
+
+        let mut pill_bottom_y = if ctx.ui_cfg.settings_pos == SettingsPos::BottomRight {
             bottom_base - px(52)
         } else {
             bottom_base - px(14)
         };
-        let mut next_pill_right = doc_rect.right() - px(16);
+        let pill_right_edge = doc_rect.right() - px(16);
 
-        if let Some((cur, total)) = ctx.page_info {
+        let page_pill_spec = ctx.page_info.and_then(|(cur, total)| {
             if total > 0 && doc_rect.w > px(120) && content_h > px(80) {
                 let jumping = ctx.page_jump_input.is_some();
                 let text = match ctx.page_jump_input {
@@ -752,36 +1004,13 @@ impl ChromeState {
                 let lh = m.line_height(&st);
                 let pill_w = tw + px(18);
                 let pill_h = (lh + px(8)).max(px(24));
-                let pill = Rect::new(next_pill_right - pill_w, pill_bottom_y - pill_h, pill_w, pill_h);
-                if pill.x >= doc_rect.x + px(8) && pill.y >= doc_rect.y + px(8) {
-                    let fill = if pressed {
-                        ui.surface_press
-                    } else if hovered && !jumping {
-                        ui.surface_hover
-                    } else {
-                        ui.popover_bg
-                    };
-                    let border = if jumping {
-                        mix(ui.accent, ui.border_strong, 0.45)
-                    } else {
-                        ui.border_strong
-                    };
-                    ui_icons::rounded_box(
-                        &mut frame,
-                        pill,
-                        (pill_h as f32 * 0.5).min(px(12) as f32),
-                        Some(fill),
-                        Some((border, 1.0, Dash::Solid)),
-                    );
-                    let ty = pill.y + (pill.h - lh) / 2;
-                    frame.text(Rect::new(pill.x, ty, pill.w, lh), text, TextStyle { align: Align::Center, ..st });
-                    self.page_pill_rect = pill;
-                    next_pill_right = pill.x - px(8);
-                }
+                Some((text, jumping, hovered, pressed, st, lh, pill_w, pill_h))
+            } else {
+                None
             }
-        }
+        });
 
-        if (ctx.zoom - 1.0).abs() > 0.01 && doc_rect.w > px(120) && content_h > px(80) {
+        let zoom_pill_spec = if (ctx.zoom - 1.0).abs() > 0.01 && doc_rect.w > px(120) && content_h > px(80) {
             let text = match ctx.actual_size_zoom {
                 Some(z1) if z1 > 0.01 => {
                     if (ctx.zoom - z1).abs() < 0.05 {
@@ -800,6 +1029,65 @@ impl ChromeState {
             let lh = m.line_height(&st);
             let pill_w = tw + px(16);
             let pill_h = (lh + px(8)).max(px(24));
+            Some((text, hovered, pressed, st, lh, pill_w, pill_h))
+        } else {
+            None
+        };
+
+        if let Some(dock) = self.bottom_dock_rect {
+            let mut pills_left = pill_right_edge;
+            let mut has_any_pill = false;
+            if let Some((_, _, _, _, _, _, pw, _)) = &page_pill_spec {
+                let px0 = pill_right_edge - *pw;
+                if px0 >= doc_rect.x + px(8) {
+                    pills_left = px0;
+                    has_any_pill = true;
+                }
+            }
+            if let Some((_, _, _, _, _, zw, _)) = &zoom_pill_spec {
+                let zr = if has_any_pill { pills_left - px(8) } else { pill_right_edge };
+                let zx0 = zr - *zw;
+                if zx0 >= doc_rect.x + px(8) {
+                    pills_left = zx0;
+                    has_any_pill = true;
+                }
+            }
+            if has_any_pill && pills_left < dock.right() + px(8) && pill_right_edge > dock.x - px(8) {
+                pill_bottom_y = pill_bottom_y.min(dock.y - px(8));
+            }
+        }
+
+        let mut next_pill_right = pill_right_edge;
+        if let Some((text, jumping, hovered, pressed, st, lh, pill_w, pill_h)) = page_pill_spec {
+            let pill = Rect::new(next_pill_right - pill_w, pill_bottom_y - pill_h, pill_w, pill_h);
+            if pill.x >= doc_rect.x + px(8) && pill.y >= doc_rect.y + px(8) {
+                let fill = if pressed {
+                    ui.surface_press
+                } else if hovered && !jumping {
+                    ui.surface_hover
+                } else {
+                    ui.popover_bg
+                };
+                let border = if jumping {
+                    mix(ui.accent, ui.border_strong, 0.45)
+                } else {
+                    ui.border_strong
+                };
+                ui_icons::rounded_box(
+                    &mut frame,
+                    pill,
+                    (pill_h as f32 * 0.5).min(px(12) as f32),
+                    Some(fill),
+                    Some((border, 1.0, Dash::Solid)),
+                );
+                let ty = pill.y + (pill.h - lh) / 2;
+                frame.text(Rect::new(pill.x, ty, pill.w, lh), text, TextStyle { align: Align::Center, ..st });
+                self.page_pill_rect = pill;
+                next_pill_right = pill.x - px(8);
+            }
+        }
+
+        if let Some((text, hovered, pressed, st, lh, pill_w, pill_h)) = zoom_pill_spec {
             let pill = Rect::new(next_pill_right - pill_w, pill_bottom_y - pill_h, pill_w, pill_h);
             if pill.x >= doc_rect.x + px(8) && pill.y >= doc_rect.y + px(8) {
                 let fill = if pressed {
@@ -850,20 +1138,31 @@ impl ChromeState {
             let btn_s = px(34);
             let bx = rail.x + (rail.w - btn_s) / 2;
             let mut by = rail.y + px(8);
-            let max_y = rail.bottom() - px(48);
-            for b in &outer_bricks {
-                if by + btn_s > max_y {
+            let bot_reserve = if ctx.ui_cfg.settings_pos == SettingsPos::BottomLeft {
+                px(48)
+            } else {
+                px(8)
+            };
+            let more_h = px(8) + btn_s;
+            let max_y = rail.bottom() - bot_reserve - more_h;
+            let mut rail_overflow_start = outer_bricks.len();
+            for (idx, b) in outer_bricks.iter().enumerate() {
+                if by + btn_s + px(4) > max_y {
+                    rail_overflow_start = idx;
                     break;
                 }
                 let r = Rect::new(bx, by, btn_s, btn_s);
                 self.draw_toolbar_button(&mut frame, r, b, false, &ui, m);
                 by += btn_s + px(4);
             }
-            // Thin horizontal separator + `···` overflow button.
-            if by + px(8) + btn_s <= rail.bottom() - px(8) {
-                frame.fill(Rect::new(rail.x + px(12), by + px(2), rail.w - px(24), 1), ui.border_strong);
-                by += px(8);
-                let mr = Rect::new(bx, by, btn_s, btn_s);
+            dynamic_overflow.extend(outer_bricks[rail_overflow_start..].iter().cloned());
+            // Thin horizontal separator + `···` overflow button (always strictly above SettingsBtn).
+            let more_top = if rail_overflow_start > 0 { by + px(8) } else { by };
+            if more_top + btn_s <= rail.bottom() - bot_reserve {
+                if rail_overflow_start > 0 {
+                    frame.fill(Rect::new(rail.x + px(12), by + px(2), rail.w - px(24), 1), ui.border_strong);
+                }
+                let mr = Rect::new(bx, more_top, btn_s, btn_s);
                 more_anchor = mr;
                 self.draw_more_button(&mut frame, mr, &ui);
             }
@@ -888,18 +1187,11 @@ impl ChromeState {
         }
 
         // 6. Floating BottomCenter dock (when `ToolbarPos::BottomCenter`).
-        if ctx.ui_cfg.toolbar_pos == ToolbarPos::BottomCenter && dock_visible && doc_rect.w > px(100) && content_h > px(70) {
+        if let Some((dock, widths, fit_count, used_w)) = bottom_dock_layout {
             let btn_h = px(34);
             let gap = px(3);
             let pad_x = px(8);
             let sep_w = px(9);
-            let widths: Vec<i32> = outer_bricks.iter().map(|b| self.brick_width(b, show_labels, m)).collect();
-            let bricks_total: i32 = widths.iter().sum::<i32>() + gap * widths.len().saturating_sub(1) as i32;
-            let dock_w = (pad_x * 2 + bricks_total + sep_w + btn_h).min((doc_rect.w - px(24)).max(btn_h + pad_x * 2));
-            let dock_h = px(44);
-            let dock_x = (doc_rect.x + (doc_rect.w - dock_w) / 2).max(doc_rect.x + px(8));
-            let dock_y = (bottom_base - dock_h - px(14)).max(doc_rect.y + px(8));
-            let dock = Rect::new(dock_x, dock_y, dock_w, dock_h);
             self.dock_rect = Some(dock);
 
             // Soft shadow + popover capsule.
@@ -915,20 +1207,24 @@ impl ChromeState {
 
             let mut bx = dock.x + pad_x;
             let by = dock.y + (dock.h - btn_h) / 2;
-            let limit_x = dock.right() - pad_x - btn_h - sep_w;
-            for (b, bw) in outer_bricks.iter().zip(widths.iter()) {
-                if bx + *bw > limit_x + 2 {
-                    break;
-                }
+            for (b, bw) in outer_bricks.iter().zip(widths.iter()).take(fit_count) {
                 let r = Rect::new(bx, by, *bw, btn_h);
                 self.draw_toolbar_button(&mut frame, r, b, show_labels, &ui, m);
                 bx += *bw + gap;
             }
-            let sep_x = bx + px(3);
-            frame.fill(Rect::new(sep_x, dock.y + px(13), 1, px(18)), ui.border_strong);
-            let mr = Rect::new(sep_x + px(5), by, btn_h, btn_h);
-            more_anchor = mr;
-            self.draw_more_button(&mut frame, mr, &ui);
+            dynamic_overflow.extend(outer_bricks[fit_count..].iter().cloned());
+            if fit_count > 0 {
+                let last_right = dock.x + pad_x + used_w;
+                let sep_x = last_right + px(4);
+                frame.fill(Rect::new(sep_x, dock.y + px(13), 1, px(18)), ui.border_strong);
+                let mr = Rect::new(last_right + sep_w, by, btn_h, btn_h);
+                more_anchor = mr;
+                self.draw_more_button(&mut frame, mr, &ui);
+            } else {
+                let mr = Rect::new(dock.x + (dock.w - btn_h) / 2, by, btn_h, btn_h);
+                more_anchor = mr;
+                self.draw_more_button(&mut frame, mr, &ui);
+            }
         }
 
         // 7. 44px Custom Topbar (always visible unless `img_auto_hide_bar` hides it).
@@ -966,6 +1262,19 @@ impl ChromeState {
                 right_cursor = sr.x - px(8);
             }
 
+            // Contextual right-side action cluster (Edit / Save + Done for editable docs, or OCR for images)
+            // placed neatly to the left of the Settings gear without crowding the left tool group.
+            let mut right_cluster_drawn = false;
+            let show_edit = ctx.supports_edit
+                && (ctx.client_w >= px(420) || ((ctx.edit_mode || ctx.edit_dirty) && ctx.client_w >= px(360)));
+            if show_edit {
+                right_cursor = self.draw_topbar_edit_cluster(&mut frame, right_cursor, topbar_h, ctx, &ui, m);
+                right_cluster_drawn = true;
+            } else if ctx.can_ocr && ctx.client_w >= px(420) {
+                right_cursor = self.draw_topbar_ocr_button(&mut frame, right_cursor, topbar_h, ctx, &ui, m);
+                right_cluster_drawn = true;
+            }
+
             let btn_h = px(34);
             let btn_y = (topbar_h - btn_h) / 2;
             let gap = px(3);
@@ -976,7 +1285,10 @@ impl ChromeState {
             // so Back navigation stays in one predictable OS-native corner across all toolbar docks.
             let mut left_cursor = px(8);
             if in_subview {
-                if let Some(back_right) = self.draw_topbar_back_button(&mut frame, left_cursor, right_cursor - px(48), topbar_h, &ui, m) {
+                let compact_back = ctx.ui_cfg.toolbar_pos == ToolbarPos::TopLeft && ctx.client_w < px(480);
+                if let Some(back_right) =
+                    self.draw_topbar_back_button(&mut frame, left_cursor, right_cursor - px(48), topbar_h, compact_back, &ui, m)
+                {
                     left_cursor = back_right + px(8);
                     if ctx.ui_cfg.toolbar_pos == ToolbarPos::TopLeft {
                         frame.fill(Rect::new(left_cursor, (topbar_h - px(16)) / 2, 1, px(16)), ui.border_strong);
@@ -995,16 +1307,19 @@ impl ChromeState {
                     } else {
                         px(140)
                     };
-                    let max_tb_x = (right_cursor - title_reserve).max(x + btn_h + px(16));
-                    for b in &outer_bricks {
+                    let max_tb_x = right_cursor - title_reserve;
+                    let mut tl_overflow_start = outer_bricks.len();
+                    for (idx, b) in outer_bricks.iter().enumerate() {
                         let bw = self.brick_width(b, show_labels, m);
                         if x + bw + px(42) > max_tb_x {
+                            tl_overflow_start = idx;
                             break;
                         }
                         let r = Rect::new(x, btn_y, bw, btn_h);
                         self.draw_toolbar_button(&mut frame, r, b, show_labels, &ui, m);
                         x += bw + gap;
                     }
+                    dynamic_overflow.extend(outer_bricks[tl_overflow_start..].iter().cloned());
                     // Unified tool cluster: `···` sits directly after the outer buttons, followed by
                     // one crisp divider before the sibling nav + file icon/title zone.
                     let mr = Rect::new(x, btn_y, btn_h, btn_h);
@@ -1029,12 +1344,21 @@ impl ChromeState {
                         frame.fill(Rect::new(sep_x, (topbar_h - px(16)) / 2, 1, px(16)), ui.border_strong);
                         title_left = sep_x + px(9);
                     }
-                    // Unified right-aligned tool cluster before `right_cursor` (and clear of TopRight gear).
-                    let mr = Rect::new(right_cursor - btn_h, btn_y, btn_h, btn_h);
+                    // Unified right-aligned tool cluster before `right_cursor` (with a subtle divider
+                    // separating `···` from the contextual Edit/OCR cluster when present).
+                    let cluster_right = if right_cluster_drawn {
+                        let sep_x = right_cursor;
+                        frame.fill(Rect::new(sep_x, (topbar_h - px(16)) / 2, 1, px(16)), ui.border);
+                        sep_x - px(7)
+                    } else {
+                        right_cursor
+                    };
+                    let mr = Rect::new(cluster_right - btn_h, btn_y, btn_h, btn_h);
                     more_anchor = mr;
                     self.draw_more_button(&mut frame, mr, &ui);
                     let mut rx = mr.x - gap;
                     let min_title_room = title_left + if in_subview { px(180) } else { px(170) };
+                    let mut drawn_from_right = 0usize;
                     for b in outer_bricks.iter().rev() {
                         let bw = self.brick_width(b, show_labels, m);
                         if rx - bw < min_title_room {
@@ -1043,7 +1367,13 @@ impl ChromeState {
                         let r = Rect::new(rx - bw, btn_y, bw, btn_h);
                         self.draw_toolbar_button(&mut frame, r, b, show_labels, &ui, m);
                         rx = r.x - gap;
+                        drawn_from_right += 1;
                     }
+                    dynamic_overflow.extend(
+                        outer_bricks[..outer_bricks.len() - drawn_from_right]
+                            .iter()
+                            .cloned(),
+                    );
                     let title_right = (rx - px(8)).min(mr.x - px(8));
                     self.draw_topbar_title(&mut frame, title_left, title_right, topbar_h, ctx, &ui, m);
                 }
@@ -1086,9 +1416,27 @@ impl ChromeState {
             SettingsPos::TopRight => {}
         }
 
+        // 8b. Subtle themed rounded highlight frame around an active inline RichEdit block.
+        if let Some(er) = ctx.inline_edit_frame {
+            let outer = Rect::new(er.x - px(1), er.y - px(1), er.w + px(2), er.h + px(2));
+            ui_icons::rounded_box(
+                &mut frame,
+                outer,
+                px(7) as f32,
+                None,
+                Some((ui.accent, (1.5 * self.scale).max(1.25), Dash::Solid)),
+            );
+        }
+
         // 9. `···` Overflow Popup Menu (drawn above everything except context menu/tooltip/toast).
         if self.more_open && more_anchor.w > 0 {
-            self.draw_more_popup(&mut frame, more_anchor, &overflow_bricks, is_image, ctx, &ui, m);
+            let mut all_overflow = dynamic_overflow;
+            for b in overflow_bricks {
+                if !all_overflow.iter().any(|x| x.id == b.id) {
+                    all_overflow.push(b);
+                }
+            }
+            self.draw_more_popup(&mut frame, more_anchor, &all_overflow, is_image, ctx, &ui, m);
         }
 
         // 9b. Themed Right-Click Context Menu.
@@ -1101,6 +1449,11 @@ impl ChromeState {
             self.draw_exif_card(&mut frame, doc_rect, top_y_below_bar, &ui, m);
         }
 
+        // 9d. On-demand Offline OCR Result Popover Card.
+        if self.ocr_open {
+            self.draw_ocr_card(&mut frame, doc_rect, top_y_below_bar, &ui, m);
+        }
+
         // 10. Top-center Toast pill.
         if let Some(msg) = &self.toast {
             self.draw_toast(&mut frame, msg, doc_rect, top_y_below_bar, &ui, m);
@@ -1111,7 +1464,9 @@ impl ChromeState {
             && !self.more_open
             && self.context_menu_pos.is_none()
             && !self.exif_open
+            && !self.ocr_open
             && !self.help_open
+            && self.prompt.is_none()
             && !self.is_chrome_dragging()
         {
             if let Some((title, key, anchor)) = &self.tooltip {
@@ -1122,6 +1477,11 @@ impl ChromeState {
         // 11b. Centered Shortcut Cheat-Sheet Modal Overlay (? / F1).
         if self.help_open {
             self.draw_help_overlay(&mut frame, ctx, &ui, m);
+        }
+
+        // 11c. Highest-priority Unsaved Changes / Save Conflict Modal Overlay.
+        if self.prompt.is_some() {
+            self.draw_prompt_modal(&mut frame, ctx, &ui, m);
         }
 
         // 12. Subtle 1px outer frame edge when not maximized so light windows pop cleanly.
@@ -1141,7 +1501,9 @@ impl ChromeState {
         if self.more_open
             || self.context_menu_pos.is_some()
             || self.exif_open
+            || self.ocr_open
             || self.help_open
+            || self.prompt.is_some()
             || !contains(self.topbar_rect, x, y)
         {
             return false;
@@ -1164,7 +1526,13 @@ impl ChromeState {
     /// True if client point `(x, y)` lies over any chrome surface or interactive widget
     /// (preventing clicks from passing through to the underlying document).
     pub fn hit_chrome(&self, x: i32, y: i32) -> bool {
-        if self.more_open || self.context_menu_pos.is_some() || self.exif_open || self.help_open {
+        if self.more_open
+            || self.context_menu_pos.is_some()
+            || self.exif_open
+            || self.ocr_open
+            || self.help_open
+            || self.prompt.is_some()
+        {
             return true;
         }
         if self.search_rect.is_some_and(|r| contains(r, x, y)) {
@@ -1203,8 +1571,20 @@ impl ChromeState {
     /// Returns the cursor override for chrome regions, or `None` when the pointer is over
     /// the document viewport so `Preview::pointer` decides.
     pub fn cursor_at(&self, x: i32, y: i32) -> Option<CursorKind> {
+        if self.prompt.is_some() {
+            if self.prompt_btn_rects.iter().any(|r| contains(*r, x, y)) {
+                return Some(CursorKind::Pointer);
+            }
+            return Some(CursorKind::Default);
+        }
         if self.help_open {
             if contains(self.help_close_rect, x, y) {
+                return Some(CursorKind::Pointer);
+            }
+            return Some(CursorKind::Default);
+        }
+        if self.ocr_open {
+            if contains(self.ocr_copy_rect, x, y) || contains(self.ocr_close_rect, x, y) {
                 return Some(CursorKind::Pointer);
             }
             return Some(CursorKind::Default);
@@ -1267,14 +1647,15 @@ impl ChromeState {
         let mut start_tip = false;
 
         if self.img_auto_hide {
+            let keep_bar = self.more_open || self.ocr_open || self.exif_open || self.ocr_running_cached;
             let near_top = y >= 0 && y < scale_px(54, self.scale);
-            let next_top = near_top || self.more_open;
+            let next_top = near_top || keep_bar;
             if next_top != self.hover_top {
                 self.hover_top = next_top;
                 repaint = true;
             }
             let near_bot = y >= (self.client_h - scale_px(76, self.scale)) && y <= self.client_h;
-            let next_bot = near_bot || self.more_open;
+            let next_bot = near_bot || keep_bar;
             if next_bot != self.hover_bottom {
                 self.hover_bottom = next_bot;
                 repaint = true;
@@ -1294,7 +1675,9 @@ impl ChromeState {
                 && !self.more_open
                 && self.context_menu_pos.is_none()
                 && !self.exif_open
-                && !self.help_open;
+                && !self.ocr_open
+                && !self.help_open
+                && self.prompt.is_none();
             repaint = true;
         }
 
@@ -1314,7 +1697,7 @@ impl ChromeState {
             self.tooltip_ready = false;
             repaint = true;
         }
-        if self.img_auto_hide && !self.more_open {
+        if self.img_auto_hide && !self.more_open && !self.ocr_open && !self.exif_open && !self.ocr_running_cached {
             if self.hover_top || self.hover_bottom {
                 self.hover_top = false;
                 self.hover_bottom = false;
@@ -1331,7 +1714,25 @@ impl ChromeState {
         self.tooltip = None;
         self.pressed_hit = None;
 
-        // 0. Shortcut cheat-sheet modal takes top priority while open.
+        // 0. Highest priority: unsaved changes / save conflict confirmation modal.
+        // Never dismisses silently on outside clicks to protect unsaved edits.
+        if self.prompt.is_some() {
+            if contains(self.prompt_btn_rects[0], x, y) {
+                self.pressed_hit = Some(HitZone::PromptPrimary);
+                return ChromeAction::PromptPrimary;
+            }
+            if contains(self.prompt_btn_rects[1], x, y) {
+                self.pressed_hit = Some(HitZone::PromptSecondary);
+                return ChromeAction::PromptSecondary;
+            }
+            if contains(self.prompt_btn_rects[2], x, y) {
+                self.pressed_hit = Some(HitZone::PromptCancel);
+                return ChromeAction::PromptCancel;
+            }
+            return ChromeAction::None;
+        }
+
+        // 0b. Shortcut cheat-sheet modal takes top priority while open.
         if self.help_open {
             if contains(self.help_close_rect, x, y) {
                 self.close_help();
@@ -1341,6 +1742,23 @@ impl ChromeState {
                 return ChromeAction::None;
             }
             self.close_help();
+            return ChromeAction::None;
+        }
+
+        // 0c. OCR result popover card.
+        if self.ocr_open {
+            if contains(self.ocr_copy_rect, x, y) {
+                self.pressed_hit = Some(HitZone::OcrCopyAll);
+                return ChromeAction::CopyOcrText;
+            }
+            if contains(self.ocr_close_rect, x, y) {
+                self.close_ocr();
+                return ChromeAction::None;
+            }
+            if self.ocr_card_rect.is_some_and(|r| contains(r, x, y)) {
+                return ChromeAction::None;
+            }
+            self.close_ocr();
             return ChromeAction::None;
         }
 
@@ -1443,6 +1861,10 @@ impl ChromeState {
                         ChromeAction::ToggleMoreMenu
                     }
                     HitZone::SettingsBtn => ChromeAction::OpenSettings,
+                    HitZone::EditToggle => ChromeAction::ToggleEdit,
+                    HitZone::SaveBtn => ChromeAction::SaveDoc,
+                    HitZone::DoneEditBtn => ChromeAction::DoneEdit,
+                    HitZone::OcrBtn => ChromeAction::RunOcr,
                     _ => ChromeAction::None,
                 };
             }
@@ -1566,9 +1988,30 @@ impl ChromeState {
     }
 
     fn hit_test_hover(&self, x: i32, y: i32) -> (Option<HitZone>, Option<(String, String, Rect)>, CursorKind) {
+        if self.prompt.is_some() {
+            if contains(self.prompt_btn_rects[0], x, y) {
+                return (Some(HitZone::PromptPrimary), None, CursorKind::Pointer);
+            }
+            if contains(self.prompt_btn_rects[1], x, y) {
+                return (Some(HitZone::PromptSecondary), None, CursorKind::Pointer);
+            }
+            if contains(self.prompt_btn_rects[2], x, y) {
+                return (Some(HitZone::PromptCancel), None, CursorKind::Pointer);
+            }
+            return (None, None, CursorKind::Default);
+        }
         if self.help_open {
             if contains(self.help_close_rect, x, y) {
                 return (Some(HitZone::HelpClose), None, CursorKind::Pointer);
+            }
+            return (None, None, CursorKind::Default);
+        }
+        if self.ocr_open {
+            if contains(self.ocr_copy_rect, x, y) {
+                return (Some(HitZone::OcrCopyAll), None, CursorKind::Pointer);
+            }
+            if contains(self.ocr_close_rect, x, y) {
+                return (Some(HitZone::OcrClose), None, CursorKind::Pointer);
             }
             return (None, None, CursorKind::Default);
         }
@@ -1841,6 +2284,7 @@ impl ChromeState {
         left_x: i32,
         right_limit: i32,
         topbar_h: i32,
+        force_compact: bool,
         ui: &UiColors,
         m: &dyn Measure,
     ) -> Option<i32> {
@@ -1856,7 +2300,7 @@ impl ChromeState {
         let label_st = TextStyle::sized(px(12)).colored(ui.text);
         let label_w = m.text_width(label, &label_st);
         let full_w = px(8) + icon_s + px(4) + label_w + px(10);
-        let (btn_w, show_label) = if avail >= full_w {
+        let (btn_w, show_label) = if !force_compact && avail >= full_w {
             (full_w, true)
         } else {
             (btn_h.min(avail), false)
@@ -1968,7 +2412,13 @@ impl ChromeState {
         let icon_r = Rect::new(cur_x, (topbar_h - icon_s) / 2, icon_s, icon_s);
         file_icons::draw_entry(frame, icon_r, icon_name, icon_dir, ui.dark);
 
-        let text_x = icon_r.right() + px(8);
+        let mut text_x = icon_r.right() + px(8);
+        if ctx.edit_dirty && right_x - text_x > px(40) {
+            let dot = px(6).max(5);
+            let dr = Rect::new(text_x, (topbar_h - dot) / 2, dot, dot);
+            ui_icons::rounded_box(frame, dr, dot as f32 * 0.5, Some(ui.accent), None);
+            text_x = dr.right() + px(6);
+        }
         let text_avail = (right_x - text_x).max(0);
         if text_avail <= 0 {
             return;
@@ -2628,6 +3078,16 @@ impl ChromeState {
                 enabled: true,
                 action: ChromeAction::CopySelection,
             });
+            if ctx.is_grid_selection {
+                rows.push(CtxRow::Item {
+                    icon: CtxIcon::Ui(UiIcon::Copy),
+                    title: "复制为 Markdown 表格",
+                    key: "",
+                    active: false,
+                    enabled: true,
+                    action: ChromeAction::CopyMarkdownTable,
+                });
+            }
         } else if is_image {
             rows.push(CtxRow::Item {
                 icon: CtxIcon::Ui(UiIcon::Copy),
@@ -2637,6 +3097,16 @@ impl ChromeState {
                 enabled: true,
                 action: ChromeAction::CopyImage,
             });
+            if ctx.can_ocr {
+                rows.push(CtxRow::Item {
+                    icon: CtxIcon::Ui(UiIcon::Ocr),
+                    title: if ctx.ocr_running { "正在识别文字..." } else { "识别图中文字 (OCR)" },
+                    key: "O",
+                    active: self.ocr_open || ctx.ocr_running,
+                    enabled: !ctx.ocr_running,
+                    action: ChromeAction::RunOcr,
+                });
+            }
             rows.push(CtxRow::Item {
                 icon: CtxIcon::Ui(UiIcon::Rotate),
                 title: "向右旋转 90°",
@@ -2671,7 +3141,35 @@ impl ChromeState {
                 action: ChromeAction::CopyImage,
             });
         }
-        if ctx.doc_kind == "pdf" {
+        if ctx.supports_edit {
+            rows.push(CtxRow::Item {
+                icon: CtxIcon::Ui(UiIcon::Edit),
+                title: if ctx.edit_mode { "退出编辑模式" } else { "编辑此文档" },
+                key: "Ctrl+E",
+                active: ctx.edit_mode,
+                enabled: true,
+                action: ChromeAction::ToggleEdit,
+            });
+            if ctx.edit_dirty {
+                rows.push(CtxRow::Item {
+                    icon: CtxIcon::Ui(UiIcon::Save),
+                    title: "保存更改",
+                    key: "Ctrl+S",
+                    active: false,
+                    enabled: true,
+                    action: ChromeAction::SaveDoc,
+                });
+            }
+        }
+        if ctx.doc_kind == "pdf" || ctx.docx_exact_mode == Some(true) {
+            rows.push(CtxRow::Item {
+                icon: CtxIcon::Ui(UiIcon::Copy),
+                title: "复制当前页为图片",
+                key: "Ctrl+Shift+C",
+                active: false,
+                enabled: true,
+                action: ChromeAction::CopyPdfPageImage,
+            });
             rows.push(CtxRow::Item {
                 icon: CtxIcon::Ui(UiIcon::Rotate),
                 title: "向右旋转 90°",
@@ -2894,6 +3392,15 @@ impl ChromeState {
             if !rows.is_empty() {
                 rows.push(MenuRow::Sep);
             }
+            if ctx.can_ocr {
+                rows.push(MenuRow::Item {
+                    icon: MenuIcon::Ui(UiIcon::Ocr),
+                    title: "识别图中文字 (OCR)".into(),
+                    key: "O".into(),
+                    active: self.ocr_open || ctx.ocr_running,
+                    action: ChromeAction::RunOcr,
+                });
+            }
             rows.push(MenuRow::Item {
                 icon: MenuIcon::Ui(UiIcon::Rotate),
                 title: "向右旋转 90°".into(),
@@ -2908,10 +3415,17 @@ impl ChromeState {
                 active: ctx.image_checker,
                 action: ChromeAction::Brick("img_checker".into()),
             });
-        } else if ctx.doc_kind == "pdf" {
+        } else if ctx.doc_kind == "pdf" || ctx.docx_exact_mode == Some(true) {
             if !rows.is_empty() {
                 rows.push(MenuRow::Sep);
             }
+            rows.push(MenuRow::Item {
+                icon: MenuIcon::Ui(UiIcon::Copy),
+                title: "复制当前页为图片".into(),
+                key: "Ctrl+Shift+C".into(),
+                active: false,
+                action: ChromeAction::CopyPdfPageImage,
+            });
             rows.push(MenuRow::Item {
                 icon: MenuIcon::Ui(UiIcon::Rotate),
                 title: "向右旋转 90°".into(),
@@ -2919,6 +3433,35 @@ impl ChromeState {
                 active: false,
                 action: ChromeAction::Brick("img_rotate".into()),
             });
+        }
+        if ctx.supports_edit {
+            if !rows.is_empty() {
+                rows.push(MenuRow::Sep);
+            }
+            if ctx.edit_mode || ctx.edit_dirty {
+                rows.push(MenuRow::Item {
+                    icon: MenuIcon::Ui(UiIcon::Save),
+                    title: "保存修改".into(),
+                    key: "Ctrl+S".into(),
+                    active: ctx.edit_dirty,
+                    action: ChromeAction::SaveDoc,
+                });
+                rows.push(MenuRow::Item {
+                    icon: MenuIcon::Ui(UiIcon::Check),
+                    title: "完成编辑".into(),
+                    key: "Esc".into(),
+                    active: false,
+                    action: ChromeAction::DoneEdit,
+                });
+            } else {
+                rows.push(MenuRow::Item {
+                    icon: MenuIcon::Ui(UiIcon::Edit),
+                    title: "编辑模式".into(),
+                    key: "Ctrl+E".into(),
+                    active: false,
+                    action: ChromeAction::ToggleEdit,
+                });
+            }
         }
         if !rows.is_empty() {
             rows.push(MenuRow::Sep);
@@ -3163,6 +3706,56 @@ impl ChromeState {
             bitmap: scrim,
         });
 
+        // Two balanced shortcut columns (computed before card_h so single-column & short windows size accurately).
+        const LEFT_GROUPS: &[(&str, &[(&str, &str)])] = &[
+            (
+                "通用与导航",
+                &[
+                    ("Space", "开关预览 / 暂停媒体"),
+                    ("Ctrl+Alt+Space", "全局预览剪贴板"),
+                    ("Esc", "关闭浮层或窗口"),
+                    ("Alt+←/→", "切换上 / 下一个文件"),
+                    ("P", "置顶独立窗口"),
+                    ("T", "切换深浅主题"),
+                    ("Ctrl+,", "自定义布局与设置"),
+                ],
+            ),
+            (
+                "编辑与查找",
+                &[
+                    ("双击 / Ctrl+E", "就地编辑 Markdown / 文本"),
+                    ("Ctrl+S", "原子保存修改"),
+                    ("Ctrl+F", "文内搜索（支持中文）"),
+                    ("Ctrl+=/-/0", "缩放 / 复位"),
+                    ("Ctrl+Shift+L", "展开 / 收起大纲"),
+                ],
+            ),
+        ];
+        const RIGHT_GROUPS: &[(&str, &[(&str, &str)])] = &[
+            (
+                "格式专属",
+                &[
+                    ("O", "图片离线 OCR 取字"),
+                    ("Ctrl+Shift+C", "PDF 复制当前页为图片"),
+                    ("M", "Office 精确页 / HTML / 静音"),
+                    ("R / B / 1", "旋转 / 棋盘格 / 1:1 像素"),
+                    ("I", "图片与 EXIF 信息"),
+                    ("S / [ / ]", "音视频倍速调节"),
+                    ("Ctrl+Shift+H", "十六进制 (Hex) 视图"),
+                    ("Alt+Z", "切换自动换行"),
+                ],
+            ),
+            (
+                "文件与列表",
+                &[
+                    ("Enter", "打开选中项 / 默认应用"),
+                    ("Backspace", "返回上一级目录"),
+                    ("Ctrl+L", "在资源管理器中定位"),
+                    ("F5 / ? / F1", "重新加载 / 快捷键速查"),
+                ],
+            ),
+        ];
+
         let two_col = ctx.client_w >= px(520);
         let hdr_h = px(44);
         let sec_h = px(22);
@@ -3170,13 +3763,26 @@ impl ChromeState {
         let group_gap = px(10);
         let body_pad_top = px(12);
         let body_pad_bot = px(14);
-        let ideal_h = if two_col {
-            hdr_h + body_pad_top + sec_h * 2 + row_h * 12 + group_gap + body_pad_bot
-        } else {
-            hdr_h + body_pad_top + sec_h * 4 + row_h * 20 + group_gap * 3 + body_pad_bot
+        let groups_h = |groups: &[(&str, &[(&str, &str)])]| -> i32 {
+            let mut h = 0i32;
+            for (i, (_, items)) in groups.iter().enumerate() {
+                if i > 0 {
+                    h += group_gap;
+                }
+                h += sec_h + items.len() as i32 * row_h;
+            }
+            h
         };
+        let left_h = groups_h(LEFT_GROUPS);
+        let right_h = groups_h(RIGHT_GROUPS);
+        let content_h = if two_col {
+            left_h.max(right_h)
+        } else {
+            left_h + group_gap + right_h
+        };
+        let ideal_h = hdr_h + body_pad_top + content_h + body_pad_bot;
         let card_w = (if two_col { px(560) } else { px(340) }).min((ctx.client_w - px(28)).max(px(220)));
-        let card_h = ideal_h.min(px(440)).min((ctx.client_h - px(28)).max(px(180)));
+        let card_h = ideal_h.min((ctx.client_h - px(28)).max(px(180)));
         let card_x = ((ctx.client_w - card_w) / 2).max(px(8));
         let card_y = ((ctx.client_h - card_h) / 2).max(px(8));
         let card = Rect::new(card_x, card_y, card_w, card_h);
@@ -3227,8 +3833,10 @@ impl ChromeState {
         let title_st = TextStyle { bold: true, ..TextStyle::sized(px(14)).colored(ui.text) };
         let title_lh = m.line_height(&title_st);
         let tx = icon_r.right() + px(8);
-        let title_w = m.text_width("快捷键速查", &title_st);
-        frame.text(Rect::new(tx, card.y + (hdr_h - title_lh) / 2, title_w + px(4), title_lh), "快捷键速查", title_st);
+        let title_max_w = (close_r.x - tx - px(8)).max(px(20));
+        let shown_title = truncate_text("快捷键速查", title_max_w, &title_st, m);
+        let title_w = m.text_width(&shown_title, &title_st).min(title_max_w);
+        frame.text(Rect::new(tx, card.y + (hdr_h - title_lh) / 2, title_w + px(4), title_lh), shown_title, title_st);
 
         let hint_x = tx + title_w + px(12);
         let hint_avail = close_r.x - hint_x - px(8);
@@ -3241,56 +3849,6 @@ impl ChromeState {
 
         frame.fill(Rect::new(card.x + 1, card.y + hdr_h - 1, card.w - 2, 1), ui.border);
 
-        // Two balanced shortcut columns.
-        const LEFT_GROUPS: &[(&str, &[(&str, &str)])] = &[
-            (
-                "通用与导航",
-                &[
-                    ("Space", "开关预览 / 暂停媒体"),
-                    ("Esc", "关闭浮层或窗口"),
-                    ("Alt+←/→", "切换上 / 下一个文件"),
-                    ("P", "置顶独立窗口"),
-                    ("T", "切换深浅主题"),
-                    ("Ctrl+,", "自定义布局与设置"),
-                    ("? / F1", "快捷键速查"),
-                ],
-            ),
-            (
-                "查找与视图",
-                &[
-                    ("Ctrl+F", "文内搜索（支持中文）"),
-                    ("Ctrl+=/-/0", "缩放 / 复位"),
-                    ("Ctrl+Shift+L", "展开 / 收起大纲"),
-                    ("Ctrl+Shift+H", "十六进制 (Hex) 视图"),
-                    ("Alt+Z", "切换自动换行"),
-                ],
-            ),
-        ];
-        const RIGHT_GROUPS: &[(&str, &[(&str, &str)])] = &[
-            (
-                "格式专属",
-                &[
-                    ("M", "Office 精确页 / HTML / 静音"),
-                    ("R", "图片 / PDF 向右旋转 90°"),
-                    ("B", "图片透明棋盘格"),
-                    ("1", "图片 1:1 原始像素"),
-                    ("I", "图片与 EXIF 信息"),
-                    ("S / [ / ]", "音视频倍速调节"),
-                    ("Ctrl+C", "复制文本 / 图片 / 视频帧"),
-                    ("F", "适应整页 / 铺满宽度"),
-                ],
-            ),
-            (
-                "文件与列表",
-                &[
-                    ("Enter", "打开选中项 / 默认应用"),
-                    ("Backspace", "返回上一级目录"),
-                    ("Ctrl+L", "在资源管理器中定位"),
-                    ("F5", "重新加载当前文件"),
-                ],
-            ),
-        ];
-
         let sec_st = TextStyle { bold: true, ..TextStyle::sized(px(11)).colored(ui.text_2) };
         let sec_lh = m.line_height(&sec_st);
         let key_st = TextStyle {
@@ -3302,7 +3860,11 @@ impl ChromeState {
         let desc_st = TextStyle::sized(px(11)).colored(ui.text_2);
         let desc_lh = m.line_height(&desc_st);
         let body_top = card.y + hdr_h + body_pad_top;
-        let body_bot = card.bottom() - px(10);
+        let body_bot = (card.bottom() - body_pad_bot).max(body_top);
+        let body_h = (body_bot - body_top).max(0);
+        self.help_max_scroll = (content_h - body_h).max(0);
+        self.help_scroll = self.help_scroll.clamp(0, self.help_max_scroll);
+        let scroll_y = self.help_scroll;
 
         let draw_column = |frame: &mut Frame,
                            col_x: i32,
@@ -3313,47 +3875,45 @@ impl ChromeState {
                 if g_idx > 0 {
                     y += group_gap;
                 }
-                if y + sec_h > body_bot {
-                    break;
+                if y >= body_top && y + sec_h <= body_bot {
+                    let bar_h = px(11).min(sec_h - px(6));
+                    ui_icons::rounded_box(
+                        frame,
+                        Rect::new(col_x, y + (sec_h - bar_h) / 2, px(3).max(2), bar_h),
+                        1.5,
+                        Some(ui.accent),
+                        None,
+                    );
+                    frame.text(
+                        Rect::new(col_x + px(8), y + (sec_h - sec_lh) / 2, (col_w - px(8)).max(0), sec_lh),
+                        *title,
+                        sec_st,
+                    );
                 }
-                let bar_h = px(11).min(sec_h - px(6));
-                ui_icons::rounded_box(
-                    frame,
-                    Rect::new(col_x, y + (sec_h - bar_h) / 2, px(3).max(2), bar_h),
-                    1.5,
-                    Some(ui.accent),
-                    None,
-                );
-                frame.text(
-                    Rect::new(col_x + px(8), y + (sec_h - sec_lh) / 2, (col_w - px(8)).max(0), sec_lh),
-                    *title,
-                    sec_st,
-                );
                 y += sec_h;
 
                 for (k, desc) in *items {
-                    if y + row_h > body_bot {
-                        break;
-                    }
-                    let max_kw = (col_w * 46 / 100).max(px(64));
-                    let kw = (m.text_width(k, &key_st) + px(12)).min(max_kw);
-                    let kh = (key_lh + px(5)).max(px(19)).min(row_h - px(3));
-                    let kr = Rect::new(col_x, y + (row_h - kh) / 2, kw, kh);
-                    ui_icons::rounded_box(
-                        frame,
-                        kr,
-                        px(4) as f32,
-                        Some(ui.surface),
-                        Some((ui.border_strong, 1.0, Dash::Solid)),
-                    );
-                    let shown_k = truncate_text(k, (kr.w - px(6)).max(px(12)), &key_st, m);
-                    frame.text(Rect::new(kr.x, kr.y + (kr.h - key_lh) / 2, kr.w, key_lh), shown_k, key_st);
+                    if y >= body_top && y + row_h <= body_bot {
+                        let max_kw = (col_w * 46 / 100).max(px(64));
+                        let kw = (m.text_width(k, &key_st) + px(12)).min(max_kw);
+                        let kh = (key_lh + px(5)).max(px(19)).min(row_h - px(3));
+                        let kr = Rect::new(col_x, y + (row_h - kh) / 2, kw, kh);
+                        ui_icons::rounded_box(
+                            frame,
+                            kr,
+                            px(4) as f32,
+                            Some(ui.surface),
+                            Some((ui.border_strong, 1.0, Dash::Solid)),
+                        );
+                        let shown_k = truncate_text(k, (kr.w - px(6)).max(px(12)), &key_st, m);
+                        frame.text(Rect::new(kr.x, kr.y + (kr.h - key_lh) / 2, kr.w, key_lh), shown_k, key_st);
 
-                    let dx = kr.right() + px(9);
-                    let dw = (col_x + col_w - dx).max(0);
-                    if dw > px(16) {
-                        let shown_d = truncate_text(desc, dw, &desc_st, m);
-                        frame.text(Rect::new(dx, y + (row_h - desc_lh) / 2, dw, desc_lh), shown_d, desc_st);
+                        let dx = kr.right() + px(9);
+                        let dw = (col_x + col_w - dx).max(0);
+                        if dw > px(16) {
+                            let shown_d = truncate_text(desc, dw, &desc_st, m);
+                            frame.text(Rect::new(dx, y + (row_h - desc_lh) / 2, dw, desc_lh), shown_d, desc_st);
+                        }
                     }
                     y += row_h;
                 }
@@ -3362,20 +3922,563 @@ impl ChromeState {
         };
 
         let pad_x = px(18);
+        let pad_r = if self.help_max_scroll > 0 { pad_x + px(6) } else { pad_x };
         if two_col {
             let col_gap = px(24);
-            let col_w = ((card.w - pad_x * 2 - col_gap) / 2).max(px(80));
+            let col_w = ((card.w - pad_x - pad_r - col_gap) / 2).max(px(80));
             let left_x = card.x + pad_x;
             let right_x = left_x + col_w + col_gap;
             let div_x = left_x + col_w + col_gap / 2;
-            frame.fill(Rect::new(div_x, body_top, 1, (body_bot - body_top - px(4)).max(0)), ui.border);
-            draw_column(frame, left_x, col_w, body_top, LEFT_GROUPS);
-            draw_column(frame, right_x, col_w, body_top, RIGHT_GROUPS);
+            frame.fill(Rect::new(div_x, body_top, 1, body_h.max(0)), ui.border);
+            draw_column(frame, left_x, col_w, body_top - scroll_y, LEFT_GROUPS);
+            draw_column(frame, right_x, col_w, body_top - scroll_y, RIGHT_GROUPS);
         } else {
-            let col_w = (card.w - pad_x * 2).max(px(80));
-            let next_y = draw_column(frame, card.x + pad_x, col_w, body_top, LEFT_GROUPS);
+            let col_w = (card.w - pad_x - pad_r).max(px(80));
+            let next_y = draw_column(frame, card.x + pad_x, col_w, body_top - scroll_y, LEFT_GROUPS);
             draw_column(frame, card.x + pad_x, col_w, next_y + group_gap, RIGHT_GROUPS);
         }
+
+        // Subtle 4px rounded scrollbar on the right edge when shortcut content overflows vertically.
+        if self.help_max_scroll > 0 && body_h > px(24) && content_h > 0 {
+            let sb_pad = px(2);
+            let track_y = body_top + sb_pad;
+            let track_h = (body_h - sb_pad * 2).max(1);
+            let thumb_h = ((body_h as f64 / content_h as f64) * track_h as f64)
+                .round()
+                .clamp(px(20) as f64, track_h as f64) as i32;
+            let travel = (track_h - thumb_h).max(0);
+            let ratio = (self.help_scroll as f64 / self.help_max_scroll as f64).clamp(0.0, 1.0);
+            let thumb_y = track_y + (ratio * travel as f64).round() as i32;
+            let bar_w = px(4).max(3);
+            let thumb_x = card.right() - bar_w - px(5);
+            ui_icons::rounded_box(
+                frame,
+                Rect::new(thumb_x, thumb_y, bar_w, thumb_h),
+                bar_w as f32 * 0.5,
+                Some(ui.scroll_thumb),
+                None,
+            );
+        }
+    }
+
+    /// Draws the contextual right-side Edit / Save + Done cluster to the left of `right_cursor`.
+    fn draw_topbar_edit_cluster(
+        &mut self,
+        frame: &mut Frame,
+        right_cursor: i32,
+        topbar_h: i32,
+        ctx: &ChromeContext<'_>,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) -> i32 {
+        let px = |v: i32| scale_px(v, self.scale);
+        let btn_h = px(28);
+        let btn_y = (topbar_h - btn_h) / 2;
+        let icon_s = px(14);
+        let stroke = (1.4 * self.scale).max(1.2);
+        let compact = ctx.client_w < px(560)
+            || ((ctx.ui_cfg.toolbar_pos == ToolbarPos::TopRight || !ctx.subview_trail.is_empty())
+                && ctx.client_w < px(640));
+        let mut cursor = right_cursor;
+
+        if ctx.edit_mode || ctx.edit_dirty {
+            // Right button: Done / exit edit mode (`完成`).
+            let done_st = TextStyle::sized(px(12)).colored(ui.text);
+            let done_label = "完成";
+            let done_w = if compact {
+                px(30)
+            } else {
+                px(8) + icon_s + px(4) + m.text_width(done_label, &done_st) + px(10)
+            };
+            let done_r = Rect::new(cursor - done_w, btn_y, done_w, btn_h);
+            let done_pressed = self.pressed_hit == Some(HitZone::DoneEditBtn);
+            let done_hovered = self.hover_hit == Some(HitZone::DoneEditBtn);
+            let done_fill = if done_pressed {
+                ui.surface_press
+            } else if done_hovered {
+                ui.surface_hover
+            } else {
+                ui.surface
+            };
+            ui_icons::rounded_box(
+                frame,
+                done_r,
+                px(6) as f32,
+                Some(done_fill),
+                Some((ui.border_strong, 1.0, Dash::Solid)),
+            );
+            if compact {
+                let ir = Rect::new(done_r.x + (done_r.w - icon_s) / 2, done_r.y + (done_r.h - icon_s) / 2, icon_s, icon_s);
+                ui_icons::draw(frame, ir, UiIcon::Check, ui.text, stroke);
+            } else {
+                let ir = Rect::new(done_r.x + px(8), done_r.y + (done_r.h - icon_s) / 2, icon_s, icon_s);
+                ui_icons::draw(frame, ir, UiIcon::Check, ui.text, stroke);
+                let lh = m.line_height(&done_st);
+                let tx = ir.right() + px(4);
+                frame.text(Rect::new(tx, done_r.y + (done_r.h - lh) / 2, (done_r.right() - tx - px(4)).max(0), lh), done_label, done_st);
+            }
+            self.buttons.push((done_r, HitZone::DoneEditBtn, "退出编辑模式".into(), "Esc".into()));
+            cursor = done_r.x - px(5);
+
+            // Left button: Save (`保存`, accent-highlighted when dirty).
+            let save_label = if ctx.edit_dirty { "保存" } else { "已保存" };
+            let save_fg = if ctx.edit_dirty { ui.accent_fg } else { ui.text_muted };
+            let save_st = TextStyle { bold: ctx.edit_dirty, ..TextStyle::sized(px(12)).colored(save_fg) };
+            let save_w = if compact {
+                px(30)
+            } else {
+                px(8) + icon_s + px(4) + m.text_width(save_label, &save_st) + px(10)
+            };
+            let save_r = Rect::new(cursor - save_w, btn_y, save_w, btn_h);
+            let save_pressed = self.pressed_hit == Some(HitZone::SaveBtn);
+            let save_hovered = self.hover_hit == Some(HitZone::SaveBtn);
+            if ctx.edit_dirty {
+                let fill = if save_pressed {
+                    mix(ui.accent, Color::BLACK, 0.14)
+                } else if save_hovered {
+                    mix(ui.accent, if ui.dark { Color::BLACK } else { Color::WHITE }, 0.14)
+                } else {
+                    ui.accent
+                };
+                ui_icons::rounded_box(frame, save_r, px(6) as f32, Some(fill), None);
+            } else {
+                let fill = if save_hovered { ui.surface_hover } else { ui.surface };
+                ui_icons::rounded_box(
+                    frame,
+                    save_r,
+                    px(6) as f32,
+                    Some(fill),
+                    Some((ui.border, 1.0, Dash::Solid)),
+                );
+            }
+            if compact {
+                let ir = Rect::new(save_r.x + (save_r.w - icon_s) / 2, save_r.y + (save_r.h - icon_s) / 2, icon_s, icon_s);
+                ui_icons::draw(frame, ir, UiIcon::Save, save_fg, stroke);
+            } else {
+                let ir = Rect::new(save_r.x + px(8), save_r.y + (save_r.h - icon_s) / 2, icon_s, icon_s);
+                ui_icons::draw(frame, ir, UiIcon::Save, save_fg, stroke);
+                let lh = m.line_height(&save_st);
+                let tx = ir.right() + px(4);
+                frame.text(Rect::new(tx, save_r.y + (save_r.h - lh) / 2, (save_r.right() - tx - px(4)).max(0), lh), save_label, save_st);
+            }
+            self.buttons.push((save_r, HitZone::SaveBtn, "保存更改".into(), "Ctrl+S".into()));
+            return save_r.x - px(8);
+        }
+
+        // Clean reading state: subtle single "编辑" pill button.
+        let edit_st = TextStyle::sized(px(12)).colored(ui.text);
+        let edit_label = "编辑";
+        let edit_w = if compact {
+            px(30)
+        } else {
+            px(8) + icon_s + px(4) + m.text_width(edit_label, &edit_st) + px(10)
+        };
+        let edit_r = Rect::new(cursor - edit_w, btn_y, edit_w, btn_h);
+        let pressed = self.pressed_hit == Some(HitZone::EditToggle);
+        let hovered = self.hover_hit == Some(HitZone::EditToggle);
+        let fill = if pressed {
+            Some(ui.surface_press)
+        } else if hovered {
+            Some(ui.surface_hover)
+        } else {
+            Some(ui.surface)
+        };
+        ui_icons::rounded_box(
+            frame,
+            edit_r,
+            px(6) as f32,
+            fill,
+            Some((if hovered { ui.text_muted } else { ui.border_strong }, 1.0, Dash::Solid)),
+        );
+        let fg = if pressed || hovered { ui.text } else { ui.text_2 };
+        if compact {
+            let ir = Rect::new(edit_r.x + (edit_r.w - icon_s) / 2, edit_r.y + (edit_r.h - icon_s) / 2, icon_s, icon_s);
+            ui_icons::draw(frame, ir, UiIcon::Edit, fg, stroke);
+        } else {
+            let ir = Rect::new(edit_r.x + px(8), edit_r.y + (edit_r.h - icon_s) / 2, icon_s, icon_s);
+            ui_icons::draw(frame, ir, UiIcon::Edit, fg, stroke);
+            let st = edit_st.colored(fg);
+            let lh = m.line_height(&st);
+            let tx = ir.right() + px(4);
+            frame.text(Rect::new(tx, edit_r.y + (edit_r.h - lh) / 2, (edit_r.right() - tx - px(4)).max(0), lh), edit_label, st);
+        }
+        self.buttons.push((
+            edit_r,
+            HitZone::EditToggle,
+            "编辑文档（也可直接双击段落）".into(),
+            "Ctrl+E".into(),
+        ));
+        edit_r.x - px(8)
+    }
+
+    /// Draws the compact contextual OCR button on the right side of the topbar when previewing an image.
+    fn draw_topbar_ocr_button(
+        &mut self,
+        frame: &mut Frame,
+        right_cursor: i32,
+        topbar_h: i32,
+        ctx: &ChromeContext<'_>,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) -> i32 {
+        let px = |v: i32| scale_px(v, self.scale);
+        let btn_h = px(28);
+        let btn_y = (topbar_h - btn_h) / 2;
+        let icon_s = px(14);
+        let stroke = (1.4 * self.scale).max(1.2);
+        let compact = ctx.client_w < px(520);
+        let active = ctx.ocr_running || self.ocr_open;
+        let label = if ctx.ocr_running { "识别中..." } else { "OCR" };
+        let fg = if active { ui.accent } else { ui.text_2 };
+        let st = TextStyle { bold: active, ..TextStyle::sized(px(12)).colored(fg) };
+        let btn_w = if compact {
+            px(30)
+        } else {
+            px(8) + icon_s + px(4) + m.text_width(label, &st) + px(10)
+        };
+        let btn_r = Rect::new(right_cursor - btn_w, btn_y, btn_w, btn_h);
+        let pressed = self.pressed_hit == Some(HitZone::OcrBtn);
+        let hovered = self.hover_hit == Some(HitZone::OcrBtn);
+        let fill = if pressed {
+            ui.surface_press
+        } else if active {
+            ui.accent_soft
+        } else if hovered {
+            ui.surface_hover
+        } else {
+            ui.surface
+        };
+        let border = if active { mix(ui.accent, ui.border, 0.65) } else { ui.border_strong };
+        ui_icons::rounded_box(frame, btn_r, px(6) as f32, Some(fill), Some((border, 1.0, Dash::Solid)));
+        let fg = if active {
+            ui.accent
+        } else if pressed || hovered {
+            ui.text
+        } else {
+            ui.text_2
+        };
+        if compact {
+            let ir = Rect::new(btn_r.x + (btn_r.w - icon_s) / 2, btn_r.y + (btn_r.h - icon_s) / 2, icon_s, icon_s);
+            ui_icons::draw(frame, ir, UiIcon::Ocr, fg, stroke);
+        } else {
+            let ir = Rect::new(btn_r.x + px(8), btn_r.y + (btn_r.h - icon_s) / 2, icon_s, icon_s);
+            ui_icons::draw(frame, ir, UiIcon::Ocr, fg, stroke);
+            let lh = m.line_height(&st);
+            let tx = ir.right() + px(4);
+            frame.text(Rect::new(tx, btn_r.y + (btn_r.h - lh) / 2, (btn_r.right() - tx - px(4)).max(0), lh), label, st.colored(fg));
+        }
+        self.buttons.push((btn_r, HitZone::OcrBtn, "离线识别图中文字 (OCR)".into(), "O".into()));
+        btn_r.x - px(8)
+    }
+
+    /// Draws the themed floating popover card showing recognized offline OCR text with one-click copy.
+    fn draw_ocr_card(
+        &mut self,
+        frame: &mut Frame,
+        doc_rect: Rect,
+        top_y: i32,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) {
+        let px = |v: i32| scale_px(v, self.scale);
+        let card_w = px(380).min((self.client_w - px(24)).max(px(230)));
+        let hdr_h = px(40);
+        let pad_x = px(14);
+        let pad_v = px(10);
+        let body_st = TextStyle::sized(px(12)).colored(ui.text);
+        let lh = m.line_height(&body_st).max(px(18));
+        let line_gap = px(4);
+        let line_step = lh + line_gap;
+        let inner_w = (card_w - pad_x * 2 - px(8)).max(px(120));
+        let scale_tenths = (self.scale * 10.0).round() as i32;
+
+        // Reuse cached wrapped lines so mouse moves never re-measure OCR text.
+        let cache_hit = self
+            .ocr_wrap_cache
+            .as_ref()
+            .is_some_and(|(t, w, s, _)| *w == inner_w && *s == scale_tenths && t == &self.ocr_text);
+        if !cache_hit {
+            let (lines, capped) = wrap_ocr_text(&self.ocr_text, inner_w, &body_st, m, 200);
+            self.ocr_wrap_cache = Some((self.ocr_text.clone(), inner_w, scale_tenths, lines));
+            self.ocr_wrap_capped = capped;
+        }
+        let line_count = self.ocr_wrap_cache.as_ref().map_or(0, |c| c.3.len());
+        let capped = self.ocr_wrap_capped;
+
+        let content_h = line_count as i32 * line_step + if capped { lh + px(4) } else { 0 };
+        let max_ideal_body = 14 * line_step + if capped { lh + px(4) } else { 0 };
+        let desired_card_h = hdr_h + pad_v * 2 + content_h.min(max_ideal_body);
+        let base_y = match self.search_rect {
+            Some(sr) => sr.bottom() + px(8),
+            None => top_y.max(doc_rect.y) + px(12),
+        };
+        let max_card_h = (self.client_h - base_y - px(16)).max(hdr_h + px(60));
+        let card_h = desired_card_h.min(max_card_h);
+        let card_x = (doc_rect.right() - card_w - px(16))
+            .clamp(px(8), (self.client_w - card_w - px(8)).max(px(8)));
+        let card_y = base_y.clamp(px(8), (self.client_h - card_h - px(8)).max(px(8)));
+        let card = Rect::new(card_x, card_y, card_w, card_h);
+        self.ocr_card_rect = Some(card);
+
+        let shadow = Rect::new(card.x + 1, card.y + px(3), card.w, card.h);
+        ui_icons::rounded_box(frame, shadow, px(10) as f32, Some(ui.paper_shadow), None);
+        ui_icons::rounded_box(
+            frame,
+            card,
+            px(10) as f32,
+            Some(ui.popover_bg),
+            Some((ui.border_strong, 1.0, Dash::Solid)),
+        );
+
+        let stroke = (1.35 * self.scale).max(1.15);
+        let icon_s = px(15);
+        let icon_r = Rect::new(card.x + px(13), card.y + (hdr_h - icon_s) / 2, icon_s, icon_s);
+        ui_icons::draw(frame, icon_r, UiIcon::Ocr, ui.accent, stroke);
+
+        // Close button (`×`).
+        let close_s = px(24);
+        let close_r = Rect::new(card.right() - px(8) - close_s, card.y + (hdr_h - close_s) / 2, close_s, close_s);
+        self.ocr_close_rect = close_r;
+        let close_hot = self.hover_hit == Some(HitZone::OcrClose) || self.pressed_hit == Some(HitZone::OcrClose);
+        if close_hot {
+            ui_icons::rounded_box(frame, close_r, px(6) as f32, Some(ui.surface_hover), None);
+        }
+        let cis = px(11);
+        ui_icons::draw(
+            frame,
+            Rect::new(close_r.x + (close_r.w - cis) / 2, close_r.y + (close_r.h - cis) / 2, cis, cis),
+            UiIcon::Close,
+            if close_hot { ui.text } else { ui.text_2 },
+            stroke,
+        );
+
+        // Primary "复制全部" button.
+        let copy_st = TextStyle { align: Align::Center, bold: true, ..TextStyle::sized(px(11)).colored(ui.accent_fg) };
+        let copy_label = "复制全部";
+        let copy_w = m.text_width(copy_label, &copy_st) + px(18);
+        let copy_h = px(24);
+        let copy_r = Rect::new(close_r.x - px(6) - copy_w, card.y + (hdr_h - copy_h) / 2, copy_w, copy_h);
+        self.ocr_copy_rect = copy_r;
+        let copy_hot = self.hover_hit == Some(HitZone::OcrCopyAll);
+        let copy_fill = if self.pressed_hit == Some(HitZone::OcrCopyAll) {
+            mix(ui.accent, Color::BLACK, 0.14)
+        } else if copy_hot {
+            mix(ui.accent, if ui.dark { Color::BLACK } else { Color::WHITE }, 0.14)
+        } else {
+            ui.accent
+        };
+        ui_icons::rounded_box(frame, copy_r, px(6) as f32, Some(copy_fill), None);
+        let clh = m.line_height(&copy_st);
+        frame.text(Rect::new(copy_r.x, copy_r.y + (copy_r.h - clh) / 2, copy_r.w, clh), copy_label, copy_st);
+
+        let title_st = TextStyle { bold: true, ..TextStyle::sized(px(13)).colored(ui.text) };
+        let tlh = m.line_height(&title_st);
+        let tx = icon_r.right() + px(8);
+        let title_w = (copy_r.x - tx - px(8)).max(px(20));
+        let shown_title = truncate_text("文字识别 (OCR)", title_w, &title_st, m);
+        frame.text(
+            Rect::new(tx, card.y + (hdr_h - tlh) / 2, title_w, tlh),
+            shown_title,
+            title_st,
+        );
+        frame.fill(Rect::new(card.x + 1, card.y + hdr_h - 1, card.w - 2, 1), ui.border);
+
+        let body_top = card.y + hdr_h + pad_v;
+        let body_bot = (card.bottom() - pad_v).max(body_top);
+        let body_h = (body_bot - body_top).max(0);
+        self.ocr_max_scroll = (content_h - body_h).max(0);
+        self.ocr_scroll = self.ocr_scroll.clamp(0, self.ocr_max_scroll);
+
+        let mut y = body_top - self.ocr_scroll;
+        if let Some((_, _, _, wrapped)) = &self.ocr_wrap_cache {
+            for line in wrapped {
+                if y >= body_top && y + lh <= body_bot {
+                    frame.text(Rect::new(card.x + pad_x, y, inner_w, lh), line.clone(), body_st);
+                }
+                y += line_step;
+            }
+        }
+        if capped && y >= body_top && y + lh <= body_bot {
+            let hint_st = TextStyle::sized(px(11)).colored(ui.text_muted);
+            let shown_hint = truncate_text(
+                "已达 200 行显示上限，点击「复制全部」获取完整文字",
+                inner_w,
+                &hint_st,
+                m,
+            );
+            frame.text(
+                Rect::new(card.x + pad_x, y, inner_w, m.line_height(&hint_st)),
+                shown_hint,
+                hint_st,
+            );
+        }
+
+        // Subtle 4px rounded scrollbar on the right edge when OCR text overflows vertically.
+        if self.ocr_max_scroll > 0 && body_h > px(24) && content_h > 0 {
+            let sb_pad = px(2);
+            let track_y = body_top + sb_pad;
+            let track_h = (body_h - sb_pad * 2).max(1);
+            let thumb_h = ((body_h as f64 / content_h as f64) * track_h as f64)
+                .round()
+                .clamp(px(20) as f64, track_h as f64) as i32;
+            let travel = (track_h - thumb_h).max(0);
+            let ratio = (self.ocr_scroll as f64 / self.ocr_max_scroll as f64).clamp(0.0, 1.0);
+            let thumb_y = track_y + (ratio * travel as f64).round() as i32;
+            let bar_w = px(4).max(3);
+            let thumb_x = card.right() - bar_w - px(4);
+            ui_icons::rounded_box(
+                frame,
+                Rect::new(thumb_x, thumb_y, bar_w, thumb_h),
+                bar_w as f32 * 0.5,
+                Some(ui.scroll_thumb),
+                None,
+            );
+        }
+    }
+
+    /// Draws the centered themed confirmation modal for unsaved edits or save conflicts.
+    fn draw_prompt_modal(
+        &mut self,
+        frame: &mut Frame,
+        ctx: &ChromeContext<'_>,
+        ui: &UiColors,
+        m: &dyn Measure,
+    ) {
+        let Some(p) = &self.prompt else { return };
+        let px = |v: i32| scale_px(v, self.scale);
+        let scrim_a: u8 = if ui.dark { 145 } else { 76 };
+        let scrim = Arc::new(Bitmap {
+            alpha: true,
+            width: 1,
+            height: 1,
+            bgrx: vec![0, 0, 0, scrim_a],
+        });
+        frame.items.push(Item::Bitmap {
+            rect: Rect::new(0, 0, ctx.client_w, ctx.client_h),
+            bitmap: scrim,
+        });
+
+        let avail_w = (ctx.client_w - px(24)).max(px(160));
+        let card_w = px(400).min(avail_w).max(px(310).min(avail_w));
+        let pad_x = px(20);
+        let title_st = TextStyle { bold: true, ..TextStyle::sized(px(14)).colored(ui.text) };
+        let sub_st = TextStyle::sized(px(12)).colored(ui.text_2);
+        let tlh = m.line_height(&title_st);
+        let slh = m.line_height(&sub_st);
+        let btn_h = px(32);
+        let card_h = px(20) + tlh + px(10) + slh * 2 + px(22) + btn_h + px(18);
+        let card_x = ((ctx.client_w - card_w) / 2).max(px(8));
+        let card_y = ((ctx.client_h - card_h) / 2).max(px(8));
+        let card = Rect::new(card_x, card_y, card_w, card_h);
+        self.prompt_card_rect = Some(card);
+
+        let shadow = Rect::new(card.x + px(1), card.y + px(4), card.w, card.h);
+        ui_icons::rounded_box(frame, shadow, px(12) as f32, Some(ui.paper_shadow), None);
+        ui_icons::rounded_box(
+            frame,
+            card,
+            px(12) as f32,
+            Some(ui.popover_bg),
+            Some((ui.border_strong, 1.0, Dash::Solid)),
+        );
+
+        let inner_w = (card.w - pad_x * 2).max(px(120));
+        let ty = card.y + px(18);
+        let shown_title = truncate_text(&p.title, inner_w, &title_st, m);
+        frame.text(Rect::new(card.x + pad_x, ty, inner_w, tlh), shown_title, title_st);
+
+        // Two-line wrap for subtitle with clean trailing ellipsis if line 2 overflows.
+        let sy = ty + tlh + px(10);
+        let sub_clean = p.subtitle.replace('\r', "");
+        let mut s_lines: Vec<String> = Vec::with_capacity(2);
+        if let Some((first, rest_raw)) = sub_clean.split_once('\n') {
+            if m.text_width(first, &sub_st) <= inner_w {
+                s_lines.push(first.to_string());
+                let rest = rest_raw.replace('\n', " ");
+                if !rest.is_empty() {
+                    s_lines.push(truncate_text(&rest, inner_w, &sub_st, m));
+                }
+            } else {
+                let flat = sub_clean.replace('\n', " ");
+                let (l1, l2) = split_two_lines(&flat, inner_w, &sub_st, m);
+                s_lines.push(l1);
+                if !l2.is_empty() {
+                    s_lines.push(l2);
+                }
+            }
+        } else {
+            let (l1, l2) = split_two_lines(&sub_clean, inner_w, &sub_st, m);
+            s_lines.push(l1);
+            if !l2.is_empty() {
+                s_lines.push(l2);
+            }
+        }
+        for (i, line) in s_lines.iter().enumerate() {
+            frame.text(Rect::new(card.x + pad_x, sy + i as i32 * (slh + px(2)), inner_w, slh), line.clone(), sub_st);
+        }
+
+        // Three buttons aligned right: [取消] [放弃更改] [保存并继续]
+        let by = card.bottom() - px(16) - btn_h;
+        let btn_gap = px(8);
+        let pri_st = TextStyle { align: Align::Center, bold: true, ..TextStyle::sized(px(12)).colored(ui.accent_fg) };
+        let sec_st = TextStyle { align: Align::Center, ..TextStyle::sized(px(12)).colored(ui.text) };
+        let can_st = TextStyle { align: Align::Center, ..TextStyle::sized(px(12)).colored(ui.text_2) };
+
+        let mut pw = (m.text_width(p.primary, &pri_st) + px(24)).max(px(86));
+        let mut sw = (m.text_width(p.secondary, &sec_st) + px(20)).max(px(76));
+        let mut cw = (m.text_width(p.cancel, &can_st) + px(20)).max(px(62));
+
+        let total_btn_w = pw + sw + cw + btn_gap * 2;
+        if total_btn_w > inner_w {
+            let avail_btns = (inner_w - btn_gap * 2).max(px(60));
+            let sum = (pw + sw + cw).max(1);
+            pw = (((pw as i64 * avail_btns as i64) / sum as i64) as i32).max(px(20));
+            sw = (((sw as i64 * avail_btns as i64) / sum as i64) as i32).max(px(20));
+            cw = (avail_btns - pw - sw).max(px(16));
+        }
+
+        let pr = Rect::new(card.right() - pad_x - pw, by, pw, btn_h);
+        let sr = Rect::new(pr.x - btn_gap - sw, by, sw, btn_h);
+        let cr = Rect::new(sr.x - btn_gap - cw, by, cw, btn_h);
+        self.prompt_btn_rects = [pr, sr, cr];
+
+        let pri_fill = if self.pressed_hit == Some(HitZone::PromptPrimary) {
+            mix(ui.accent, Color::BLACK, 0.14)
+        } else if self.hover_hit == Some(HitZone::PromptPrimary) {
+            mix(ui.accent, if ui.dark { Color::BLACK } else { Color::WHITE }, 0.14)
+        } else {
+            ui.accent
+        };
+        ui_icons::rounded_box(frame, pr, px(7) as f32, Some(pri_fill), None);
+        let plh = m.line_height(&pri_st);
+        let shown_pri = truncate_text(p.primary, (pr.w - px(6)).max(px(12)), &pri_st, m);
+        frame.text(Rect::new(pr.x, pr.y + (pr.h - plh) / 2, pr.w, plh), shown_pri, pri_st);
+
+        let sec_fill = if self.pressed_hit == Some(HitZone::PromptSecondary) {
+            ui.surface_press
+        } else if self.hover_hit == Some(HitZone::PromptSecondary) {
+            ui.surface_hover
+        } else {
+            ui.surface
+        };
+        ui_icons::rounded_box(frame, sr, px(7) as f32, Some(sec_fill), Some((ui.border_strong, 1.0, Dash::Solid)));
+        let slh_b = m.line_height(&sec_st);
+        let shown_sec = truncate_text(p.secondary, (sr.w - px(6)).max(px(12)), &sec_st, m);
+        frame.text(Rect::new(sr.x, sr.y + (sr.h - slh_b) / 2, sr.w, slh_b), shown_sec, sec_st);
+
+        let can_fill = if self.pressed_hit == Some(HitZone::PromptCancel) {
+            Some(ui.surface_press)
+        } else if self.hover_hit == Some(HitZone::PromptCancel) {
+            Some(ui.surface_hover)
+        } else {
+            None
+        };
+        if can_fill.is_some() {
+            ui_icons::rounded_box(frame, cr, px(7) as f32, can_fill, None);
+        }
+        let clh_b = m.line_height(&can_st);
+        let shown_can = truncate_text(p.cancel, (cr.w - px(6)).max(px(12)), &can_st, m);
+        frame.text(Rect::new(cr.x, cr.y + (cr.h - clh_b) / 2, cr.w, clh_b), shown_can, can_st);
     }
 
     fn draw_toast(
@@ -3818,6 +4921,99 @@ fn truncate_text(text: &str, max_w: i32, style: &TextStyle, m: &dyn Measure) -> 
     }
     let end = bounds.get(lo).copied().unwrap_or(0);
     format!("{}…", &text[..end])
+}
+
+/// Wraps multi-line OCR text to `max_w` using galloping + binary search (avoiding O(N²) per-char re-measurement),
+/// capped at `max_lines`. Returns `(wrapped_lines, was_capped)`.
+fn wrap_ocr_text(
+    text: &str,
+    max_w: i32,
+    style: &TextStyle,
+    m: &dyn Measure,
+    max_lines: usize,
+) -> (Vec<String>, bool) {
+    let mut out: Vec<String> = Vec::new();
+    let mut capped = false;
+    for raw_line in text.lines() {
+        if out.len() >= max_lines {
+            capped = true;
+            break;
+        }
+        if raw_line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        if m.text_width(raw_line, style) <= max_w {
+            out.push(raw_line.to_string());
+            continue;
+        }
+        let mut bounds: Vec<usize> = raw_line.char_indices().map(|(i, _)| i).collect();
+        bounds.push(raw_line.len());
+        let total_chars = bounds.len() - 1;
+        let mut start = 0usize;
+        while start < total_chars {
+            if out.len() >= max_lines {
+                capped = true;
+                break;
+            }
+            let remain = total_chars - start;
+            let mut lo = 1usize;
+            let mut hi = 1usize;
+            while hi < remain && m.text_width(&raw_line[bounds[start]..bounds[start + hi]], style) <= max_w {
+                lo = hi;
+                hi = (hi * 2).min(remain);
+            }
+            if hi == remain && m.text_width(&raw_line[bounds[start]..bounds[start + hi]], style) <= max_w {
+                lo = remain;
+            } else {
+                while lo < hi {
+                    let mid = (lo + hi + 1) / 2;
+                    if m.text_width(&raw_line[bounds[start]..bounds[start + mid]], style) <= max_w {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+            }
+            out.push(raw_line[bounds[start]..bounds[start + lo]].to_string());
+            start += lo;
+        }
+        if capped {
+            break;
+        }
+    }
+    if out.is_empty() {
+        out.push("未识别到文字内容".to_string());
+    }
+    (out, capped)
+}
+
+/// Splits `text` into at most two lines fitting `max_w`, truncating line 2 with `…` if it overflows.
+fn split_two_lines(text: &str, max_w: i32, style: &TextStyle, m: &dyn Measure) -> (String, String) {
+    if text.is_empty() || max_w <= 0 || m.text_width(text, style) <= max_w {
+        return (text.to_string(), String::new());
+    }
+    let mut bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    bounds.push(text.len());
+    let total_chars = bounds.len() - 1;
+    let mut lo = 1usize;
+    let mut hi = total_chars;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if m.text_width(&text[..bounds[mid]], style) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let l1 = text[..bounds[lo]].to_string();
+    let rest = text[bounds[lo]..].trim_start();
+    let l2 = if rest.is_empty() {
+        String::new()
+    } else {
+        truncate_text(rest, max_w, style, m)
+    };
+    (l1, l2)
 }
 
 fn contains(r: Rect, x: i32, y: i32) -> bool {

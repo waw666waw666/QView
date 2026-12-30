@@ -12,6 +12,15 @@ const ROW_H: i32 = 20;
 const HDR_W: i32 = 44;
 const FONT: i32 = 12;
 
+/// Minimum and maximum column widths (96-dpi, zoom-1 logical pixels) for interactive resizing.
+pub const MIN_COL_W: i32 = 36;
+pub const MAX_COL_W: i32 = 900;
+
+/// Auto-fit cap and scan limits (96-dpi logical pixels / rows).
+const AUTOFIT_MAX_W: i32 = 480;
+const AUTOFIT_PAD: i32 = 16;
+const AUTOFIT_SCAN_ROWS: usize = 200;
+
 
 /// Most cells one copy takes, so Ctrl+A, Ctrl+C on a huge CSV stays a few MB.
 pub const MAX_COPY_CELLS: usize = 300_000;
@@ -193,6 +202,46 @@ impl Axis {
     /// True if row or column `i` is hidden.
     pub fn is_hidden(&self, i: usize) -> bool {
         self.size(i) == 0
+    }
+
+    /// Sets the logical 96-dpi size of row or column `index` (`0` = hidden), keeping `sizes`
+    /// and `starts` sorted and minimal (entries equal to `default` are removed).
+    pub fn set_width(&mut self, index: usize, width: i32) {
+        let Ok(idx) = u32::try_from(index) else { return; };
+        let width = width.max(0);
+        match self.sizes.binary_search_by_key(&idx, |&(j, _)| j) {
+            Ok(k) => {
+                let old = self.sizes[k].1;
+                if old == width {
+                    return;
+                }
+                let diff = (width - old) as i64;
+                if width == self.default {
+                    self.sizes.remove(k);
+                    self.starts.remove(k);
+                    for st in &mut self.starts[k..] {
+                        *st += diff;
+                    }
+                } else {
+                    self.sizes[k].1 = width;
+                    for st in &mut self.starts[k + 1..] {
+                        *st += diff;
+                    }
+                }
+            }
+            Err(k) => {
+                if width == self.default {
+                    return;
+                }
+                let start = self.start(index);
+                let diff = (width - self.default) as i64;
+                self.sizes.insert(k, (idx, width));
+                self.starts.insert(k, start);
+                for st in &mut self.starts[k + 1..] {
+                    *st += diff;
+                }
+            }
+        }
     }
 
     /// The offset of row or column `i` from the first one: the sum of the sizes before it.
@@ -1045,6 +1094,352 @@ pub fn copy_text(src: &mut dyn GridSource, sel: &Selection) -> Option<String> {
     Some(out)
 }
 
+/// Appends one cell's text escaped for a GFM Markdown table cell:
+/// - backslashes immediately preceding `|` are doubled and `|` becomes `\|` so `foo\|bar`
+///   becomes `foo\\\|bar` and never splits columns;
+/// - trailing odd backslashes gain one extra `\` so `C:\dir\` never escapes the closing `|`;
+/// - line breaks (`\r\n`, `\n`, `\r`) collapse into single spaces.
+fn push_md_cell(out: &mut String, text: &str) {
+    let mut chars = text.chars().peekable();
+    let mut bs = 0usize;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                out.push('\\');
+                bs += 1;
+            }
+            '|' => {
+                for _ in 0..bs {
+                    out.push('\\');
+                }
+                out.push_str("\\|");
+                bs = 0;
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+                bs = 0;
+            }
+            '\n' => {
+                out.push(' ');
+                bs = 0;
+            }
+            _ => {
+                out.push(ch);
+                bs = 0;
+            }
+        }
+    }
+    if bs % 2 == 1 {
+        out.push('\\');
+    }
+}
+
+/// Formats the selected cells as a GFM Markdown table (`| A | B |...`), skipping hidden rows
+/// and columns and capping at [`MAX_COPY_CELLS`] cells and [`super::select::COPY_CAP`] bytes.
+/// Writes directly into one pre-sized buffer. Returns `None` if nothing visible is selected.
+///
+/// - 1 visible row: emitted as header + `| --- | ... |` separator.
+/// - >= 2 visible rows: row 0 as header, separator (`| ---: |` when data cells in that column
+///   are predominantly right-aligned numbers, else `| --- |`), then data rows.
+pub fn copy_markdown(src: &mut dyn GridSource, sel: &Selection) -> Option<String> {
+    src.settle();
+    let (r0, c0, r1, c1) = sel.range(src.rows(), src.cols())?;
+    let cols: Vec<usize> = (c0..=c1).filter(|&c| !src.col_axis().is_hidden(c)).collect();
+    if cols.is_empty() {
+        return None;
+    }
+    let cap = super::select::COPY_CAP;
+    let max_rows = (MAX_COPY_CELLS / cols.len()).max(1);
+    let est_rows = (r1 - r0 + 1).min(max_rows);
+    let est_bytes = est_rows
+        .saturating_mul(cols.len().saturating_mul(16).saturating_add(4))
+        .min(cap);
+    let mut out = String::with_capacity(est_bytes);
+    let mut non_empty = vec![0usize; cols.len()];
+    let mut right_num = vec![0usize; cols.len()];
+    let mut row_flags = vec![0u8; cols.len()];
+    let mut sep_start = 0usize;
+    let mut sep_end = 0usize;
+    let mut taken = 0usize;
+
+    for r in r0..=r1 {
+        if taken == max_rows {
+            break;
+        }
+        if src.row_axis().is_hidden(r) {
+            continue;
+        }
+        let is_header = taken == 0;
+        let row_start = out.len();
+        if !is_header {
+            if row_start >= cap {
+                break;
+            }
+            out.push('\n');
+            row_flags.fill(0);
+        }
+        out.push('|');
+        let mut overflowed = false;
+        for (k, &c) in cols.iter().enumerate() {
+            out.push(' ');
+            if let Some(cell) = src.cell(r, c) {
+                if !is_header {
+                    let trimmed = cell.text.trim();
+                    if !trimmed.is_empty() {
+                        let numeric = cell.number || trimmed.parse::<f64>().is_ok_and(f64::is_finite);
+                        row_flags[k] = if cell.align == Align::Right && numeric { 2 } else { 1 };
+                    }
+                }
+                push_md_cell(&mut out, cell.text);
+            }
+            out.push_str(" |");
+            if out.len() > cap {
+                overflowed = true;
+                break;
+            }
+        }
+        if overflowed {
+            if is_header {
+                let mut cut = cap.min(out.len());
+                while cut > 0 && !out.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.truncate(cut);
+                return (!out.is_empty()).then_some(out);
+            }
+            out.truncate(row_start);
+            break;
+        }
+        if is_header {
+            sep_start = out.len();
+            let placeholder_len = cols.len().saturating_mul(7).saturating_add(2);
+            if sep_start.saturating_add(placeholder_len) > cap {
+                return (!out.is_empty()).then_some(out);
+            }
+            out.push_str("\n|");
+            for _ in 0..cols.len() {
+                out.push_str(" ---: |");
+            }
+            sep_end = out.len();
+            taken = 1;
+        } else {
+            for (k, &flag) in row_flags.iter().enumerate() {
+                if flag > 0 {
+                    non_empty[k] += 1;
+                    if flag == 2 {
+                        right_num[k] += 1;
+                    }
+                }
+            }
+            taken += 1;
+        }
+    }
+    if taken == 0 {
+        return None;
+    }
+
+    let mut sep = String::with_capacity(sep_end - sep_start);
+    sep.push_str("\n|");
+    for k in 0..cols.len() {
+        if taken >= 2 && non_empty[k] > 0 && right_num[k] * 2 > non_empty[k] {
+            sep.push_str(" ---: |");
+        } else {
+            sep.push_str(" --- |");
+        }
+    }
+    out.replace_range(sep_start..sep_end, &sep);
+    Some(out)
+}
+
+/// Returns `Some(col)` when window point (`x`, `y`) lies inside the column-letter header strip
+/// and within `±vp.px(5).max(4)` device pixels of column `col`'s right border, respecting
+/// frozen columns and `vp.scroll_x`.
+pub fn hit_col_divider(src: &dyn GridSource, vp: &Viewport, x: i32, y: i32) -> Option<usize> {
+    let hdr_h = vp.px(ROW_H);
+    let hdr_w = vp.px(HDR_W);
+    if y < 0 || y >= hdr_h || x < hdr_w || x >= vp.width {
+        return None;
+    }
+    let cols = src.cols();
+    if cols == 0 {
+        return None;
+    }
+    let tol = vp.px(5).max(4);
+    let ca = src.col_axis();
+    let (_, fc) = src.frozen();
+    let fc = fc.min(cols);
+    let fw = if fc > 0 {
+        (dev(vp, ca.start(fc)).clamp(0, i32::MAX as i64) as i32).min(vp.width)
+    } else {
+        0
+    };
+    let x0 = hdr_w + fw;
+    let mut best: Option<(i32, usize)> = None;
+
+    if fc > 0 {
+        for c in spans(ca, vp, hdr_w, 0, x0.min(vp.width)).into_iter().filter(|c| c.i < fc) {
+            let right = c.pos + c.len;
+            if right > vp.width {
+                continue;
+            }
+            let dist = (x - right).abs();
+            if dist <= tol && best.is_none_or(|(d, _)| dist <= d) {
+                best = Some((dist, c.i));
+            }
+        }
+        // Inside the frozen header pane (left of the freeze line): never reach through to
+        // scrolling column borders hidden underneath it.
+        if x < x0 {
+            return best.map(|(_, col)| col);
+        }
+    }
+
+    for c in spans(ca, vp, hdr_w, vp.scroll_x, vp.width).into_iter().filter(|c| c.i >= fc && c.i < cols) {
+        let right = c.pos + c.len;
+        if right > vp.width || (fc > 0 && right <= x0) {
+            continue;
+        }
+        let dist = (x - right).abs();
+        if dist <= tol && best.is_none_or(|(d, _)| dist < d) {
+            best = Some((dist, c.i));
+        }
+    }
+    best.map(|(_, col)| col)
+}
+
+/// Computes a zoom-independent 96-dpi logical column width for `col` by measuring the column
+/// header label and up to 200 rows around `vp`'s vertical scroll (plus frozen rows), honoring
+/// rich-text `runs` and rotated-cell width projection, adding `16px` padding and clamping to
+/// [`MIN_COL_W`]..=`480`.
+pub fn autofit_col_width(src: &mut dyn GridSource, col: usize, vp: &Viewport, m: &dyn Measure) -> i32 {
+    let mvp = vp.zoomed(1.0);
+    let mscale = mvp.scale.max(0.01);
+    let base_style = TextStyle::sized(mvp.px(FONT));
+    let mut max_w = (m.text_width(&col_name(col), &base_style) as f32 / mscale).ceil() as i32;
+
+    let total_rows = src.rows();
+    if total_rows == 0 {
+        return (max_w + AUTOFIT_PAD).clamp(MIN_COL_W, AUTOFIT_MAX_W.min(MAX_COL_W));
+    }
+
+    let (fr, _) = src.frozen();
+    let frozen_end = fr.min(total_rows).min(AUTOFIT_SCAN_ROWS);
+    let scroll_factor = vp.factor().max(0.01);
+    let scroll_row = {
+        let scroll = vp.scroll_y.max(0) as i64;
+        src.row_axis().index_at((scroll as f64 / scroll_factor as f64) as i64).min(total_rows)
+    };
+    let budget = AUTOFIT_SCAN_ROWS.saturating_sub(frozen_end);
+    let scroll_start = scroll_row.saturating_sub(20).max(frozen_end);
+    let scroll_end = scroll_start.saturating_add(budget).min(total_rows);
+
+    let style_for = |f: Option<CellFont>| -> TextStyle {
+        match f {
+            Some(f) => TextStyle {
+                size: mvp.px(f.size),
+                family: f.family,
+                bold: f.bold,
+                italic: f.italic,
+                underline: f.underline,
+                strike: f.strike,
+                ..base_style
+            },
+            None => base_style,
+        }
+    };
+
+    let scan_row = |src: &mut dyn GridSource, r: usize, max_w: &mut i32| {
+        if src.row_axis().is_hidden(r) {
+            return;
+        }
+        if src.merges().iter().any(|mg| mg.last_col > mg.col && mg.contains(r, col)) {
+            return;
+        }
+        let font = src.style(r, col).and_then(|s| s.font);
+        let runs: Option<Vec<Run>> = src.runs(r, col).filter(|rs| !rs.is_empty()).map(|rs| rs.to_vec());
+        let Some(cell) = src.cell(r, col) else {
+            return;
+        };
+        if cell.text.is_empty() {
+            return;
+        }
+        let cell_style = style_for(font);
+        let indent_dev = mvp.px(INDENT) * cell.indent as i32;
+        let angle = cell.angle;
+
+        let mut record_line = |w_dev: i32, lh_dev: i32| {
+            let projected_dev = if angle != 0 {
+                let rad = (angle as f32).abs().to_radians();
+                (w_dev as f32 * rad.cos().abs() + lh_dev as f32 * rad.sin().abs()).ceil() as i32
+            } else {
+                w_dev
+            };
+            let w_log = ((projected_dev + indent_dev) as f32 / mscale).ceil() as i32;
+            if w_log > *max_w {
+                *max_w = w_log;
+            }
+        };
+
+        let valid_runs = runs
+            .as_deref()
+            .filter(|rs| rs.last().is_some_and(|l| l.end as usize == cell.text.len()));
+        if let Some(runs) = valid_runs {
+            let mut cur_w = 0i32;
+            let mut cur_lh = 0i32;
+            let mut at = 0usize;
+            for run in runs {
+                let end = run.end as usize;
+                if end <= at || end > cell.text.len() || !cell.text.is_char_boundary(end) {
+                    continue;
+                }
+                let st = style_for(run.font.or(font));
+                let lh = m.line_height(&st).max(1);
+                let seg = &cell.text[at..end];
+                for (i, part) in seg.split('\n').enumerate() {
+                    if i > 0 {
+                        if cur_w > 0 {
+                            record_line(cur_w, cur_lh.max(lh));
+                        }
+                        cur_w = 0;
+                        cur_lh = 0;
+                    }
+                    let piece = part.trim_end_matches('\r');
+                    if !piece.is_empty() {
+                        cur_w += m.text_width(piece, &st);
+                        cur_lh = cur_lh.max(lh);
+                    }
+                }
+                at = end;
+            }
+            if cur_w > 0 {
+                record_line(cur_w, cur_lh.max(m.line_height(&cell_style).max(1)));
+            }
+        } else {
+            let lh = m.line_height(&cell_style).max(1);
+            for line in cell.text.split('\n') {
+                let line = line.trim_end_matches('\r');
+                if line.is_empty() {
+                    continue;
+                }
+                let w_dev = m.text_width(line, &cell_style);
+                record_line(w_dev, lh);
+            }
+        }
+    };
+
+    for r in 0..frozen_end {
+        scan_row(src, r, &mut max_w);
+    }
+    for r in scroll_start..scroll_end {
+        scan_row(src, r, &mut max_w);
+    }
+
+    (max_w + AUTOFIT_PAD).clamp(MIN_COL_W, AUTOFIT_MAX_W.min(MAX_COL_W))
+}
+
 /// Height of the default grid row (and of the column-letter header) in `vp`, in device pixels.
 pub fn row_height(vp: &Viewport) -> i32 {
     vp.px(ROW_H)
@@ -1061,4 +1456,332 @@ pub fn col_name(mut i: usize) -> String {
         i = i / 26 - 1;
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::FixedMeasure;
+
+    struct MemGrid {
+        rows: Vec<Vec<Option<(String, Align, bool)>>>,
+        cols: usize,
+        col_axis: Axis,
+        row_axis: Axis,
+        frozen: (usize, usize),
+        merges: Vec<Merge>,
+    }
+
+    impl MemGrid {
+        fn new(data: Vec<Vec<(&str, Align, bool)>>) -> Self {
+            let cols = data.iter().map(Vec::len).max().unwrap_or(0);
+            let rows = data
+                .into_iter()
+                .map(|r| r.into_iter().map(|(t, a, n)| (!t.is_empty()).then(|| (t.to_string(), a, n))).collect())
+                .collect();
+            MemGrid {
+                rows,
+                cols,
+                col_axis: DEFAULT_COLS.clone(),
+                row_axis: DEFAULT_ROWS.clone(),
+                frozen: (0, 0),
+                merges: Vec::new(),
+            }
+        }
+    }
+
+    impl GridSource for MemGrid {
+        fn rows(&self) -> usize {
+            self.rows.len()
+        }
+        fn cols(&self) -> usize {
+            self.cols
+        }
+        fn cell(&mut self, row: usize, col: usize) -> Option<GridCell<'_>> {
+            let (text, align, number) = self.rows.get(row)?.get(col)?.as_ref()?;
+            Some(GridCell { align: *align, number: *number, ..GridCell::left(text) })
+        }
+        fn col_axis(&self) -> &Axis {
+            &self.col_axis
+        }
+        fn row_axis(&self) -> &Axis {
+            &self.row_axis
+        }
+        fn frozen(&self) -> (usize, usize) {
+            self.frozen
+        }
+        fn merges(&self) -> &[Merge] {
+            &self.merges
+        }
+    }
+
+    fn sel_rect(r0: usize, c0: usize, r1: usize, c1: usize) -> Selection {
+        let mut s = Selection::default();
+        s.press(Some(r0), Some(c0), false);
+        s.press(Some(r1), Some(c1), true);
+        s
+    }
+
+    #[test]
+    fn copy_markdown_single_row_emits_header_and_separator() {
+        let mut g = MemGrid::new(vec![vec![("Name", Align::Left, false), ("Qty", Align::Right, true)]]);
+        let sel = sel_rect(0, 0, 0, 1);
+        assert_eq!(copy_markdown(&mut g, &sel).as_deref(), Some("| Name | Qty |\n| --- | --- |"));
+    }
+
+    #[test]
+    fn copy_markdown_multi_row_detects_numeric_right_alignment() {
+        let mut g = MemGrid::new(vec![
+            vec![("Item", Align::Left, false), ("Price", Align::Left, false), ("Mixed", Align::Left, false)],
+            vec![("apple", Align::Left, false), ("3", Align::Right, true), ("10", Align::Right, true)],
+            vec![("pear", Align::Left, false), ("12.5", Align::Right, false), ("n/a", Align::Left, false)],
+            vec![("plum", Align::Left, false), ("", Align::Left, false), ("note", Align::Left, false)],
+        ]);
+        let sel = sel_rect(0, 0, 3, 2);
+        assert_eq!(
+            copy_markdown(&mut g, &sel).as_deref(),
+            Some(
+                "| Item | Price | Mixed |\n\
+                 | --- | ---: | --- |\n\
+                 | apple | 3 | 10 |\n\
+                 | pear | 12.5 | n/a |\n\
+                 | plum |  | note |"
+            )
+        );
+    }
+
+    #[test]
+    fn copy_markdown_escapes_pipes_and_collapses_newlines() {
+        let mut g = MemGrid::new(vec![
+            vec![("A|B", Align::Left, false), ("Note", Align::Left, false)],
+            vec![("x|y|z", Align::Left, false), ("line1\r\nline2\nline3\rline4", Align::Left, false)],
+        ]);
+        let sel = sel_rect(0, 0, 1, 1);
+        assert_eq!(
+            copy_markdown(&mut g, &sel).as_deref(),
+            Some("| A\\|B | Note |\n| --- | --- |\n| x\\|y\\|z | line1 line2 line3 line4 |")
+        );
+    }
+
+    #[test]
+    fn copy_markdown_skips_hidden_columns_and_rows() {
+        let mut g = MemGrid::new(vec![
+            vec![("H0", Align::Left, false), ("Secret", Align::Left, false), ("H2", Align::Left, false)],
+            vec![("skip", Align::Left, false), ("s", Align::Left, false), ("99", Align::Right, true)],
+            vec![("keep", Align::Left, false), ("s2", Align::Left, false), ("42", Align::Right, true)],
+        ]);
+        g.col_axis.set_width(1, 0);
+        g.row_axis.set_width(1, 0);
+        let sel = sel_rect(0, 0, 2, 2);
+        assert_eq!(
+            copy_markdown(&mut g, &sel).as_deref(),
+            Some("| H0 | H2 |\n| --- | ---: |\n| keep | 42 |")
+        );
+        // Selecting only a hidden column yields None.
+        assert_eq!(copy_markdown(&mut g, &sel_rect(0, 1, 2, 1)), None);
+    }
+
+    #[test]
+    fn axis_set_width_maintains_offsets_and_lookup() {
+        let mut axis = Axis::uniform(100);
+        axis.set_width(2, 160);
+        assert_eq!(axis.size(2), 160);
+        assert_eq!(axis.start(2), 200);
+        assert_eq!(axis.start(3), 360);
+        assert_eq!(axis.start(4), 460);
+        assert_eq!(axis.index_at(200), 2);
+        assert_eq!(axis.index_at(359), 2);
+        assert_eq!(axis.index_at(360), 3);
+
+        // Insert override before an existing one.
+        axis.set_width(0, 50);
+        assert_eq!(axis.start(0), 0);
+        assert_eq!(axis.start(1), 50);
+        assert_eq!(axis.start(2), 150);
+        assert_eq!(axis.start(3), 310);
+        assert_eq!(axis.index_at(49), 0);
+        assert_eq!(axis.index_at(50), 1);
+        assert_eq!(axis.index_at(150), 2);
+        assert_eq!(axis.index_at(309), 2);
+        assert_eq!(axis.index_at(310), 3);
+
+        // Reset override back to default removes it cleanly.
+        axis.set_width(2, 100);
+        assert_eq!(axis.size(2), 100);
+        assert_eq!(axis.start(2), 150);
+        assert_eq!(axis.start(3), 250);
+        assert_eq!(axis.index_at(249), 2);
+        assert_eq!(axis.index_at(250), 3);
+
+        // Hiding a column sets size to 0 and index_at skips it.
+        axis.set_width(1, 0);
+        assert!(axis.is_hidden(1));
+        assert_eq!(axis.start(2), 50);
+        assert_eq!(axis.index_at(50), 2);
+    }
+
+    #[test]
+    fn hit_col_divider_handles_edges_scroll_and_frozen_columns() {
+        let mut g = MemGrid::new(vec![vec![
+            ("A", Align::Left, false),
+            ("B", Align::Left, false),
+            ("C", Align::Left, false),
+        ]]);
+        let vp = Viewport::new(800, 400);
+        // Default metrics: HDR_W = 44, ROW_H = 20, COL_W = 110 -> right borders at 154, 264, 374.
+        assert_eq!(hit_col_divider(&g, &vp, 154, 10), Some(0));
+        assert_eq!(hit_col_divider(&g, &vp, 149, 10), Some(0));
+        assert_eq!(hit_col_divider(&g, &vp, 159, 10), Some(0));
+        assert_eq!(hit_col_divider(&g, &vp, 148, 10), None);
+        assert_eq!(hit_col_divider(&g, &vp, 264, 5), Some(1));
+        assert_eq!(hit_col_divider(&g, &vp, 374, 0), Some(2));
+        // Outside header strip or inside gutter: never hits.
+        assert_eq!(hit_col_divider(&g, &vp, 154, 20), None);
+        assert_eq!(hit_col_divider(&g, &vp, 154, -1), None);
+        assert_eq!(hit_col_divider(&g, &vp, 43, 10), None);
+
+        // Horizontal scroll shifts dividers left.
+        let scrolled = vp.scrolled(50, 0);
+        assert_eq!(hit_col_divider(&g, &scrolled, 104, 10), Some(0));
+        assert_eq!(hit_col_divider(&g, &scrolled, 214, 10), Some(1));
+
+        // Frozen col 0 stays fixed at 154 while col 1 scrolls to 204.
+        g.frozen = (0, 1);
+        let scrolled_f = vp.scrolled(60, 0);
+        assert_eq!(hit_col_divider(&g, &scrolled_f, 154, 10), Some(0));
+        assert_eq!(hit_col_divider(&g, &scrolled_f, 204, 10), Some(1));
+        assert_eq!(hit_col_divider(&g, &scrolled_f, 94, 10), None);
+    }
+
+    #[test]
+    fn autofit_col_width_measures_cells_ignores_spanning_merges_and_clamps() {
+        let huge = "X".repeat(300);
+        let mut g = MemGrid::new(vec![
+            vec![("Banner spanning multiple columns that should be ignored", Align::Left, false), ("", Align::Left, false), ("", Align::Left, false)],
+            vec![("", Align::Left, false), ("Medium cell text value", Align::Left, false), (huge.as_str(), Align::Left, false)],
+        ]);
+        g.merges.push(Merge { row: 0, col: 0, last_row: 0, last_col: 2 });
+        let vp = Viewport::new(800, 400);
+
+        // Col 0 only has header "A" (row 0 is a multi-column merge) -> clamps to MIN_COL_W.
+        assert_eq!(autofit_col_width(&mut g, 0, &vp, &FixedMeasure), MIN_COL_W);
+
+        // Col 1 fits "Medium cell text value" (22 chars * 12 * 0.55 = 146 + 16 = 162).
+        let w1 = autofit_col_width(&mut g, 1, &vp, &FixedMeasure);
+        assert!(w1 > 120 && w1 < 220, "unexpected col 1 width {w1}");
+
+        // Col 2 has a 300-char string -> clamped to AUTOFIT_MAX_W (480).
+        assert_eq!(autofit_col_width(&mut g, 2, &vp, &FixedMeasure), AUTOFIT_MAX_W);
+    }
+
+    #[test]
+    fn autofit_col_width_is_zoom_independent_and_handles_rich_runs_and_rotation() {
+        struct RichGrid {
+            rows: Vec<Vec<(String, i8)>>,
+            runs: Vec<((usize, usize), Vec<Run>)>,
+        }
+        impl GridSource for RichGrid {
+            fn rows(&self) -> usize {
+                self.rows.len()
+            }
+            fn cols(&self) -> usize {
+                self.rows.first().map_or(0, Vec::len)
+            }
+            fn cell(&mut self, row: usize, col: usize) -> Option<GridCell<'_>> {
+                let (text, angle) = self.rows.get(row)?.get(col)?;
+                (!text.is_empty()).then(|| GridCell { angle: *angle, ..GridCell::left(text) })
+            }
+            fn runs(&self, row: usize, col: usize) -> Option<&[Run]> {
+                self.runs.iter().find(|&((r, c), _)| *r == row && *c == col).map(|(_, v)| v.as_slice())
+            }
+        }
+
+        let big_font = CellFont {
+            size: 28,
+            family: Family::Sans,
+            bold: true,
+            italic: false,
+            underline: false,
+            strike: false,
+            color: None,
+        };
+        let mut g = RichGrid {
+            rows: vec![
+                vec![
+                    ("Zoom invariant label".into(), 0),
+                    ("BIG".into(), 0),
+                    ("Very Long Vertical Header Text That Should Stay Compact".into(), 90),
+                ],
+                vec![
+                    ("plain".into(), 0),
+                    ("BIG small".into(), 0),
+                    ("ok".into(), 0),
+                ],
+            ],
+            runs: vec![(
+                (1, 1),
+                vec![
+                    Run { end: 3, font: Some(big_font) },
+                    Run { end: 9, font: None },
+                ],
+            )],
+        };
+
+        // 1. Zoom independence: identical logical width across 25%..200% zoom.
+        let base_vp = Viewport::new(800, 400);
+        let w_100 = autofit_col_width(&mut g, 0, &base_vp, &FixedMeasure);
+        for z in [0.25_f32, 0.5, 1.0, 1.25, 2.0] {
+            assert_eq!(
+                autofit_col_width(&mut g, 0, &base_vp.zoomed(z), &FixedMeasure),
+                w_100,
+                "autofit must not vary with zoom={z}"
+            );
+        }
+
+        // 2. Rich-text runs: 28px bold "BIG" + 12px " small" must widen col 1 beyond plain 12px width.
+        let plain_est = (FixedMeasure.text_width("BIG small", &TextStyle::sized(FONT)) + AUTOFIT_PAD).max(MIN_COL_W);
+        let rich_w = autofit_col_width(&mut g, 1, &base_vp, &FixedMeasure);
+        assert!(rich_w > plain_est + 15, "rich runs must widen column: rich={rich_w} vs plain={plain_est}");
+
+        // 3. 90-degree rotated header projects width via line height instead of exploding to 480px.
+        let rot_w = autofit_col_width(&mut g, 2, &base_vp, &FixedMeasure);
+        assert!(rot_w < 80, "90-degree rotated header should stay compact, got {rot_w}");
+    }
+
+    #[test]
+    fn copy_markdown_escapes_backslashes_and_enforces_copy_cap() {
+        let mut g = MemGrid::new(vec![
+            vec![("Expr", Align::Left, false), ("Path", Align::Left, false)],
+            vec![(r"foo\|bar", Align::Left, false), (r"C:\dir\", Align::Left, false)],
+            vec![(r"foo\\|bar", Align::Left, false), (r"C:\dir\\", Align::Left, false)],
+        ]);
+        let md = copy_markdown(&mut g, &sel_rect(0, 0, 2, 1)).unwrap();
+        assert_eq!(
+            md,
+            "| Expr | Path |\n\
+             | --- | --- |\n\
+             | foo\\\\\\|bar | C:\\dir\\\\ |\n\
+             | foo\\\\\\\\\\|bar | C:\\dir\\\\ |"
+        );
+
+        // Byte cap: huge table stops cleanly at COPY_CAP without partial rows.
+        struct HugeGrid {
+            cell: String,
+        }
+        impl GridSource for HugeGrid {
+            fn rows(&self) -> usize {
+                10_000
+            }
+            fn cols(&self) -> usize {
+                2
+            }
+            fn cell(&mut self, _row: usize, _col: usize) -> Option<GridCell<'_>> {
+                Some(GridCell::left(&self.cell))
+            }
+        }
+        let mut huge = HugeGrid { cell: "x".repeat(1024) };
+        let capped = copy_markdown(&mut huge, &sel_rect(0, 0, 9_999, 1)).unwrap();
+        assert!(capped.len() <= super::super::select::COPY_CAP, "len={}", capped.len());
+        assert!(capped.ends_with(" |"), "capped markdown must end on a complete row");
+    }
 }

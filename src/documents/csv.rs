@@ -15,7 +15,7 @@ use std::path::Path;
 
 use crate::documents::FileBytes;
 
-use super::grid::{self, CondLook, GridCell, GridSource};
+use super::grid::{self, Axis, CondLook, GridCell, GridSource};
 use super::platform::Platform;
 use super::row_index::{ByteMark, RowIndex, Scan};
 use super::sheet::CellPreviewBar;
@@ -41,6 +41,13 @@ const SEARCH_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum hits returned by `Ctrl+F` search.
 const SEARCH_MAX_HITS: usize = 500;
 
+#[derive(Clone, Copy)]
+struct ColDrag {
+    col: usize,
+    start_content_x: i32,
+    start_w: i32,
+}
+
 pub struct CsvDocument {
     map: Option<FileBytes>,
     start: usize,
@@ -55,6 +62,10 @@ pub struct CsvDocument {
     search_hits: Vec<(usize, usize)>,
     platform: &'static Platform,
     preview_bar: CellPreviewBar,
+    /// Lazily cloned column-width axis once the user resizes a column.
+    col_axis: Option<Axis>,
+    /// Active column-divider drag anchored in content X coordinates.
+    col_drag: Option<ColDrag>,
 }
 
 /// Splits CSV into records, one row each (a quoted field may hold line breaks).
@@ -108,6 +119,8 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
         search_hits: Vec::new(),
         platform: ctx.host.platform,
         preview_bar: CellPreviewBar::default(),
+        col_axis: None,
+        col_drag: None,
     };
     // The first record gives the grid its columns before the first paint; wider rows
     // found while scrolling widen it.
@@ -286,9 +299,24 @@ impl CsvDocument {
         self.index.rows_estimate(self.bytes().len()) as usize
     }
 
+    fn apply_col_width(&mut self, col: usize, width: i32) {
+        let width = width.clamp(grid::MIN_COL_W, grid::MAX_COL_W);
+        let axis = self.col_axis.get_or_insert_with(|| grid::DEFAULT_COLS.clone());
+        axis.set_width(col, width);
+    }
+
     fn handle_click(&mut self, vp: &Viewport, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
         if self.preview_bar.handle_bar_click(x, y, self.platform) {
             return Some(*vp);
+        }
+        if !ctrl && !shift {
+            if let Some(col) = grid::hit_col_divider(self, vp, x, y) {
+                let cur_w = self.col_axis().size(col);
+                let (_, frozen_cols) = self.frozen();
+                let start_content_x = if col < frozen_cols { x } else { x.saturating_add(vp.scroll_x) };
+                self.col_drag = Some(ColDrag { col, start_content_x, start_w: cur_w });
+                return Some(*vp);
+            }
         }
         if !super::page_stack::legacy_chrome() && !ctrl {
             if shift {
@@ -318,6 +346,9 @@ impl GridSource for CsvDocument {
     }
     fn cols(&self) -> usize {
         self.cache.cols
+    }
+    fn col_axis(&self) -> &Axis {
+        self.col_axis.as_ref().unwrap_or(&grid::DEFAULT_COLS)
     }
     fn cell(&mut self, row: usize, col: usize) -> Option<GridCell<'_>> {
         if !self.load(row) {
@@ -376,6 +407,50 @@ impl Document for CsvDocument {
 
     fn click_with(&mut self, vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
         self.handle_click(vp, x, y, ctrl, shift)
+    }
+
+    fn resize_cursor_at(&mut self, vp: &Viewport, x: i32, y: i32) -> bool {
+        if self.col_drag.is_some() {
+            return true;
+        }
+        if self.preview_bar.over_bar(x, y) {
+            return false;
+        }
+        grid::hit_col_divider(self, vp, x, y).is_some()
+    }
+
+    fn drag(&mut self, vp: &Viewport, x: i32, _y: i32) -> bool {
+        let Some(drag) = self.col_drag else {
+            return false;
+        };
+        let (_, frozen_cols) = self.frozen();
+        let cur_content_x = if drag.col < frozen_cols { x } else { x.saturating_add(vp.scroll_x) };
+        let delta = cur_content_x.saturating_sub(drag.start_content_x);
+        let delta_logical = (delta as f32 / vp.factor().max(0.01)).round() as i32;
+        let next_w = (drag.start_w + delta_logical).clamp(grid::MIN_COL_W, grid::MAX_COL_W);
+        self.apply_col_width(drag.col, next_w);
+        true
+    }
+
+    fn release_drag(&mut self) {
+        self.col_drag = None;
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.col_drag.is_some()
+    }
+
+    fn double_click_special(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> bool {
+        if self.preview_bar.over_bar(x, y) {
+            return false;
+        }
+        let Some(col) = grid::hit_col_divider(self, vp, x, y) else {
+            return false;
+        };
+        self.col_drag = None;
+        let width = grid::autofit_col_width(self, col, vp, measure);
+        self.apply_col_width(col, width);
+        true
     }
 
     fn search(&mut self, query: &str, vp: &Viewport, _m: &dyn Measure) -> Vec<SearchHit> {
@@ -581,5 +656,62 @@ mod tests {
         let f_closed = doc.view(&vp, &FixedMeasure);
         assert!(!f_closed.texts().contains(&"复制"), "{:?}", f_closed.texts());
         assert!(!f_closed.texts().contains(&"B3"), "{:?}", f_closed.texts());
+    }
+
+    #[test]
+    fn column_drag_resize_and_double_click_autofit() {
+        struct Clean(std::path::PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "qlite-csv-col-resize-{}-{}.csv",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let body = "id,description\n1,A noticeably wider CSV column value for autofit testing\n2,ok\n";
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        let _clean = Clean(path.clone());
+
+        let mut doc = open(&path, &OpenContext::default()).unwrap();
+        let vp = Viewport::new(800, 400);
+        let f0 = doc.view(&vp, &FixedMeasure);
+        // 44 gutter + 2 * 110 default columns = 264.
+        assert_eq!(f0.extent.width, 264);
+
+        // Col 0 right border at x = 154 inside the 20px header strip.
+        assert!(doc.resize_cursor_at(&vp, 154, 10));
+        assert!(!doc.resize_cursor_at(&vp, 100, 10));
+        assert!(!doc.resize_cursor_at(&vp, 154, 25));
+
+        // Drag col 0 wider by +50px.
+        assert!(!doc.is_dragging());
+        assert!(doc.click(&vp, &FixedMeasure, 154, 10).is_some());
+        assert!(doc.is_dragging());
+        assert!(doc.drag(&vp, 204, 10));
+        doc.release_drag();
+        assert!(!doc.is_dragging());
+        assert!(!doc.drag(&vp, 250, 10));
+        let f1 = doc.view(&vp, &FixedMeasure);
+        assert_eq!(f1.extent.width, f0.extent.width + 50);
+
+        // Scrolled drag tracks content X cleanly across scroll_x changes.
+        let scrolled = vp.scrolled(30, 0);
+        // Col 0 right border at 44 + 160 - 30 = 174.
+        assert!(doc.click(&scrolled, &FixedMeasure, 174, 10).is_some());
+        assert!(doc.drag(&scrolled, 154, 10));
+        // If scroll_x clamps by -20 to 10, holding x=174 keeps the shrunk width (140).
+        assert!(doc.drag(&vp.scrolled(10, 0), 174, 10));
+        doc.release_drag();
+        assert_eq!(doc.view(&vp, &FixedMeasure).extent.width, f0.extent.width + 30);
+
+        // Col 1 right border is now at 44 + 140 + 110 = 294; double-click auto-fits it.
+        assert!(doc.double_click_special(&vp, &FixedMeasure, 294, 10));
+        let f2 = doc.view(&vp, &FixedMeasure);
+        assert!(f2.extent.width > f1.extent.width + 130, "expected col 1 autofit: {} -> {}", f1.extent.width, f2.extent.width);
     }
 }

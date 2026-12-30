@@ -74,6 +74,11 @@ static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static PREVIEW_KEY: AtomicU32 = AtomicU32::new(vk_space_packed());
 /// `[apps] space_to_app`: plain Space also reaches File Pilot and One Commander.
 static SPACE_TO_APP: AtomicBool = AtomicBool::new(false);
+/// Whether the Helper is paused from the tray (checked lock-free on the keyboard hook thread).
+static HELPER_PAUSED: AtomicBool = AtomicBool::new(false);
+/// Cooldown timestamp for the global `Ctrl+Alt+Space` clipboard preview hotkey.
+static LAST_CLIPBOARD_HOTKEY: AtomicU64 = AtomicU64::new(0);
+const CLIPBOARD_HOTKEY_GAP_MS: u64 = 400;
 /// Posted to [`PIN_WINDOW`]: WPARAM 1 hooks the mouse, 0 unhooks it.
 const WM_WATCH_CLICKS: u32 = WM_APP + 2;
 
@@ -348,6 +353,48 @@ fn in_untrusted_temp_full(path: &Path) -> bool {
 /// or `LocalLow` writable directory.
 pub(super) fn is_untrusted_temp_path(path: &Path) -> bool {
     in_untrusted_temp_full(path)
+}
+
+/// Shared check for `decoder_broker.rs`: true if `path` lies inside QView's ephemeral
+/// `%LOCALAPPDATA%\QView\clipboard_preview` staging folder (lexical or canonicalized),
+/// preventing edits from overwriting ephemeral clipboard previews.
+pub(super) fn is_clipboard_staging_path(path: &Path) -> bool {
+    if let Some(dir) = clipboard_preview_dir() {
+        if path_under_ci(path, &dir) {
+            return true;
+        }
+        if let Ok(canon) = std::fs::canonicalize(&dir) {
+            if path_under_ci(path, &canon) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Shared per-PID authorization check for `decoder_broker.rs`: true ONLY if `path`
+/// (without `ParentDir`) matches or lies under a file or folder this Helper explicitly
+/// handed to the live Viewer `pid` in `SHOWN_TO_VIEWER` (never consulting cross-PID
+/// entries or global `GIVEN_BY_US`). Pure in-memory / process-handle check (zero disk/SMB I/O).
+pub(super) fn is_authorized_viewer_path_for_pid(pid: u32, path: &Path) -> bool {
+    if pid == 0 || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let norm = strip_verbatim(path);
+    let text = norm.to_string_lossy();
+    let table = SHOWN_TO_VIEWER.lock().unwrap_or_else(|e| e.into_inner());
+    table
+        .iter()
+        .find(|v| v.pid == pid && v.alive())
+        .is_some_and(|v| {
+            v.paths.iter().any(|shown| {
+                let shown_norm = strip_verbatim(shown);
+                let shown_text = shown_norm.to_string_lossy();
+                qlite::helper::grant::same(&shown_text, &text)
+                    || qlite::helper::grant::child_under_dir(&shown_text, &text).is_some()
+                    || path_under_ci(&norm, &shown_norm)
+            })
+        })
 }
 
 /// Shared check for `decoder_broker.rs`: true if `path` matches or lies under a file or folder
@@ -984,16 +1031,30 @@ fn navigate_sibling(req: SiblingRequest) -> bool {
                 let _ = win_instance::send(target_hwnd, SIBLING_EMPTY, None);
                 return;
             };
-            let delivered = if is_contained {
-                super::container::deliver_to(pid, target_hwnd, How::Show, &next_path)
+            let (delivered, prompted) = if is_contained {
+                super::container::deliver_to_detailed(pid, target_hwnd, How::Show, &next_path)
             } else {
-                Delivered::Answered(win_instance::send_answer(target_hwnd, SHOW_PATH, Some(&next_path)))
+                match win_instance::send_value(target_hwnd, SHOW_PATH, Some(&next_path)) {
+                    Ok(0) => (Delivered::Answered(win_instance::Answer::No), false),
+                    Ok(qlite::handover::HANDOVER_PROMPTED) => {
+                        (Delivered::Answered(win_instance::Answer::Yes), true)
+                    }
+                    Ok(_) => (Delivered::Answered(win_instance::Answer::Yes), false),
+                    Err(silence) => (Delivered::Answered(silence), false),
+                }
             };
+            if prompted {
+                unsafe {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+            }
             if delivered == Delivered::Answered(win_instance::Answer::Yes) {
                 super::container::dismiss_asks(pid);
-                super::copy_out::note_shown(pid, &next_path);
+                if !prompted {
+                    super::copy_out::note_shown(pid, &next_path);
+                }
                 note_viewer_shown(pid, &next_path);
-                if !win_instance::is_pinned(target_hwnd) {
+                if !prompted && !win_instance::is_pinned(target_hwnd) {
                     post(Event::ViewerNavigated(next_path));
                 }
             }
@@ -1212,6 +1273,7 @@ pub fn run() {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
         create_pin_window(hinst);
+        create_cli_gate_window(hinst);
         // Foreground changes, to say once when a switched-on file manager runs as
         // administrator (the keyboard hook never hears from it then). Out of context, so it
         // runs on this thread's message loop and loads nothing into other processes.
@@ -1311,6 +1373,75 @@ unsafe fn create_pin_window(hinst: HINSTANCE) {
     }
 }
 
+/// UIPI-protected message-only window (`CLI_GATE_WINDOW_CLASS`) that intentionally does NOT
+/// allow Low-Integrity or AppContainer `WM_COPYDATA`. Only Medium-integrity CLI / "Open With"
+/// stubs can reach it to hand off a file into a Helper-managed AppContainer Viewer.
+unsafe fn create_cli_gate_window(hinst: HINSTANCE) {
+    let class: Vec<u16> = qlite::handover::CLI_GATE_WINDOW_CLASS
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(cli_gate_proc),
+        hInstance: hinst,
+        lpszClassName: windows::core::PCWSTR(class.as_ptr()),
+        ..Default::default()
+    };
+    RegisterClassExW(&wc);
+    let _ = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        windows::core::PCWSTR(class.as_ptr()),
+        windows::core::PCWSTR::null(),
+        WINDOW_STYLE(0),
+        0,
+        0,
+        0,
+        0,
+        HWND_MESSAGE,
+        None,
+        hinst,
+        None,
+    );
+}
+
+extern "system" fn cli_gate_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_COPYDATA {
+        let Some((tag, Some(path))) = (unsafe { win_instance::received(lparam) }) else {
+            return LRESULT(0);
+        };
+        if tag == qlite::handover::CLI_OPEN_PATH {
+            if let Some(valid) = intake::preview_path(&path.to_string_lossy()) {
+                post(Event::OpenCliPath(valid));
+                return LRESULT(1);
+            }
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Medium-integrity CLI / "Open With" stub -> resident Helper's UIPI-protected CLI gate.
+/// Returns `true` when the Helper accepted the path and will open it in an AppContainer Viewer.
+pub fn forward_cli_open(path: &Path) -> bool {
+    let class: Vec<u16> = qlite::handover::CLI_GATE_WINDOW_CLASS
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let gate = unsafe {
+        FindWindowExW(
+            HWND_MESSAGE,
+            None,
+            windows::core::PCWSTR(class.as_ptr()),
+            windows::core::PCWSTR::null(),
+        )
+        .ok()
+        .filter(|h| !h.0.is_null())
+    };
+    let Some(gate) = gate else { return false };
+    win_instance::send(gate, qlite::handover::CLI_OPEN_PATH, Some(path))
+}
+
 extern "system" fn pin_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_WATCH_CLICKS {
         unsafe { set_mouse_hook(wparam.0 != 0) };
@@ -1391,7 +1522,9 @@ extern "system" fn pin_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 | Request::File(_)
                 | Request::WordPdf(_)
                 | Request::PluginConvert(_)
-                | Request::ShellIcon(_),
+                | Request::ShellIcon(_)
+                | Request::SaveDoc(_)
+                | Request::OcrImage(_),
             )
             | None => false,
         };
@@ -1729,9 +1862,16 @@ impl ViewerProcess for Win32 {
                     return Delivery::NoViewer;
                 }
                 // One in the AppContainer can't open the file by name: the handle goes with the path.
-                let delivered = match running {
-                    Kind::Contained => super::container::deliver_to(pid, hwnd, How::Show, path),
-                    _ => Delivered::Answered(win_instance::send_answer(hwnd, SHOW_PATH, Some(path))),
+                let (delivered, prompted) = match running {
+                    Kind::Contained => super::container::deliver_to_detailed(pid, hwnd, How::Show, path),
+                    _ => match win_instance::send_value(hwnd, SHOW_PATH, Some(path)) {
+                        Ok(0) => (Delivered::Answered(win_instance::Answer::No), false),
+                        Ok(qlite::handover::HANDOVER_PROMPTED) => {
+                            (Delivered::Answered(win_instance::Answer::Yes), true)
+                        }
+                        Ok(_) => (Delivered::Answered(win_instance::Answer::Yes), false),
+                        Err(silence) => (Delivered::Answered(silence), false),
+                    },
                 };
                 let answer = match delivered {
                     Delivered::Answered(answer) => answer,
@@ -1760,6 +1900,18 @@ impl ViewerProcess for Win32 {
                         super::container::dismiss_asks(pid);
                         return Delivery::NoViewer;
                     }
+                }
+                if prompted {
+                    // Viewer opened an unsaved-changes confirmation modal and kept its file open:
+                    // grant foreground focus without killing or re-spawning it, and authorize
+                    // `path` in case the user confirms the switch.
+                    unsafe {
+                        let _ = AllowSetForegroundWindow(pid);
+                    }
+                    debug::emit(|| DebugEvent::Trace { step: "handover: Viewer prompted unsaved edits" });
+                    note_viewer_shown(pid, path);
+                    self.watch_window(hwnd);
+                    return Delivery::Delivered;
                 }
                 debug::emit(|| DebugEvent::Handover { file: path });
                 // A "Load the pictures?" box asked about the file it showed before.
@@ -1834,6 +1986,15 @@ impl ViewerProcess for Win32 {
     fn close(&mut self) -> Delivery {
         match win_instance::viewer_window() {
             Some(hwnd) => {
+                // Allow the Viewer to take foreground focus if WM_CLOSE opens an unsaved-edit
+                // confirmation modal instead of closing immediately.
+                let mut pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid != 0 && pid != std::process::id() {
+                        let _ = AllowSetForegroundWindow(pid);
+                    }
+                }
                 win_instance::close(hwnd);
                 Delivery::Delivered
             }
@@ -1924,6 +2085,7 @@ impl Tray for Win32 {
         tray::notify(text);
     }
     fn set_paused(&mut self, paused: bool) {
+        HELPER_PAUSED.store(paused, Ordering::Relaxed);
         tray::set_paused(paused);
     }
     fn set_startup(&mut self, command: Option<&str>) {
@@ -1931,6 +2093,35 @@ impl Tray for Win32 {
     }
     fn open_settings(&mut self) {
         open_settings_window(None, false);
+    }
+    fn preview_clipboard(&mut self) {
+        match capture_clipboard_to_staging() {
+            ClipboardCapture::Ready(path) => {
+                unsafe {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                }
+                let delivery = self.hand_over(&path);
+                if delivery != Delivery::Delivered {
+                    if delivery == Delivery::Starting {
+                        if let Some(ev) = self.ready_event {
+                            unsafe {
+                                let _ = WaitForSingleObject(ev, 1000);
+                            }
+                            if self.hand_over(&path) == Delivery::Delivered {
+                                return;
+                            }
+                        }
+                    }
+                    self.start(&path, false);
+                }
+            }
+            ClipboardCapture::Empty => {
+                self.notice("剪贴板当前为空或不包含文本/图片内容");
+            }
+            ClipboardCapture::Failed => {
+                self.notice("无法读取当前剪贴板内容，请稍后重试");
+            }
+        }
     }
     fn save_setting(&mut self, change: &qlite::settings::Change) {
         if let Some(path) = qlite::settings::default_path() {
@@ -2066,6 +2257,18 @@ extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESU
             }
             let preview_key = Hotkey::unpack(PREVIEW_KEY.load(Ordering::Relaxed));
             let vk = VIRTUAL_KEY(k.vkCode as u16);
+            // Global Ctrl+Alt+Space: preview current clipboard content from any window
+            // (skipped while paused or if the user bound Ctrl+Alt+Space as their main preview key;
+            // avoids conflicts with VS Code parameter hints Ctrl+Shift+Space and CJK IME toggles).
+            if vk == VK_SPACE && !HELPER_PAUSED.load(Ordering::Relaxed) {
+                let held = key_modifiers(k);
+                if held.ctrl && held.alt && !held.shift && !held.win && !preview_key.matches(vk.0, held) {
+                    if take_cooldown(&LAST_CLIPBOARD_HOTKEY, CLIPBOARD_HOTKEY_GAP_MS) {
+                        post(Event::Tray(TrayCommand::PreviewClipboard));
+                    }
+                    return CallNextHookEx(None, code, wparam, lparam);
+                }
+            }
             // The modifiers are read only for the keys the Helper cares about.
             let key = if vk.0 == preview_key.vk {
                 let held = key_modifiers(k);
@@ -2424,6 +2627,686 @@ unsafe fn known_path(id: &GUID) -> Option<PathBuf> {
     path.map(PathBuf::from)
 }
 
+// ---- Global Clipboard Preview (`Ctrl+Alt+Space` / tray menu) ------------------------------
+
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_JSON_DEPTH: usize = 128;
+
+enum ClipboardCapture {
+    Ready(PathBuf),
+    Empty,
+    Failed,
+}
+
+struct JsonPretty<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    out: String,
+}
+
+impl<'a> JsonPretty<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            out: String::with_capacity(src.len().saturating_add(src.len() / 4)),
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn push_indent(&mut self, depth: usize) {
+        for _ in 0..depth {
+            self.out.push_str("  ");
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<()> {
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.parse_object(depth),
+            b'[' => self.parse_array(depth),
+            b'"' => self.parse_string(),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            b't' => self.parse_literal(b"true"),
+            b'f' => self.parse_literal(b"false"),
+            b'n' => self.parse_literal(b"null"),
+            _ => None,
+        }
+    }
+
+    fn parse_literal(&mut self, lit: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..)?.starts_with(lit) {
+            self.out.push_str(std::str::from_utf8(lit).ok()?);
+            self.pos += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<()> {
+        let start = self.pos;
+        if self.peek()? != b'"' {
+            return None;
+        }
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                self.out.push_str(&self.src[start..self.pos]);
+                return Some(());
+            } else if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos)?;
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                        self.pos += 1;
+                    }
+                    b'u' => {
+                        self.pos += 1;
+                        for _ in 0..4 {
+                            let h = *self.bytes.get(self.pos)?;
+                            if !h.is_ascii_hexdigit() {
+                                return None;
+                            }
+                            self.pos += 1;
+                        }
+                    }
+                    _ => return None,
+                }
+            } else if b < 0x20 {
+                return None;
+            } else {
+                let ch = self.src[self.pos..].chars().next()?;
+                self.pos += ch.len_utf8();
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<()> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek()? {
+            b'0' => {
+                self.pos += 1;
+            }
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        self.out.push_str(&self.src[start..self.pos]);
+        Some(())
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<()> {
+        if depth >= MAX_JSON_DEPTH {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.out.push_str("{}");
+            return Some(());
+        }
+        self.out.push_str("{\n");
+        loop {
+            self.skip_ws();
+            self.push_indent(depth + 1);
+            self.parse_string()?;
+            self.skip_ws();
+            if self.peek()? != b':' {
+                return None;
+            }
+            self.pos += 1;
+            self.out.push_str(": ");
+            self.parse_value(depth + 1)?;
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                    self.out.push_str(",\n");
+                }
+                b'}' => {
+                    self.pos += 1;
+                    self.out.push('\n');
+                    self.push_indent(depth);
+                    self.out.push('}');
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<()> {
+        if depth >= MAX_JSON_DEPTH {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.out.push_str("[]");
+            return Some(());
+        }
+        self.out.push_str("[\n");
+        loop {
+            self.skip_ws();
+            self.push_indent(depth + 1);
+            self.parse_value(depth + 1)?;
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                    self.out.push_str(",\n");
+                }
+                b']' => {
+                    self.pos += 1;
+                    self.out.push('\n');
+                    self.push_indent(depth);
+                    self.out.push(']');
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// Validates a JSON object (`{...}`) or array (`[...]`) and pretty-prints it with 2-space
+/// indentation (pure Rust, depth-capped against pathological nesting).
+fn pretty_print_json(text: &str) -> Option<String> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if !matches!(trimmed.as_bytes().first(), Some(b'{' | b'[')) {
+        return None;
+    }
+    let mut p = JsonPretty::new(trimmed);
+    p.parse_value(0)?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return None;
+    }
+    p.out.push('\n');
+    Some(p.out)
+}
+
+fn looks_like_markdown(text: &str) -> bool {
+    for raw_line in text.lines().take(200) {
+        let line = raw_line.trim_start();
+        if line.starts_with("```") {
+            return true;
+        }
+        if line.starts_with('#') {
+            let hashes = line.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hashes)
+                && line.as_bytes().get(hashes) == Some(&b' ')
+                && line.len() > hashes + 1
+            {
+                return true;
+            }
+        }
+        if line.starts_with("- [ ] ")
+            || line.starts_with("- [x] ")
+            || line.starts_with("- [X] ")
+            || line.starts_with("* [ ] ")
+            || line.starts_with("* [x] ")
+            || line.starts_with("* [X] ")
+        {
+            return true;
+        }
+        if line.contains('|') && line.contains("---") {
+            let stripped = line.trim();
+            if stripped.starts_with('|')
+                && stripped
+                    .chars()
+                    .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+            {
+                return true;
+            }
+        }
+        if let Some(first) = raw_line.find("**") {
+            let rest = &raw_line[first + 2..];
+            if let Some(second) = rest.find("**") {
+                if second > 0 && !rest[..second].trim().is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Classifies clipboard text into `(extension, formatted_text)`:
+/// - Valid JSON object/array -> `("json", pretty_printed_2_spaces)`
+/// - HTML / XML documents -> `("html", ...)` / `("xml", ...)`
+/// - Markdown heuristics (headings, code fences, task items, tables, bold) -> `("md", ...)`
+/// - Everything else -> `("txt", ...)`
+pub fn classify_clipboard_text(text: &str) -> (&'static str, String) {
+    if let Some(pretty) = pretty_print_json(text) {
+        return ("json", pretty);
+    }
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let head_lower: String = trimmed.chars().take(64).collect::<String>().to_ascii_lowercase();
+    if head_lower.starts_with("<!doctype html") || head_lower.starts_with("<html") {
+        return ("html", text.to_string());
+    }
+    if head_lower.starts_with("<?xml") {
+        return ("xml", text.to_string());
+    }
+    if looks_like_markdown(trimmed) {
+        return ("md", text.to_string());
+    }
+    ("txt", text.to_string())
+}
+
+/// Wraps a Windows clipboard `CF_DIB` / `CF_DIBV5` buffer with a 14-byte `BITMAPFILEHEADER`
+/// to form a valid `.bmp` that WIC decodes natively without extra image encoders.
+fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    const BI_RGB: u32 = 0;
+    const BI_RLE8: u32 = 1;
+    const BI_RLE4: u32 = 2;
+    const BI_BITFIELDS: u32 = 3;
+    const BI_ALPHABITFIELDS: u32 = 6;
+
+    if dib.len() < 40 || dib.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    if bi_size < 40 || bi_size > dib.len() {
+        return None;
+    }
+    let width = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
+    let height = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
+    let bi_planes = u16::from_le_bytes([dib[12], dib[13]]);
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    let size_image = u32::from_le_bytes([dib[20], dib[21], dib[22], dib[23]]);
+    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
+
+    if bi_planes != 1 {
+        return None;
+    }
+    if width <= 0 || width > 32_768 || height == 0 || height.unsigned_abs() > 32_768 {
+        return None;
+    }
+    if !matches!(bit_count, 1 | 4 | 8 | 16 | 24 | 32) {
+        return None;
+    }
+    if !matches!(
+        compression,
+        BI_RGB | BI_RLE8 | BI_RLE4 | BI_BITFIELDS | BI_ALPHABITFIELDS
+    ) {
+        return None;
+    }
+
+    let extra_masks: usize = if bi_size == 40 && compression == BI_BITFIELDS {
+        12
+    } else if bi_size == 40 && compression == BI_ALPHABITFIELDS {
+        16
+    } else {
+        0
+    };
+    let palette_entries: usize = if bit_count <= 8 {
+        let max_entries = 1u32 << bit_count;
+        if clr_used > max_entries {
+            return None;
+        }
+        if clr_used > 0 {
+            clr_used as usize
+        } else {
+            max_entries as usize
+        }
+    } else if (bi_size == 40 || bi_size >= 52)
+        && (compression == BI_BITFIELDS || compression == BI_ALPHABITFIELDS)
+    {
+        // For BITMAPINFOHEADER (40) masks travel in `extra_masks`; for BITMAPV2/V3/V4/V5
+        // (>= 52) the channel masks are embedded inside the header itself (fixing CF_DIBV5
+        // payloads that still set biClrUsed = 3).
+        0
+    } else {
+        if clr_used > 256 {
+            return None;
+        }
+        clr_used as usize
+    };
+    let palette_bytes = palette_entries.checked_mul(4)?;
+    let pixel_offset_in_dib = bi_size.checked_add(extra_masks)?.checked_add(palette_bytes)?;
+    if pixel_offset_in_dib >= dib.len() {
+        return None;
+    }
+
+    let total_size = 14usize.checked_add(dib.len())?;
+    let bf_size = u32::try_from(total_size).ok()?;
+    let bf_off_bits = u32::try_from(14usize.checked_add(pixel_offset_in_dib)?).ok()?;
+
+    let mut out = Vec::with_capacity(total_size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&bf_size.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&bf_off_bits.to_le_bytes());
+    out.extend_from_slice(dib);
+
+    if size_image == 0
+        && (compression == BI_RGB || compression == BI_BITFIELDS || compression == BI_ALPHABITFIELDS)
+    {
+        let row_bits = (width as u64).checked_mul(bit_count as u64)?;
+        let stride = row_bits.checked_add(31)? / 32 * 4;
+        let expected = stride.checked_mul(height.unsigned_abs() as u64)?;
+        let available = (dib.len() - pixel_offset_in_dib) as u64;
+        if expected <= available {
+            if let Ok(sz) = u32::try_from(expected) {
+                out[14 + 20..14 + 24].copy_from_slice(&sz.to_le_bytes());
+            }
+        }
+    }
+    Some(out)
+}
+
+fn clipboard_preview_dir() -> Option<PathBuf> {
+    qlite::settings::log_dir().map(|d| d.join("clipboard_preview"))
+}
+
+fn is_reparse_point_path(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0)
+}
+
+fn stage_clipboard_file(stem: &str, ext: &str, bytes: &[u8]) -> Option<PathBuf> {
+    use std::io::Write as _;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    static CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let parent_dir = qlite::settings::log_dir()?;
+    if is_reparse_point_path(&parent_dir) {
+        return None;
+    }
+    let dir = clipboard_preview_dir()?;
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return None;
+        }
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let dir_meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !dir_meta.is_dir() || (dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return None;
+    }
+
+    // Snapshot paths currently held by live Viewers (including pinned clipboard previews)
+    // so cleanup never deletes an open clipboard staging file out from under the user.
+    let active_paths: Vec<PathBuf> = {
+        let table = SHOWN_TO_VIEWER.lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .iter()
+            .filter(|v| v.alive())
+            .flat_map(|v| v.paths.iter().cloned())
+            .collect()
+    };
+
+    // Clean up prior staging files strictly inside `%LOCALAPPDATA%\QView\clipboard_preview`.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_file() && !t.is_symlink()) {
+                continue;
+            }
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| {
+                !m.is_file() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            }) {
+                continue;
+            }
+            if active_paths
+                .iter()
+                .any(|shown| qlite::handover::same_file(shown, &path))
+            {
+                continue;
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    let primary = dir.join(format!("{stem}.{ext}"));
+    let mut opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&primary)
+        .map(|f| (primary, f));
+
+    // If an open/pinned Preview keeps the prior staging file in use, fall back to a
+    // fresh sequenced filename in the same QView staging folder.
+    if opened.is_err() {
+        for _ in 0..16 {
+            let seq = CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let fallback = dir.join(format!("{stem}_{seq}.{ext}"));
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(&fallback)
+            {
+                opened = Ok((fallback, f));
+                break;
+            }
+        }
+    }
+
+    let (path, mut file) = opened.ok()?;
+    if file.write_all(bytes).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(path)
+}
+
+unsafe fn read_clipboard_bytes(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
+    use windows::Win32::{
+        Foundation::HGLOBAL,
+        System::{
+            DataExchange::GetClipboardData,
+            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+        },
+    };
+    let h = GetClipboardData(format).ok()?;
+    let g = HGLOBAL(h.0);
+    let size = GlobalSize(g);
+    if size == 0 || size > max_bytes {
+        return None;
+    }
+    let ptr = GlobalLock(g) as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+    let _ = GlobalUnlock(g);
+    Some(bytes)
+}
+
+/// Decodes a UTF-16 slice up to the first NUL terminator and at most `max_utf8_bytes` of valid
+/// UTF-8 without splitting UTF-16 surrogate pairs. Returns `(decoded_text, was_truncated)`.
+fn decode_utf16_bounded(
+    units: &[u16],
+    truncated_input: bool,
+    max_utf8_bytes: usize,
+) -> (String, bool) {
+    let nul_pos = units.iter().position(|&c| c == 0);
+    let mut end = nul_pos.unwrap_or(units.len());
+    let mut truncated = nul_pos.is_none() && truncated_input;
+    // If input was truncated before NUL right after a high surrogate, drop the incomplete lead
+    // unit so we never emit a bogus U+FFFD replacement character.
+    if nul_pos.is_none()
+        && truncated_input
+        && end > 0
+        && (0xD800..=0xDBFF).contains(&units[end - 1])
+    {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end.min(max_utf8_bytes));
+    for res in char::decode_utf16(units[..end].iter().copied()) {
+        let ch = res.unwrap_or('\u{FFFD}');
+        if out.len().saturating_add(ch.len_utf8()) > max_utf8_bytes {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+    }
+    (out, truncated)
+}
+
+unsafe fn read_clipboard_text(max_bytes: usize) -> Option<(String, bool)> {
+    use windows::Win32::{
+        Foundation::HGLOBAL,
+        System::{
+            DataExchange::GetClipboardData,
+            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+            Ole::CF_UNICODETEXT,
+        },
+    };
+    let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+    let g = HGLOBAL(h.0);
+    let byte_size = GlobalSize(g);
+    if byte_size < 2 {
+        return None;
+    }
+    let ptr = GlobalLock(g) as *const u16;
+    if ptr.is_null() {
+        return None;
+    }
+    // Every valid UTF-8 output byte needs at most 1 UTF-16 code unit (surrogate pairs take
+    // 2 units for 4 UTF-8 bytes), so scanning at most `max_bytes + 2` units always covers
+    // `max_bytes` of UTF-8 without traversing giant clipboard allocations.
+    let total_units = byte_size / 2;
+    let scan_units = total_units.min(max_bytes.saturating_add(2));
+    let truncated_input = scan_units < total_units;
+    let wide = std::slice::from_raw_parts(ptr, scan_units);
+    let decoded = decode_utf16_bounded(wide, truncated_input, max_bytes);
+    let _ = GlobalUnlock(g);
+    Some(decoded)
+}
+
+fn capture_clipboard_to_staging() -> ClipboardCapture {
+    use windows::Win32::System::{
+        DataExchange::{CloseClipboard, IsClipboardFormatAvailable, OpenClipboard},
+        Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT},
+    };
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    let start = Instant::now();
+    let opened = loop {
+        if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+            break true;
+        }
+        if start.elapsed() > Duration::from_millis(120) {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    if !opened {
+        return ClipboardCapture::Failed;
+    }
+    let _clip_guard = ClipboardGuard;
+
+    let mut image_bmp: Option<Vec<u8>> = None;
+    for fmt in [CF_DIBV5.0 as u32, CF_DIB.0 as u32] {
+        if unsafe { IsClipboardFormatAvailable(fmt) }.is_ok() {
+            if let Some(dib) = unsafe { read_clipboard_bytes(fmt, MAX_CLIPBOARD_IMAGE_BYTES) } {
+                if let Some(bmp) = dib_to_bmp(&dib) {
+                    image_bmp = Some(bmp);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(bmp) = image_bmp {
+        drop(_clip_guard);
+        return match stage_clipboard_file("剪贴板图片", "bmp", &bmp) {
+            Some(p) => ClipboardCapture::Ready(p),
+            None => ClipboardCapture::Failed,
+        };
+    }
+
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_ok() {
+        let text = unsafe { read_clipboard_text(MAX_CLIPBOARD_TEXT_BYTES) };
+        drop(_clip_guard);
+        let Some((text, _truncated)) = text else {
+            return ClipboardCapture::Empty;
+        };
+        if text.trim().is_empty() {
+            return ClipboardCapture::Empty;
+        }
+        let (ext, content) = classify_clipboard_text(&text);
+        return match stage_clipboard_file("剪贴板", ext, content.as_bytes()) {
+            Some(p) => ClipboardCapture::Ready(p),
+            None => ClipboardCapture::Failed,
+        };
+    }
+
+    ClipboardCapture::Empty
+}
+
 #[cfg(test)]
 mod sibling_tests {
     use super::*;
@@ -2482,5 +3365,143 @@ mod sibling_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn classify_clipboard_text_detects_json_markdown_html_xml_and_plain() {
+        let (ext, body) = classify_clipboard_text(r#"{"name":"QView","items":[1,true,null,{}],"nested":{"ok":false}}"#);
+        assert_eq!(ext, "json");
+        assert_eq!(
+            body,
+            "{\n  \"name\": \"QView\",\n  \"items\": [\n    1,\n    true,\n    null,\n    {}\n  ],\n  \"nested\": {\n    \"ok\": false\n  }\n}\n"
+        );
+
+        let (arr_ext, arr_body) = classify_clipboard_text("[1, 2, []]");
+        assert_eq!(arr_ext, "json");
+        assert_eq!(arr_body, "[\n  1,\n  2,\n  []\n]\n");
+
+        // Invalid or pathologically nested JSON falls back safely without panicking.
+        assert_eq!(classify_clipboard_text("{not_json: 1}").0, "txt");
+        assert_eq!(classify_clipboard_text(r#"{"a":1} trailing"#).0, "txt");
+        let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+        assert_eq!(classify_clipboard_text(&deep).0, "txt");
+
+        assert_eq!(classify_clipboard_text("# 标题\n正文").0, "md");
+        assert_eq!(classify_clipboard_text("```rust\nfn main() {}\n```").0, "md");
+        assert_eq!(classify_clipboard_text("- [ ] 待办事项").0, "md");
+        assert_eq!(classify_clipboard_text("| A | B |\n| --- | --- |\n| 1 | 2 |").0, "md");
+        assert_eq!(classify_clipboard_text("这是**加粗**提示").0, "md");
+
+        assert_eq!(classify_clipboard_text("<!DOCTYPE html><html><body>Hi</body></html>").0, "html");
+        assert_eq!(classify_clipboard_text("<html lang=\"zh\"><body>Hi</body></html>").0, "html");
+        assert_eq!(classify_clipboard_text("<?xml version=\"1.0\"?><root/>").0, "xml");
+
+        assert_eq!(classify_clipboard_text("plain text 2 ** 8 = 256").0, "txt");
+    }
+
+    #[test]
+    fn dib_to_bmp_wraps_dib_and_dibv5_and_rejects_malformed() {
+        // 2x2 24bpp CF_DIB (biSize = 40, BI_RGB = 0, stride = 8 bytes/row -> 16 bytes pixels).
+        let mut dib24 = vec![0u8; 40 + 16];
+        dib24[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib24[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dib24[8..12].copy_from_slice(&2i32.to_le_bytes());
+        dib24[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib24[14..16].copy_from_slice(&24u16.to_le_bytes());
+        let bmp24 = dib_to_bmp(&dib24).expect("valid 24bpp DIB");
+        assert_eq!(&bmp24[0..2], b"BM");
+        assert_eq!(u32::from_le_bytes(bmp24[2..6].try_into().unwrap()), 14 + 56);
+        assert_eq!(u32::from_le_bytes(bmp24[10..14].try_into().unwrap()), 54);
+        assert_eq!(u32::from_le_bytes(bmp24[34..38].try_into().unwrap()), 16);
+
+        // 2x2 32bpp CF_DIB with BI_BITFIELDS (biSize = 40 + 12 mask bytes + 16 pixel bytes).
+        let mut dib32_bf = vec![0u8; 40 + 12 + 16];
+        dib32_bf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib32_bf[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dib32_bf[8..12].copy_from_slice(&2i32.to_le_bytes());
+        dib32_bf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib32_bf[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib32_bf[16..20].copy_from_slice(&3u32.to_le_bytes());
+        let bmp32_bf = dib_to_bmp(&dib32_bf).expect("valid 32bpp BI_BITFIELDS DIB");
+        assert_eq!(u32::from_le_bytes(bmp32_bf[10..14].try_into().unwrap()), 66);
+
+        // 2x2 32bpp CF_DIBV5 (biSize = 124 includes masks + 16 pixel bytes) WITH biClrUsed = 3.
+        let mut dibv5 = vec![0u8; 124 + 16];
+        dibv5[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dibv5[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dibv5[8..12].copy_from_slice(&(-2i32).to_le_bytes());
+        dibv5[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dibv5[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dibv5[16..20].copy_from_slice(&3u32.to_le_bytes());
+        dibv5[32..36].copy_from_slice(&3u32.to_le_bytes());
+        let bmpv5 = dib_to_bmp(&dibv5).expect("valid 32bpp CF_DIBV5 with clr_used=3");
+        assert_eq!(u32::from_le_bytes(bmpv5[10..14].try_into().unwrap()), 138);
+
+        // 2x2 32bpp CF_DIB with BI_ALPHABITFIELDS (compression = 6, 16 mask bytes + 16 pixel bytes).
+        let mut dib32_abf = vec![0u8; 40 + 16 + 16];
+        dib32_abf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib32_abf[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dib32_abf[8..12].copy_from_slice(&2i32.to_le_bytes());
+        dib32_abf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib32_abf[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib32_abf[16..20].copy_from_slice(&6u32.to_le_bytes());
+        let bmp32_abf = dib_to_bmp(&dib32_abf).expect("valid 32bpp BI_ALPHABITFIELDS DIB");
+        assert_eq!(u32::from_le_bytes(bmp32_abf[10..14].try_into().unwrap()), 70);
+
+        // Reject invalid biPlanes != 1.
+        let mut bad_planes = dib24.clone();
+        bad_planes[12..14].copy_from_slice(&2u16.to_le_bytes());
+        assert!(dib_to_bmp(&bad_planes).is_none());
+        bad_planes[12..14].copy_from_slice(&0u16.to_le_bytes());
+        assert!(dib_to_bmp(&bad_planes).is_none());
+
+        // Reject unknown compression (e.g. BI_JPEG = 4, BI_PNG = 5, 99).
+        let mut bad_comp = dib24.clone();
+        for comp in [4u32, 5, 99] {
+            bad_comp[16..20].copy_from_slice(&comp.to_le_bytes());
+            assert!(dib_to_bmp(&bad_comp).is_none(), "must reject compression {comp}");
+        }
+
+        // Reject oversized palette for 8bpp (clr_used = 257 > 256) and 24bpp BI_RGB (clr_used = 300 > 256).
+        let mut bad_pal8 = vec![0u8; 40 + 257 * 4 + 16];
+        bad_pal8[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bad_pal8[4..8].copy_from_slice(&2i32.to_le_bytes());
+        bad_pal8[8..12].copy_from_slice(&2i32.to_le_bytes());
+        bad_pal8[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bad_pal8[14..16].copy_from_slice(&8u16.to_le_bytes());
+        bad_pal8[32..36].copy_from_slice(&257u32.to_le_bytes());
+        assert!(dib_to_bmp(&bad_pal8).is_none());
+
+        let mut bad_pal24 = vec![0u8; 40 + 300 * 4 + 16];
+        bad_pal24[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bad_pal24[4..8].copy_from_slice(&2i32.to_le_bytes());
+        bad_pal24[8..12].copy_from_slice(&2i32.to_le_bytes());
+        bad_pal24[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bad_pal24[14..16].copy_from_slice(&24u16.to_le_bytes());
+        bad_pal24[32..36].copy_from_slice(&300u32.to_le_bytes());
+        assert!(dib_to_bmp(&bad_pal24).is_none());
+
+        assert!(dib_to_bmp(&[0u8; 20]).is_none());
+        assert!(dib_to_bmp(&[0u8; 40]).is_none());
+    }
+
+    #[test]
+    fn decode_utf16_bounded_never_splits_surrogate_pairs() {
+        let sample: Vec<u16> = "A😀B\0".encode_utf16().collect();
+        assert_eq!(decode_utf16_bounded(&sample, false, 64), ("A😀B".to_string(), false));
+        // 1 byte for 'A' + 4 bytes for '😀' = 5 bytes; cap at 4 bytes must keep only "A".
+        let (cut4, trunc4) = decode_utf16_bounded(&sample, false, 4);
+        assert_eq!(cut4, "A");
+        assert!(trunc4);
+        // Cap at 5 bytes fits "A😀" cleanly without 'B'.
+        let (cut5, trunc5) = decode_utf16_bounded(&sample, false, 5);
+        assert_eq!(cut5, "A😀");
+        assert!(trunc5);
+        // Externally truncated slice ending on a lone high surrogate must drop it instead of U+FFFD.
+        let half_surrogate = [b'A' as u16, 0xD83D];
+        let (clean, trunc_half) = decode_utf16_bounded(&half_surrogate, true, 64);
+        assert_eq!(clean, "A");
+        assert!(trunc_half);
+        assert!(!clean.contains('\u{FFFD}'));
     }
 }

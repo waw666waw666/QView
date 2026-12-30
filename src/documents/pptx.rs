@@ -37,7 +37,7 @@ use super::{
     rich::{self, Atom},
     show_all,
     theme::Palette,
-    Align, Brush, Color, Dash, Document, Format, Frame, Host, Item, Measure, OpenContext, Pen, Rect, SearchHit, Seg,
+    Align, Bitmap, Brush, Color, Dash, Document, Format, Frame, Host, Item, Measure, OpenContext, Pen, Rect, SearchHit, Seg,
     Selectable, Size, Vector, Viewport,
 };
 
@@ -292,6 +292,10 @@ impl Document for PptxHybridDoc {
 
     fn page_scroll(&self, vp: &Viewport, page: usize) -> Option<i32> {
         self.active().page_scroll(vp, page)
+    }
+
+    fn copy_page_image(&mut self, vp: &Viewport) -> Option<Bitmap> {
+        self.active_mut().copy_page_image(vp)
     }
 
     fn search(&mut self, query: &str, vp: &Viewport, measure: &dyn Measure) -> Vec<SearchHit> {

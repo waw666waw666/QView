@@ -100,6 +100,8 @@ pub trait Tray {
     /// Writes the startup entry with this command, or removes it.
     fn set_startup(&mut self, command: Option<&str>);
     fn open_settings(&mut self);
+    /// Captures current clipboard (image / JSON / Markdown / text) and previews it.
+    fn preview_clipboard(&mut self) {}
     /// Saves the theme choice, marks it in the tray menu and tells the open Previews.
     fn set_theme(&mut self, choice: Choice);
     /// Makes `change` in the settings file.
@@ -255,6 +257,7 @@ impl<P: Ports> Runtime<P> {
             Action::Paused(paused) => self.ports.set_paused(paused),
             Action::SetStartup(command) => self.ports.set_startup(command.as_deref()),
             Action::OpenSettings => self.ports.open_settings(),
+            Action::PreviewClipboard => self.ports.preview_clipboard(),
             Action::SetTheme(choice) => self.ports.set_theme(choice),
             Action::SaveSetting(change) => self.ports.save_setting(&change),
             Action::ApplyKeys(keys) => self.ports.apply_keys(&keys),

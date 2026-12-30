@@ -18,6 +18,7 @@ pub mod style;
 
 pub use budget::{Budget, Flowed};
 pub use document::{FlowDocument, NoPictures, PictureSource};
+pub(crate) use document::{normalize_newlines, serialize_text};
 
 pub use style::{family_for, hex_color, placeholder, RunStyle, DEFAULT_COLOR, DEFAULT_PT};
 
@@ -32,7 +33,10 @@ use super::pictures::{Picture, Pictures};
 use super::rich::{self, Atom};
 use super::theme::{self, Palette, Scheme, UiColors};
 use super::ui_icons;
-use super::{Align, Brush, Color, Dash, Family, Frame, Host, Item, Measure, Pen, Rect, SearchHit, Seg, Size, Steps, TextStyle, Vector, Viewport, Wrapped};
+use super::{
+    Align, Brush, Color, Dash, EditBlockKind, EditTarget, Family, Frame, Host, Item, Measure, Pen,
+    Rect, SearchHit, Seg, Size, SourceSpan, Steps, TextStyle, Vector, Viewport, Wrapped,
+};
 
 /// Table cell padding at 96 dpi.
 const CELL_PAD: i32 = 5;
@@ -83,6 +87,7 @@ pub struct DiagramBlock {
     pub title: String,
     pub raw: String,
     pub show_source: bool,
+    pub source_span: Option<SourceSpan>,
 }
 
 pub enum Block {
@@ -99,12 +104,14 @@ pub enum Block {
         border: Color,
         header_bg: Color,
         muted: Color,
+        source_span: Option<SourceSpan>,
     },
     /// Clickable collapsible AI `<think>` / `<UpdateVariable>` container card.
     ThinkBox {
         summary: String,
         body: Vec<Block>,
         expanded: bool,
+        source_span: Option<SourceSpan>,
     },
     /// Native vector LaTeX display formula or Mermaid diagram card.
     Diagram(DiagramBlock),
@@ -133,6 +140,10 @@ pub struct Para {
     pub rule_below: Option<Color>,
     /// External HTTP(S) URLs attached to specific `inlines` indices (sorted ascending by index).
     pub links: Vec<(usize, String)>,
+    /// Source byte span in the original Markdown buffer for in-place block editing.
+    pub source_span: Option<SourceSpan>,
+    /// Byte span `(start, end, checked)` of a Markdown task-list marker (`[ ]` / `[x]`).
+    pub task_span: Option<(usize, usize, bool)>,
 }
 
 pub enum Inline {
@@ -167,6 +178,16 @@ pub struct Cell {
 // a block at a time: the first view lays out what it shows, and later views carry on, so a
 // long document opens as fast as a short one.
 
+struct PlacedEdit {
+    rect: Rect,
+    span: SourceSpan,
+    font_px: i32,
+    mono: bool,
+    bold: bool,
+    items_start: usize,
+    items_end: usize,
+}
+
 struct Layout {
     width: i32,
     factor: f32,
@@ -177,6 +198,7 @@ struct Layout {
     block_spans: Vec<(usize, i32)>,
     outline: Vec<OutlineItem>,
     hits: Vec<HitTarget>,
+    edits: Vec<PlacedEdit>,
     /// The first block not laid out yet, the y it starts from and the space after the block
     /// above it.
     next: usize,
@@ -200,6 +222,7 @@ enum HitTarget {
     ToggleDiagram { rect: Rect, id: usize },
     CopyDiagram { rect: Rect, raw: String, kind: DiagramKind, id: usize },
     OpenUrl { rect: Rect, url: String },
+    ToggleTask { rect: Rect, start: usize, end: usize, checked: bool },
 }
 
 impl HitTarget {
@@ -209,7 +232,8 @@ impl HitTarget {
             | HitTarget::ToggleThink { rect, .. }
             | HitTarget::ToggleDiagram { rect, .. }
             | HitTarget::CopyDiagram { rect, .. }
-            | HitTarget::OpenUrl { rect, .. } => *rect,
+            | HitTarget::OpenUrl { rect, .. }
+            | HitTarget::ToggleTask { rect, .. } => *rect,
         }
     }
 }
@@ -254,11 +278,13 @@ impl Placed {
 struct Flow<'a> {
     factor: f32,
     line_spacing_pct: u16,
+    editable: bool,
     pal: &'a Palette,
     m: &'a dyn Measure,
     out: Vec<Placed>,
     outline: Vec<OutlineItem>,
     hits: Vec<HitTarget>,
+    edits: Vec<PlacedEdit>,
     next_code_id: usize,
     next_think_id: usize,
     next_diagram_id: usize,
@@ -301,11 +327,11 @@ impl Flow<'_> {
                 self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, y + gap, width, self.px(1).max(1)), color: self.pal.rule }));
                 (y + 2 * gap + 1, 0)
             }
-            Block::CodeBox { lang, raw, lines, bg, border, header_bg, muted } => {
-                (self.code_box(lang, raw, lines, *bg, *border, *header_bg, *muted, x, y, width), 0)
+            Block::CodeBox { lang, raw, lines, bg, border, header_bg, muted, source_span } => {
+                (self.code_box(lang, raw, lines, *bg, *border, *header_bg, *muted, source_span.as_ref(), x, y, width), 0)
             }
-            Block::ThinkBox { summary, body, expanded } => {
-                (self.think_box(summary, body, *expanded, x, y, width), 0)
+            Block::ThinkBox { summary, body, expanded, source_span } => {
+                (self.think_box(summary, body, *expanded, source_span.as_ref(), x, y, width), 0)
             }
             Block::Diagram(d) => (self.diagram_box(d, x, y, width), 0),
         }
@@ -404,6 +430,23 @@ impl Flow<'_> {
                 // Hidden text preserves copy/selection without drawing unbalanced system glyphs.
                 let hidden_style = TextStyle { hidden: true, ..style };
                 self.out.push(Placed::Item(Item::Text { rect: box_rect, text: label.clone(), style: hidden_style }));
+                if self.editable {
+                    if let Some((start, end, task_checked)) = p.task_span {
+                        let pad = self.px(3).max(2);
+                        let hit_rect = Rect::new(
+                            box_rect.x - pad,
+                            box_rect.y - pad,
+                            box_rect.w + 2 * pad,
+                            box_rect.h + 2 * pad,
+                        );
+                        self.hits.push(HitTarget::ToggleTask {
+                            rect: hit_rect,
+                            start,
+                            end,
+                            checked: task_checked,
+                        });
+                    }
+                }
             } else {
                 let lw = self.m.text_width(label, &style);
                 let rect = Rect::new(lx, text_y + lead + (first.height - lh).max(0), lw, lh);
@@ -446,7 +489,9 @@ impl Flow<'_> {
             |rect, id| boxes.push((rect, id)),
         );
         self.hits.extend(link_hits);
+        let mut edit_items_start = self.out.len();
         self.out.extend(items.into_iter().map(Placed::Item));
+        let mut edit_items_end = self.out.len();
         for (rect, id) in boxes {
             self.out.push(match &p.inlines[id] {
                 Inline::Picture { key: Some(key), .. } => Placed::Picture { rect, key: key.clone() },
@@ -460,13 +505,35 @@ impl Flow<'_> {
         if quoted {
             let content: Vec<Placed> = self.out.drain(mark..).collect();
             let total_h = (end - y).max(1);
+            let mut prefix_count = 0usize;
             if let Some(bg) = p.bg {
                 self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, y, width, total_h), color: bg }));
+                prefix_count += 1;
             }
             if let Some(bar) = p.quote_bar {
                 self.out.push(Placed::Item(Item::Fill { rect: Rect::new(x, y, bar_w, total_h), color: bar }));
+                prefix_count += 1;
             }
             self.out.extend(content);
+            edit_items_start += prefix_count;
+            edit_items_end += prefix_count;
+        }
+
+        if let Some(span) = &p.source_span {
+            let edit_rect = if quoted {
+                Rect::new(x, y, width, (end - y).max(1))
+            } else {
+                Rect::new(col_x, y, col_w, (end - y).max(1))
+            };
+            self.edits.push(PlacedEdit {
+                rect: edit_rect,
+                span: span.clone(),
+                font_px: empty.size,
+                mono: empty.family == Family::Mono,
+                bold: empty.bold || p.heading.is_some(),
+                items_start: edit_items_start,
+                items_end: edit_items_end,
+            });
         }
 
         if let Some(rule_col) = p.rule_below {
@@ -488,6 +555,7 @@ impl Flow<'_> {
         border: Color,
         header_bg: Color,
         muted: Color,
+        source_span: Option<&SourceSpan>,
         x: i32,
         y: i32,
         width: i32,
@@ -647,11 +715,34 @@ impl Flow<'_> {
         // Header language label and copy capsule pill.
         self.out.push(Placed::UiText { rect: lang_rect, text: lang_text.to_string(), style: lang_style });
         self.out.push(Placed::CopyButton { rect: btn_rect, id, style: btn_style });
+        let code_items_start = self.out.len();
         self.out.extend(code_items);
+        let code_items_end = self.out.len();
+        if let Some(span) = source_span {
+            let edit_rect = Rect::new(x, body_top, width, (y + total_h - body_top).max(1));
+            self.edits.push(PlacedEdit {
+                rect: edit_rect,
+                span: span.clone(),
+                font_px: base_size,
+                mono: true,
+                bold: false,
+                items_start: code_items_start,
+                items_end: code_items_end,
+            });
+        }
         y + total_h + self.px(12)
     }
 
-    fn think_box(&mut self, summary: &str, body: &[Block], expanded: bool, x: i32, y: i32, width: i32) -> i32 {
+    fn think_box(
+        &mut self,
+        summary: &str,
+        body: &[Block],
+        expanded: bool,
+        source_span: Option<&SourceSpan>,
+        x: i32,
+        y: i32,
+        width: i32,
+    ) -> i32 {
         let id = self.next_think_id;
         self.next_think_id += 1;
         let ui = ui_for(self.pal);
@@ -680,6 +771,7 @@ impl Flow<'_> {
         let title_rect = Rect::new(content_x, y + ((header_h - title_lh) / 2).max(0), title_w, title_lh);
 
         let mark = self.out.len();
+        let body_edit_mark = self.edits.len();
         let total_h = if expanded {
             let body_pad_y = self.px(8).max(4);
             let inner_w = (x + width - pad_x - content_x).max(1);
@@ -734,8 +826,27 @@ impl Flow<'_> {
         }
         self.out.push(Placed::Item(Item::Text { rect: title_rect, text: title, style: title_style }));
         self.out.push(Placed::UiText { rect: hint_rect, text: hint.to_string(), style: hint_style });
+        let body_base = self.out.len();
         if expanded {
+            let delta = body_base - mark;
+            for e in &mut self.edits[body_edit_mark..] {
+                e.items_start += delta;
+                e.items_end += delta;
+            }
             self.out.extend(body_items);
+        }
+        let body_end = self.out.len();
+        if let Some(span) = source_span {
+            let body_font_px = ((11.0 * 96.0 / 72.0 * self.factor).round() as i32).max(1);
+            self.edits.push(PlacedEdit {
+                rect: card_rect,
+                span: span.clone(),
+                font_px: body_font_px,
+                mono: false,
+                bold: false,
+                items_start: body_base,
+                items_end: body_end,
+            });
         }
         y + total_h + self.px(10)
     }
@@ -866,7 +977,7 @@ impl Flow<'_> {
                 };
                 let title_lh = self.m.line_height(&title_style);
                 let title_avail = tog_x - (x + pad_x) - self.px(8);
-                let show_title = width >= tog_w + copy_w + 3 * pad_x && title_avail >= self.px(20);
+                let show_title = width >= tog_w + copy_w + 3 * pad_x && title_avail >= self.px(44);
                 let title_w = self.m.text_width(title_text, &title_style).min(title_avail.max(1));
                 let title_rect = Rect::new(x + pad_x, y + bw + ((header_h - title_lh) / 2).max(0), title_w, title_lh);
 
@@ -965,7 +1076,22 @@ impl Flow<'_> {
                     kind: DiagramKind::Mermaid,
                     style: btn_style,
                 });
+                let body_items_start = self.out.len();
                 self.out.extend(body_items);
+                let body_items_end = self.out.len();
+                if let Some(span) = &block.source_span {
+                    let mono_px = ((10.0 * 96.0 / 72.0 * self.factor).round() as i32).max(1);
+                    let edit_rect = Rect::new(x, body_top, width, (y + total_h - body_top).max(1));
+                    self.edits.push(PlacedEdit {
+                        rect: edit_rect,
+                        span: span.clone(),
+                        font_px: mono_px,
+                        mono: true,
+                        bold: false,
+                        items_start: body_items_start,
+                        items_end: body_items_end,
+                    });
+                }
                 self.out.push(Placed::DiagramRaw {
                     rect: card_rect,
                     raw: block.raw.clone(),
@@ -1039,7 +1165,21 @@ impl Flow<'_> {
                         pen: Some(Pen { color: ui.border, width: stroke, dash: Dash::Solid }),
                     }),
                 }));
+                let body_items_start = self.out.len();
                 self.out.extend(body_items);
+                let body_items_end = self.out.len();
+                if let Some(span) = &block.source_span {
+                    let mono_px = ((10.0 * 96.0 / 72.0 * self.factor).round() as i32).max(1);
+                    self.edits.push(PlacedEdit {
+                        rect: card_rect,
+                        span: span.clone(),
+                        font_px: mono_px,
+                        mono: true,
+                        bold: false,
+                        items_start: body_items_start,
+                        items_end: body_items_end,
+                    });
+                }
                 self.out.push(Placed::DiagramCopyButton {
                     rect: pill_rect,
                     id,
@@ -1099,18 +1239,34 @@ impl Flow<'_> {
                 let mut col = 0;
                 let mut row_h = 2 * pad_y + self.px(14);
                 let mark = self.out.len();
+                let row_edit_mark = self.edits.len();
                 for cell in row {
                     let w: i32 = cols[col.min(ncols)..(col + cell.span).min(ncols)].iter().sum();
+                    let cell_edit_start = self.edits.len();
                     let bottom = self.blocks(&cell.blocks, cx + pad_x, row_y + pad_y, (w - 2 * pad_x).max(1));
+                    let cell_edit_end = self.edits.len();
                     row_h = row_h.max(bottom - row_y + pad_y);
-                    cells.push((cx, w, cell.shade));
+                    cells.push((cx, w, cell.shade, cell_edit_start, cell_edit_end));
                     cx += w;
                     col += cell.span;
                 }
                 let content: Vec<Placed> = self.out.drain(mark..).collect();
-                for (cx, w, shade) in &cells {
+                let mut shade_count = 0usize;
+                for (cx, w, shade, edit_s, edit_e) in &cells {
                     if let Some(color) = shade {
                         self.out.push(Placed::Item(Item::Fill { rect: Rect::new(*cx, row_y, *w, row_h), color: *color }));
+                        shade_count += 1;
+                    }
+                    for e in &mut self.edits[*edit_s..*edit_e] {
+                        if matches!(e.span.kind, EditBlockKind::TableCell) {
+                            e.rect = Rect::new(*cx, row_y, *w, row_h);
+                        }
+                    }
+                }
+                if shade_count > 0 {
+                    for e in &mut self.edits[row_edit_mark..] {
+                        e.items_start += shade_count;
+                        e.items_end += shade_count;
                     }
                 }
                 self.out.extend(content);
@@ -1136,23 +1292,39 @@ impl Flow<'_> {
             let mut col = 0;
             let mut row_h = if t.borders { 2 * pad + self.px(12) } else { 0 };
             let mark = self.out.len();
+            let row_edit_mark = self.edits.len();
             for cell in row {
                 let w: i32 = cols[col.min(ncols)..(col + cell.span).min(ncols)].iter().sum();
+                let cell_edit_start = self.edits.len();
                 let bottom = self.blocks(&cell.blocks, cx + pad, row_y + pad, (w - 2 * pad).max(1));
+                let cell_edit_end = self.edits.len();
                 row_h = row_h.max(bottom - row_y + pad);
-                cells.push((cx, w, cell.shade));
+                cells.push((cx, w, cell.shade, cell_edit_start, cell_edit_end));
                 cx += w;
                 col += cell.span;
             }
             let content: Vec<Placed> = self.out.drain(mark..).collect();
-            for (cx, w, shade) in &cells {
+            let mut shade_count = 0usize;
+            for (cx, w, shade, edit_s, edit_e) in &cells {
                 if let Some(color) = shade {
                     self.out.push(Placed::Item(Item::Fill { rect: Rect::new(*cx, row_y, *w, row_h), color: *color }));
+                    shade_count += 1;
+                }
+                for e in &mut self.edits[*edit_s..*edit_e] {
+                    if matches!(e.span.kind, EditBlockKind::TableCell) {
+                        e.rect = Rect::new(*cx, row_y, *w, row_h);
+                    }
+                }
+            }
+            if shade_count > 0 {
+                for e in &mut self.edits[row_edit_mark..] {
+                    e.items_start += shade_count;
+                    e.items_end += shade_count;
                 }
             }
             self.out.extend(content);
             if t.borders {
-                for (cx, w, _) in &cells {
+                for (cx, w, _, _, _) in &cells {
                     let b = |rect| Placed::Item(Item::Fill { rect, color: self.pal.border });
                     self.out.push(b(Rect::new(*cx, row_y, *w + 1, 1)));
                     self.out.push(b(Rect::new(*cx, row_y + row_h, *w + 1, 1)));
@@ -1381,6 +1553,173 @@ fn apply_think_states(blocks: &mut [Block], states: &[bool], use_saved: bool, fa
     }
 }
 
+/// Finds the UTF-8 byte boundary in `text` whose rendered X position is closest to `local_x`,
+/// using O(log N) binary search over `Measure::text_width`.
+pub(crate) fn caret_byte_in_text(text: &str, style: &TextStyle, local_x: i32, m: &dyn Measure) -> usize {
+    if text.is_empty() || local_x <= 0 {
+        return 0;
+    }
+    let full_w = m.text_width(text, style);
+    if local_x >= full_w {
+        return text.len();
+    }
+    let mut bounds: Vec<usize> = Vec::with_capacity(text.chars().count() + 1);
+    bounds.push(0);
+    for (i, ch) in text.char_indices() {
+        bounds.push(i + ch.len_utf8());
+    }
+    let mut lo = 0usize;
+    let mut hi = bounds.len() - 1;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        let w = m.text_width(&text[..bounds[mid]], style);
+        if w <= local_x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let w_lo = m.text_width(&text[..bounds[lo]], style);
+    let w_hi = m.text_width(&text[..bounds[hi]], style);
+    if local_x - w_lo <= w_hi - local_x {
+        bounds[lo]
+    } else {
+        bounds[hi]
+    }
+}
+
+fn compute_caret_utf16(
+    items: &[Placed],
+    hit: &PlacedEdit,
+    cx: i32,
+    cy: i32,
+    inner: &str,
+    m: &dyn Measure,
+) -> usize {
+    if inner.is_empty() {
+        return 0;
+    }
+    let slice = items.get(hit.items_start..hit.items_end).unwrap_or(&[]);
+    let mut texts: Vec<(Rect, &str, TextStyle)> = Vec::new();
+    for p in slice {
+        if let Placed::Item(Item::Text { rect, text, style }) = p {
+            if !style.hidden && !text.is_empty() {
+                texts.push((*rect, text.as_str(), *style));
+            }
+        }
+    }
+    if texts.is_empty() {
+        let inner_chars = inner.chars().count();
+        let rel_x = (cx - hit.rect.x).clamp(0, hit.rect.w.max(1));
+        let char_idx = (rel_x as usize).saturating_mul(inner_chars) / hit.rect.w.max(1) as usize;
+        let byte_idx = inner
+            .char_indices()
+            .nth(char_idx)
+            .map_or(inner.len(), |(i, _)| i);
+        return inner[..byte_idx].encode_utf16().count();
+    }
+
+    let mut best_i = 0usize;
+    let mut best_dist = (i32::MAX, i32::MAX);
+    for (i, (r, _, _)) in texts.iter().enumerate() {
+        let dy = if cy < r.y {
+            r.y - cy
+        } else if cy >= r.bottom() {
+            cy - r.bottom() + 1
+        } else {
+            0
+        };
+        let dx = if cx < r.x {
+            r.x - cx
+        } else if cx >= r.right() {
+            cx - r.right() + 1
+        } else {
+            0
+        };
+        let dist = (dy, dx);
+        if dist < best_dist {
+            best_dist = dist;
+            best_i = i;
+        }
+    }
+
+    let (best_rect, best_text, best_style) = texts[best_i];
+    let base_x = match best_style.align {
+        Align::Left => best_rect.x,
+        Align::Center => best_rect.x + (best_rect.w - m.text_width(best_text, &best_style)) / 2,
+        Align::Right => best_rect.right() - m.text_width(best_text, &best_style),
+    };
+    let col_byte = caret_byte_in_text(best_text, &best_style, cx - base_x, m);
+
+    let mut rendered_before = 0usize;
+    let mut rendered_total = 0usize;
+    for (i, (_, t, _)) in texts.iter().enumerate() {
+        let chars = t.chars().count();
+        if i < best_i {
+            rendered_before += chars;
+        } else if i == best_i {
+            rendered_before += t[..col_byte].chars().count();
+        }
+        rendered_total += chars;
+    }
+
+    let inner_chars = inner.chars().count();
+    let approx_char = if rendered_total > 0 {
+        rendered_before.saturating_mul(inner_chars) / rendered_total
+    } else {
+        0
+    };
+    let approx_byte = inner
+        .char_indices()
+        .nth(approx_char)
+        .map_or(inner.len(), |(i, _)| i);
+
+    let mut target_byte: Option<usize> = None;
+    if !best_text.is_empty() {
+        let mut best_match_dist = usize::MAX;
+        let mut search_from = 0usize;
+        while let Some(rel) = inner[search_from..].find(best_text) {
+            let pos = search_from + rel;
+            let candidate = (pos + col_byte).min(inner.len());
+            if inner.is_char_boundary(candidate) {
+                let d = candidate.abs_diff(approx_byte);
+                if d < best_match_dist {
+                    best_match_dist = d;
+                    target_byte = Some(candidate);
+                }
+            }
+            let step = inner[pos..].chars().next().map_or(1, char::len_utf8);
+            search_from = pos + step;
+        }
+    }
+
+    if target_byte.is_none() {
+        let trimmed = best_text.trim();
+        if !trimmed.is_empty() && trimmed.len() < best_text.len() {
+            let lead_ws = best_text.len() - best_text.trim_start().len();
+            let local_col = col_byte.saturating_sub(lead_ws).min(trimmed.len());
+            let mut best_match_dist = usize::MAX;
+            let mut search_from = 0usize;
+            while let Some(rel) = inner[search_from..].find(trimmed) {
+                let pos = search_from + rel;
+                let candidate = (pos + local_col).min(inner.len());
+                if inner.is_char_boundary(candidate) {
+                    let d = candidate.abs_diff(approx_byte);
+                    if d < best_match_dist {
+                        best_match_dist = d;
+                        target_byte = Some(candidate);
+                    }
+                }
+                let step = inner[pos..].chars().next().map_or(1, char::len_utf8);
+                search_from = pos + step;
+            }
+        }
+    }
+
+    let final_byte = target_byte.unwrap_or(approx_byte).min(inner.len());
+    inner[..final_byte].encode_utf16().count()
+}
+
 // ---------------------------------------------------------------------------------------------
 // The view.
 
@@ -1396,6 +1735,10 @@ pub struct FlowView {
     max_content_width: Option<i32>,
     /// Line spacing percentage (100 = default metrics, 175 = comfortable Markdown/CJK reading).
     line_spacing_pct: u16,
+    /// True when backed by an editable Markdown buffer (enables interactive task checkboxes).
+    editable: bool,
+    /// Queued one-click task checkbox toggle `(start, end, new_checked)` consumed by `FlowDocument`.
+    pending_task_toggle: Option<(usize, usize, bool)>,
     host: Host,
     pictures: Pictures,
     layout: Option<Layout>,
@@ -1427,6 +1770,8 @@ impl FlowView {
             margin_y,
             max_content_width: None,
             line_spacing_pct: 100,
+            editable: false,
+            pending_task_toggle: None,
             host: bg,
             pictures: Pictures::new(bg),
             layout: None,
@@ -1440,6 +1785,20 @@ impl FlowView {
             search_hits: Vec::new(),
             search_hits_dirty: false,
         }
+    }
+
+    pub(crate) fn set_editable(&mut self, editable: bool) {
+        if self.editable != editable {
+            self.editable = editable;
+            self.layout = None;
+            self.viewed = false;
+            self.hover_hit = None;
+            self.invalidate_search_hits();
+        }
+    }
+
+    pub(crate) fn take_task_toggle(&mut self) -> Option<(usize, usize, bool)> {
+        self.pending_task_toggle.take()
     }
 
     fn invalidate_search_hits(&mut self) {
@@ -1509,6 +1868,7 @@ impl FlowView {
         self.copied_code = None;
         self.copied_diagram = None;
         self.hover_hit = None;
+        self.pending_task_toggle = None;
         self.invalidate_search_hits();
         self.pictures.clear();
     }
@@ -1586,6 +1946,7 @@ impl FlowView {
             ToggleDiagram(usize),
             CopyDiagram(String, DiagramKind, usize),
             OpenUrl(String),
+            ToggleTask(usize, usize, bool),
         }
         let action = match &self.layout.as_ref()?.hits[idx] {
             HitTarget::CopyCode { raw, id, .. } => Action::Copy(raw.clone(), *id),
@@ -1593,6 +1954,7 @@ impl FlowView {
             HitTarget::ToggleDiagram { id, .. } => Action::ToggleDiagram(*id),
             HitTarget::CopyDiagram { raw, kind, id, .. } => Action::CopyDiagram(raw.clone(), *kind, *id),
             HitTarget::OpenUrl { url, .. } => Action::OpenUrl(url.clone()),
+            HitTarget::ToggleTask { start, end, checked, .. } => Action::ToggleTask(*start, *end, *checked),
         };
         match action {
             Action::Copy(raw, id) => {
@@ -1635,7 +1997,131 @@ impl FlowView {
                 (self.host.platform.open_url)(&url);
                 Some(*vp)
             }
+            Action::ToggleTask(start, end, checked) => {
+                self.pending_task_toggle = Some((start, end, !checked));
+                Some(*vp)
+            }
         }
+    }
+
+    /// Resolves the editable block and clicked caret offset at viewport point `(x, y)`.
+    pub fn edit_hit_at(
+        &mut self,
+        vp: &Viewport,
+        m: &dyn Measure,
+        x: i32,
+        y: i32,
+        raw_src: &str,
+    ) -> Option<EditTarget> {
+        let cx = x.saturating_add(vp.scroll_x);
+        let cy = y.saturating_add(vp.scroll_y);
+        self.layout(vp, m, cy.saturating_add(vp.height.max(400)), None);
+        let l = self.layout.as_ref()?;
+        let on_control = l.hits.iter().any(|h| {
+            matches!(
+                h,
+                HitTarget::CopyCode { .. }
+                    | HitTarget::ToggleDiagram { .. }
+                    | HitTarget::CopyDiagram { .. }
+                    | HitTarget::ToggleTask { .. }
+            ) && {
+                let r = h.rect();
+                cx >= r.x && cx < r.right() && cy >= r.y && cy < r.bottom()
+            }
+        });
+        if on_control {
+            return None;
+        }
+        let mut best: Option<&PlacedEdit> = None;
+        for e in &l.edits {
+            let r = e.rect;
+            if cx >= r.x && cx < r.right() && cy >= r.y && cy < r.bottom() {
+                match best {
+                    None => best = Some(e),
+                    Some(prev) => {
+                        let e_cell = matches!(e.span.kind, EditBlockKind::TableCell);
+                        let prev_cell = matches!(prev.span.kind, EditBlockKind::TableCell);
+                        let e_area = (r.w.max(0) as i64) * (r.h.max(0) as i64);
+                        let prev_area = (prev.rect.w.max(0) as i64) * (prev.rect.h.max(0) as i64);
+                        if (e_cell && !prev_cell) || (e_cell == prev_cell && e_area <= prev_area) {
+                            best = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        let hit = best?;
+        if hit.span.inner_start > hit.span.inner_end
+            || hit.span.inner_end > raw_src.len()
+            || !raw_src.is_char_boundary(hit.span.inner_start)
+            || !raw_src.is_char_boundary(hit.span.inner_end)
+        {
+            return None;
+        }
+        let inner = normalize_newlines(&raw_src[hit.span.inner_start..hit.span.inner_end]);
+        let caret_utf16 = compute_caret_utf16(&l.items, hit, cx, cy, &inner, m);
+        let rect = Rect::new(
+            hit.rect.x - vp.scroll_x,
+            hit.rect.y - vp.scroll_y,
+            hit.rect.w,
+            hit.rect.h,
+        );
+        Some(EditTarget {
+            rect,
+            span: hit.span.clone(),
+            text: inner,
+            caret_utf16,
+            font_px: hit.font_px,
+            mono: hit.mono,
+            bold: hit.bold,
+            whole_doc: false,
+        })
+    }
+
+    /// Resolves the first visible editable block in `vp`, falling back to the first block in the doc.
+    pub fn edit_first_target(
+        &mut self,
+        vp: &Viewport,
+        m: &dyn Measure,
+        raw_src: &str,
+    ) -> Option<EditTarget> {
+        let target_y = vp.scroll_y.saturating_add(vp.height.max(400));
+        self.layout(vp, m, target_y, None);
+        if self.layout.as_ref().is_some_and(|l| l.edits.is_empty() && l.next < self.blocks.len()) {
+            self.layout(vp, m, i32::MAX, None);
+        }
+        let l = self.layout.as_ref()?;
+        let top = vp.scroll_y;
+        let bottom = vp.scroll_y.saturating_add(vp.height);
+        let hit = l
+            .edits
+            .iter()
+            .find(|e| e.rect.bottom() > top && e.rect.y < bottom)
+            .or_else(|| l.edits.first())?;
+        if hit.span.inner_start > hit.span.inner_end
+            || hit.span.inner_end > raw_src.len()
+            || !raw_src.is_char_boundary(hit.span.inner_start)
+            || !raw_src.is_char_boundary(hit.span.inner_end)
+        {
+            return None;
+        }
+        let inner = normalize_newlines(&raw_src[hit.span.inner_start..hit.span.inner_end]);
+        let rect = Rect::new(
+            hit.rect.x - vp.scroll_x,
+            hit.rect.y - vp.scroll_y,
+            hit.rect.w,
+            hit.rect.h,
+        );
+        Some(EditTarget {
+            rect,
+            span: hit.span.clone(),
+            text: inner,
+            caret_utf16: 0,
+            font_px: hit.font_px,
+            mono: hit.mono,
+            bold: hit.bold,
+            whole_doc: false,
+        })
     }
 
     /// Ensures `self.layout` exists for `(vp.width, vp.factor())`.
@@ -1654,6 +2140,7 @@ impl FlowView {
                 block_spans: Vec::new(),
                 outline: Vec::new(),
                 hits: Vec::new(),
+                edits: Vec::new(),
                 next: 0,
                 y: vp.px(self.margin_y),
                 prev_after: 0,
@@ -1689,11 +2176,13 @@ impl FlowView {
         let mut flow = Flow {
             factor,
             line_spacing_pct: self.line_spacing_pct,
+            editable: self.editable,
             pal: &self.pal,
             m,
             out: std::mem::take(&mut l.items),
             outline: std::mem::take(&mut l.outline),
             hits: std::mem::take(&mut l.hits),
+            edits: std::mem::take(&mut l.edits),
             next_code_id: l.next_code_id,
             next_think_id: l.next_think_id,
             next_diagram_id: l.next_diagram_id,
@@ -1729,6 +2218,7 @@ impl FlowView {
         l.items = flow.out;
         l.outline = flow.outline;
         l.hits = flow.hits;
+        l.edits = flow.edits;
         l.next_code_id = flow.next_code_id;
         l.next_think_id = flow.next_think_id;
         l.next_diagram_id = flow.next_diagram_id;
@@ -2198,6 +2688,7 @@ mod tests {
             border: Palette::LIGHT.rule,
             header_bg: Palette::LIGHT.header,
             muted: Palette::LIGHT.muted,
+            source_span: None,
         }];
         let mut view = FlowView::new(blocks, Palette::LIGHT, 28, 20, TEST_HOST);
         let vp = Viewport::new(800, 600);
@@ -2237,6 +2728,7 @@ mod tests {
                 border: Palette::LIGHT.rule,
                 header_bg: Palette::LIGHT.header,
                 muted: Palette::LIGHT.muted,
+                source_span: None,
             },
             Block::ThinkBox {
                 summary: "思考过程（6 字）".into(),
@@ -2245,6 +2737,7 @@ mod tests {
                     ..Para::default()
                 })],
                 expanded: true,
+                source_span: None,
             },
         ];
         let mut view = FlowView::new(blocks, Palette::LIGHT, 28, 20, TEST_HOST);
@@ -2273,6 +2766,7 @@ mod tests {
                 border: Palette::LIGHT.rule,
                 header_bg: Palette::LIGHT.header,
                 muted: Palette::LIGHT.muted,
+                source_span: None,
             },
             Block::ThinkBox {
                 summary: "思考过程".into(),
@@ -2281,6 +2775,7 @@ mod tests {
                     ..Para::default()
                 })],
                 expanded: false,
+                source_span: None,
             },
         ];
         let mut view = FlowView::new(blocks, Palette::LIGHT, 28, 20, TEST_HOST);
@@ -2378,12 +2873,14 @@ mod tests {
                 title: "Mermaid 流程图".into(),
                 raw: "flowchart LR\n  A[请求] --> B[响应]".into(),
                 show_source: false,
+                source_span: None,
             }),
             Block::Diagram(DiagramBlock {
                 kind: DiagramKind::Math,
                 title: "LaTeX 公式".into(),
                 raw: r"\frac{a + b}{2}".into(),
                 show_source: false,
+                source_span: None,
             }),
         ];
         let mut view = FlowView::new(blocks, Palette::LIGHT, 28, 20, DIAG_HOST);
@@ -2463,6 +2960,7 @@ mod tests {
             title: "Mermaid 流程图".into(),
             raw: "flowchart TD\n  A --> B".into(),
             show_source: false,
+            source_span: None,
         })];
         let mut view = FlowView::new(blocks, Palette::LIGHT, 12, 12, TEST_HOST);
         let vp = Viewport::new(150, 600);

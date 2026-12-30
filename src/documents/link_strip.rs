@@ -506,6 +506,10 @@ impl Document for LinkStrip {
         self.inner.rotate_image_cw()
     }
 
+    fn image_rotate_steps(&self) -> u8 {
+        self.inner.image_rotate_steps()
+    }
+
     fn toggle_image_checker(&mut self) -> bool {
         self.inner.toggle_image_checker()
     }
@@ -528,6 +532,78 @@ impl Document for LinkStrip {
 
     fn go_back(&mut self) -> Option<Viewport> {
         self.inner.go_back()
+    }
+
+    fn search(&mut self, query: &str, vp: &Viewport, m: &dyn Measure) -> Vec<super::SearchHit> {
+        self.inner.search(query, &self.above(vp), m)
+    }
+
+    fn set_search_highlight(&mut self, query: &str, active: Option<usize>) {
+        self.inner.set_search_highlight(query, active);
+    }
+
+    fn supports_edit(&self) -> bool {
+        self.inner.supports_edit()
+    }
+
+    fn edit_dirty(&self) -> bool {
+        self.inner.edit_dirty()
+    }
+
+    fn edit_hit_at(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> Option<super::EditTarget> {
+        let h = self.height(vp);
+        if h > 0 && y >= vp.height - h {
+            return None;
+        }
+        self.inner.edit_hit_at(&self.above(vp), m, x, y)
+    }
+
+    fn edit_first_target(&mut self, vp: &Viewport, m: &dyn Measure) -> Option<super::EditTarget> {
+        self.inner.edit_first_target(&self.above(vp), m)
+    }
+
+    fn apply_edit_span(&mut self, span: &super::SourceSpan, new_inner: &str) -> bool {
+        self.inner.apply_edit_span(span, new_inner)
+    }
+
+    fn edit_undo(&mut self) -> bool {
+        self.inner.edit_undo()
+    }
+
+    fn edit_redo(&mut self) -> bool {
+        self.inner.edit_redo()
+    }
+
+    fn edit_save_bytes(&self) -> Option<Vec<u8>> {
+        self.inner.edit_save_bytes()
+    }
+
+    fn mark_edit_saved(&mut self) {
+        self.inner.mark_edit_saved();
+    }
+
+    fn discard_edits(&mut self) -> bool {
+        self.inner.discard_edits()
+    }
+
+    fn copy_page_image(&mut self, vp: &Viewport) -> Option<super::Bitmap> {
+        self.inner.copy_page_image(&self.above(vp))
+    }
+
+    fn resize_cursor_at(&mut self, vp: &Viewport, x: i32, y: i32) -> bool {
+        self.inner.resize_cursor_at(&self.above(vp), x, y)
+    }
+
+    fn double_click_special(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        self.inner.double_click_special(&self.above(vp), m, x, y)
+    }
+
+    fn release_drag(&mut self) {
+        self.inner.release_drag();
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.inner.is_dragging()
     }
 }
 

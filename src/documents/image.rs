@@ -779,6 +779,10 @@ impl Document for ImageDoc {
         true
     }
 
+    fn image_rotate_steps(&self) -> u8 {
+        self.rotate_steps & 3
+    }
+
     fn toggle_image_checker(&mut self) -> bool {
         self.checker = !self.checker;
         self.cache = None;

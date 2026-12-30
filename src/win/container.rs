@@ -66,8 +66,9 @@ use windows::{
             Threading::{GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION},
         },
         UI::WindowsAndMessaging::{
-            EnumThreadWindows, GetWindowThreadProcessId, MessageBoxW, PostMessageW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND,
-            MB_TOPMOST, MB_YESNO, WM_COMMAND,
+            AllowSetForegroundWindow, EnumThreadWindows, GetWindowThreadProcessId, MessageBoxW,
+            PostMessageW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST,
+            MB_YESNO, WM_COMMAND,
         },
     },
 };
@@ -365,11 +366,24 @@ pub enum Delivered {
 /// AppContainer gets the file opened here with it, in one message (`handover::GIVEN_PATH`);
 /// any other gets the plain path message.
 pub fn deliver(hwnd: HWND, how: How, path: &Path) -> Delivered {
-    let plain = || Delivered::Answered(super::instance::send_answer(hwnd, how.tag(), Some(path)));
+    let plain = |pid: u32| {
+        let answer = match super::instance::send_value(hwnd, how.tag(), Some(path)) {
+            Ok(0) => Answer::No,
+            Ok(handover::HANDOVER_PROMPTED) => {
+                if pid != 0 {
+                    let _ = unsafe { AllowSetForegroundWindow(pid) };
+                }
+                Answer::Yes
+            }
+            Ok(_) => Answer::Yes,
+            Err(silence) => silence,
+        };
+        Delivered::Answered(answer)
+    };
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid == 0 || pid == std::process::id() {
-        return plain();
+        return plain(0);
     }
     unsafe {
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE, false, pid) else {
@@ -384,11 +398,11 @@ pub fn deliver(hwnd: HWND, how: How, path: &Path) -> Delivered {
                 }
                 Err(_) => active(),
             };
-            return if contained { Delivered::NotGiven } else { plain() };
+            return if contained { Delivered::NotGiven } else { plain(pid) };
         };
         let delivered = match token_is_container(process) {
-            true => give(process, hwnd, how, path),
-            false => plain(),
+            true => give(process, pid, hwnd, how, path).0,
+            false => plain(pid),
         };
         let _ = CloseHandle(process);
         delivered
@@ -396,22 +410,28 @@ pub fn deliver(hwnd: HWND, how: How, path: &Path) -> Delivered {
 }
 
 /// [`deliver`] to a Viewer `pid` already known to run in the container (the Helper records
-/// the kind of each Viewer it starts).
-pub fn deliver_to(pid: u32, hwnd: HWND, how: How, path: &Path) -> Delivered {
+/// the kind of each Viewer it starts). Returns `(delivered, prompted)` where `prompted` is
+/// true when the Viewer answered [`handover::HANDOVER_PROMPTED`] (kept its current file open
+/// behind an unsaved confirmation modal).
+pub fn deliver_to_detailed(pid: u32, hwnd: HWND, how: How, path: &Path) -> (Delivered, bool) {
     unsafe {
-        let Ok(process) = OpenProcess(PROCESS_DUP_HANDLE, false, pid) else { return Delivered::NotGiven };
-        let delivered = give(process, hwnd, how, path);
+        let Ok(process) = OpenProcess(PROCESS_DUP_HANDLE, false, pid) else {
+            return (Delivered::NotGiven, false);
+        };
+        let delivered = give(process, pid, hwnd, how, path);
         let _ = CloseHandle(process);
         delivered
     }
 }
 
-unsafe fn give(process: HANDLE, hwnd: HWND, how: How, path: &Path) -> Delivered {
-    let Ok(file) = file_access::open_to_pass(path) else { return Delivered::NotGiven };
+unsafe fn give(process: HANDLE, pid: u32, hwnd: HWND, how: How, path: &Path) -> (Delivered, bool) {
+    let Ok(file) = file_access::open_to_pass(path) else {
+        return (Delivered::NotGiven, false);
+    };
     note_given(path);
     let mut theirs = HANDLE::default();
     if DuplicateHandle(GetCurrentProcess(), HANDLE(file.as_raw_handle()), process, &mut theirs, 0, false, DUPLICATE_SAME_ACCESS).is_err() {
-        return Delivered::NotGiven;
+        return (Delivered::NotGiven, false);
     }
     let data = handover::given_path_message(how, theirs.0 as isize, path);
     let answer = super::instance::send_value(hwnd, handover::GIVEN_PATH, Some(Path::new(&data)));
@@ -421,10 +441,16 @@ unsafe fn give(process: HANDLE, hwnd: HWND, how: How, path: &Path) -> Delivered 
     let mut none = HANDLE::default();
     let _ = DuplicateHandle(process, theirs, HANDLE::default(), &mut none, 0, false, DUPLICATE_CLOSE_SOURCE);
     match answer {
-        Ok(handover::FILE_REFUSED) => Delivered::NotGiven,
-        Ok(0) => Delivered::Answered(Answer::No),
-        Ok(_) => Delivered::Answered(Answer::Yes),
-        Err(silence) => Delivered::Answered(silence),
+        Ok(handover::FILE_REFUSED) => (Delivered::NotGiven, false),
+        Ok(0) => (Delivered::Answered(Answer::No), false),
+        Ok(handover::HANDOVER_PROMPTED) => {
+            if pid != 0 {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+            (Delivered::Answered(Answer::Yes), true)
+        }
+        Ok(_) => (Delivered::Answered(Answer::Yes), false),
+        Err(silence) => (Delivered::Answered(silence), false),
     }
 }
 
@@ -795,9 +821,10 @@ fn no_surrogate_steps(path: &Path, anchor_dir: Option<&Path>) -> bool {
 }
 
 /// Opens a file beside or under an anchor in a SINGLE step with `FILE_FLAG_OPEN_REPARSE_POINT`
-/// and without `FILE_SHARE_DELETE` (zero TOCTOU window), verifying on the opened handle that
-/// it is not a name-surrogate reparse point and that its canonical path lies strictly inside
-/// `anchor_dir`.
+/// and full sharing (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`) so a Viewer
+/// holding a folder-child handle never blocks atomic replacement with `ERROR_SHARING_VIOLATION`,
+/// while still verifying directly on the opened handle that it is not a name-surrogate reparse
+/// point and that its canonical path lies strictly inside `anchor_dir`.
 fn open_beside(path: &Path, anchor_dir: Option<&Path>) -> Option<File> {
     if let Some(base) = anchor_dir {
         if !unc_compatible(path, base) {
@@ -809,7 +836,7 @@ fn open_beside(path: &Path, anchor_dir: Option<&Path>) -> Option<File> {
     }
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
         .ok()?;
@@ -1304,11 +1331,18 @@ fn by_name_dir(path: &Path) -> Option<File> {
     open_shared(path).ok()
 }
 
-/// A pinned window's file changed: asks the Helper for it afresh (an editor may have replaced
-/// it, leaving the old handle on the old file). If it can't be had, the old handle goes, so
-/// the reload says the file is gone.
+/// A pinned or edited file changed: asks the Helper for it afresh (an editor or atomic save
+/// may have replaced it, leaving the old handle on the old file). Uses either the file's own
+/// given handle or an ancestor folder anchor so folder-child files refresh too; if a cached
+/// child handle was unlinked by atomic replacement, drops it and retries once via the ancestor
+/// folder anchor. If it still can't be had, the old handle goes so reload says the file is gone.
 fn refresh(path: &Path) {
-    match ask_file(FileKind::File, given(path), path) {
+    let anchor = given(path).or_else(|| anchor_near(FileKind::File, path));
+    let refreshed = ask_file(FileKind::File, anchor, path).or_else(|_| {
+        GIVEN.lock().unwrap_or_else(|p| p.into_inner()).retain(|(p, _)| !same(p, path));
+        ask_file(FileKind::File, anchor_near(FileKind::File, path), path)
+    });
+    match refreshed {
         Ok(f) => keep(path.to_path_buf(), f),
         Err(_) => GIVEN.lock().unwrap_or_else(|p| p.into_inner()).retain(|(p, _)| !same(p, path)),
     }

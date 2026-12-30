@@ -5,15 +5,16 @@
 //! checkpoint every [`MARK_EVERY`] lines, built only as far as the user has scrolled, so
 //! memory stays small and opening costs the same for a 2 KB note and a 2 GB log.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::documents::FileBytes;
 
 use super::{
+    flow::{caret_byte_in_text, normalize_newlines, serialize_text},
     outline::OutlineItem,
     row_index::{RowIndex, RowMark, Scan},
     syntax::{self, code::{DiffLine, Flavor}, State, Syntax},
-    theme, wrap::wrap_with, Align, Color, Document, Family, Format, Frame, Measure, OpenContext, Rect, SearchHit, Size, Steps, TextStyle, Viewport, Wrapped,
+    theme, wrap::wrap_with, Align, Color, Document, EditBlockKind, EditTarget, Family, Format, Frame, Measure, OpenContext, Rect, SearchHit, Size, SourceSpan, Steps, TextStyle, Viewport, Wrapped,
 };
 
 /// Plain text, logs, config and source code. The settings defaults offer this list; csv/tsv
@@ -52,6 +53,47 @@ const SEARCH_MAX_BYTES: usize = 32 * 1024 * 1024;
 const OUTLINE_MAX_BYTES: usize = 512 * 1024;
 const OUTLINE_MAX_ITEMS: usize = 120;
 const OUTLINE_MAX_TITLE_CHARS: usize = 80;
+/// Maximum file size eligible for lightweight whole-document plain text / config editing.
+const EDIT_MAX_BYTES: usize = 512 * 1024;
+/// Maximum document-level undo/redo snapshots for text editing.
+const EDIT_UNDO_CAP: usize = 50;
+
+struct TextEditState {
+    raw: String,
+    saved_raw: String,
+    has_bom: bool,
+    use_crlf: bool,
+    undo: Vec<String>,
+    redo: Vec<String>,
+}
+
+impl TextEditState {
+    fn from_bytes(raw_bytes: &[u8]) -> Option<Self> {
+        let (has_bom, body) = match raw_bytes.strip_prefix(b"\xEF\xBB\xBF") {
+            Some(rest) => (true, rest),
+            None => (false, raw_bytes),
+        };
+        if body.contains(&0) {
+            return None;
+        }
+        let text = std::str::from_utf8(body).ok()?;
+        let use_crlf = text.contains("\r\n");
+        let raw = normalize_newlines(text);
+        let saved_raw = raw.clone();
+        Some(TextEditState {
+            raw,
+            saved_raw,
+            has_bom,
+            use_crlf,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        })
+    }
+
+    fn serialize(&self) -> Vec<u8> {
+        serialize_text(&self.raw, self.has_bom, self.use_crlf)
+    }
+}
 
 struct OutlineEntry {
     level: u8,
@@ -70,6 +112,10 @@ pub struct TextDocument {
     index: RowIndex<Lines>,
     /// Text cut short (decompressed out of a .gz up to a cap): what "Show all" would cost.
     offer: Option<super::show_all::AllCost>,
+    /// True when this document is a small valid UTF-8 non-binary file eligible for editing.
+    can_edit: bool,
+    /// Lazily initialized in-memory edit buffer with undo/redo.
+    edit: Option<TextEditState>,
     /// Soft line wrapping (`Alt+Z` toggles).
     wrap_enabled: bool,
     /// Widest rendered line width (px) when `wrap_enabled == false`, for horizontal scrolling.
@@ -269,22 +315,43 @@ pub fn open_text(path: &Path, ctx: &OpenContext) -> Result<TextDocument, String>
     // Mapping an empty file fails on some platforms; an empty file has nothing to map.
     let map = if len == 0 { None } else { Some(crate::documents::map_file(file.file(), ctx).map_err(|e| e.to_string())?) };
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    Ok(from_bytes(map, &ext))
+    Ok(from_bytes_for_path(map, &ext, path))
 }
 
 /// Text already in memory (decompressed out of a .gz), coloured by the extension `ext`.
-pub fn from_bytes(mut map: Option<FileBytes>, ext: &str) -> TextDocument {
+pub fn from_bytes(map: Option<FileBytes>, ext: &str) -> TextDocument {
+    let synth = if ext.is_empty() {
+        PathBuf::from("file")
+    } else if ext.eq_ignore_ascii_case(".env") {
+        PathBuf::from(".env")
+    } else {
+        PathBuf::from(format!("file.{}", ext.trim_start_matches('.')))
+    };
+    from_bytes_for_path(map, ext, &synth)
+}
+
+fn from_bytes_for_path(mut map: Option<FileBytes>, ext: &str, path: &Path) -> TextDocument {
     let syntax = Syntax::for_extension(ext);
     let (mut encoding, mut start) = Encoding::detect(map.as_deref().unwrap_or(&[]));
     // HTML is coloured like XML but never reformatted: its void tags aren't closed.
     let html = syntax::HTML_EXTENSIONS.contains(&ext);
+    let mut prettified = false;
     if let Some(pretty) = map.as_deref().filter(|_| !html).and_then(|m| pretty(syntax, encoding, &m[start..])) {
         map = Some(pretty);
         (encoding, start) = (Encoding::Utf8, 0);
+        prettified = true;
     }
     let lines = Lines { encoding, start, wrap: Wrap { width: 0, advance: 1, wide_advance: 2, enabled: true } };
     let bytes_ref = map.as_deref().unwrap_or(&[]);
     let len = bytes_ref.len();
+    let can_edit = !prettified
+        && crate::handover::is_allowed_edit_ext(path)
+        && encoding == Encoding::Utf8
+        && len <= EDIT_MAX_BYTES
+        && {
+            let body = bytes_ref.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes_ref);
+            !body.contains(&0) && std::str::from_utf8(body).is_ok()
+        };
     let outline_entries = extract_outline(bytes_ref, lines, syntax);
     TextDocument {
         map,
@@ -292,6 +359,8 @@ pub fn from_bytes(mut map: Option<FileBytes>, ext: &str) -> TextDocument {
         is_log: ext.eq_ignore_ascii_case("log"),
         index: RowIndex::new(lines, start, len, MAX_ROWS),
         offer: None,
+        can_edit,
+        edit: None,
         wrap_enabled: true,
         max_line_w: 0,
         max_line_font: 0,
@@ -310,6 +379,8 @@ impl TextDocument {
     /// The text is cut short, and "Show all" would cost `cost`.
     pub fn offering(mut self, cost: super::show_all::AllCost) -> Self {
         self.offer = Some(cost);
+        self.can_edit = false;
+        self.edit = None;
         self
     }
 }
@@ -649,6 +720,145 @@ impl TextDocument {
         }
         state
     }
+
+    fn ensure_edit(&mut self) -> Option<&mut TextEditState> {
+        if !self.supports_edit() {
+            return None;
+        }
+        // Release any active OS file mapping eagerly so atomic ReplaceFileW never fails with a lock.
+        if matches!(self.map, Some(FileBytes::Mapped(_))) {
+            let owned = self.bytes().to_vec().into_boxed_slice();
+            self.map = Some(FileBytes::Owned(owned));
+        }
+        if self.edit.is_none() {
+            self.edit = TextEditState::from_bytes(self.bytes());
+        }
+        self.edit.as_mut()
+    }
+
+    fn rebuild_after_edit(&mut self) {
+        let Some(edit) = &self.edit else {
+            return;
+        };
+        let serialized = edit.serialize();
+        let start = if edit.has_bom { 3 } else { 0 };
+        let len = serialized.len();
+        let prev_wrap = self.lines().wrap;
+        self.map = if len == 0 {
+            None
+        } else {
+            Some(FileBytes::Owned(serialized.into_boxed_slice()))
+        };
+        let lines = Lines { encoding: Encoding::Utf8, start, wrap: prev_wrap };
+        self.index = RowIndex::new(lines, start, len, MAX_ROWS);
+        self.max_line_w = 0;
+        self.max_line_font = 0;
+        self.line_no_cache = (start, 1);
+        let bytes_ref = self.map.as_deref().unwrap_or(&[]);
+        self.outline_entries = extract_outline(bytes_ref, lines, self.syntax);
+        self.outline_ys.clear();
+        self.outline_layout_key = None;
+        self.search_hits.clear();
+    }
+
+    /// Maps window click `(x, y)` in `vp` to the nearest 0-based UTF-16 caret offset in the
+    /// normalized `\n` edit buffer.
+    fn caret_utf16_at(&mut self, vp: &Viewport, m: &dyn Measure, met: &Metrics, x: i32, y: i32) -> usize {
+        let content_y = y.saturating_add(vp.scroll_y);
+        let target_row = (content_y - met.margin).max(0) as u64 / met.lh.max(1) as u64;
+        let Some((at, skip)) = self.locate(target_row) else {
+            let bytes = self.bytes();
+            let start = self.lines().start.min(bytes.len());
+            return utf16_len_normalized(&bytes[start..]);
+        };
+        let lines = self.lines();
+        let bytes = self.map.as_deref().unwrap_or(&[]);
+        let at = at.min(bytes.len());
+        let start = lines.start.min(at);
+        let mut utf16 = utf16_len_normalized(&bytes[start..at]);
+        let (end, _) = lines.line_at(bytes, at);
+        let raw_line = std::str::from_utf8(&bytes[at..end]).unwrap_or("");
+        let decoded = expand_tabs(raw_line.to_string());
+        let pieces = met.wrap.rows(&decoded);
+        let piece = pieces.get(skip as usize).or_else(|| pieces.last()).cloned().unwrap_or(0..0);
+        let slice = &decoded[piece.clone()];
+        let scroll_x = if self.wrap_enabled { 0 } else { vp.scroll_x.max(0) };
+        let local_x = x - (met.text_x - scroll_x);
+        let col_in_slice = caret_byte_in_text(slice, &met.style, local_x, m);
+        let target_decoded_byte = piece.start + col_in_slice;
+
+        // Walk raw_line matching expanded-tab byte positions back to raw UTF-16 code units.
+        let mut dec_bytes = 0usize;
+        let mut col = 0usize;
+        for c in raw_line.chars() {
+            if dec_bytes >= target_decoded_byte {
+                break;
+            }
+            if c == '\t' {
+                let n = TAB - col % TAB;
+                dec_bytes += n;
+                col += n;
+            } else {
+                dec_bytes += c.len_utf8();
+                col += if is_wide_char(c) { 2 } else { 1 };
+            }
+            utf16 += c.len_utf16();
+        }
+        utf16
+    }
+
+    fn make_edit_target(
+        &mut self,
+        vp: &Viewport,
+        m: &dyn Measure,
+        click: Option<(i32, i32)>,
+    ) -> Option<EditTarget> {
+        if !self.supports_edit() {
+            return None;
+        }
+        let pal = theme::palette();
+        let met = self.layout_metrics(vp, m, &pal);
+        self.sync_wrap(met.wrap);
+        let caret_utf16 = match click {
+            Some((x, y)) => self.caret_utf16_at(vp, m, &met, x, y),
+            None => self.caret_utf16_at(vp, m, &met, met.text_x, met.margin),
+        };
+        let edit = self.ensure_edit()?;
+        let len = edit.raw.len();
+        let text = edit.raw.clone();
+        let max_utf16 = text.encode_utf16().count();
+        Some(EditTarget {
+            rect: Rect::new(0, 0, vp.width.max(1), vp.height.max(1)),
+            span: SourceSpan {
+                outer_start: 0,
+                outer_end: len,
+                inner_start: 0,
+                inner_end: len,
+                kind: EditBlockKind::WholeText,
+            },
+            text,
+            caret_utf16: caret_utf16.min(max_utf16),
+            font_px: met.style.size,
+            mono: true,
+            bold: false,
+            whole_doc: true,
+        })
+    }
+}
+
+fn utf16_len_normalized(utf8_bytes: &[u8]) -> usize {
+    let Ok(s) = std::str::from_utf8(utf8_bytes) else {
+        return 0;
+    };
+    let mut n = 0usize;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        n += c.len_utf16();
+    }
+    n
 }
 
 impl Document for TextDocument {
@@ -658,6 +868,145 @@ impl Document for TextDocument {
 
     fn show_all(&self) -> Option<super::show_all::AllCost> {
         self.offer
+    }
+
+    fn supports_edit(&self) -> bool {
+        self.can_edit && self.offer.is_none()
+    }
+
+    fn edit_dirty(&self) -> bool {
+        self.edit.as_ref().is_some_and(|e| e.raw != e.saved_raw)
+    }
+
+    fn edit_hit_at(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> Option<EditTarget> {
+        self.make_edit_target(vp, m, Some((x, y)))
+    }
+
+    fn edit_first_target(&mut self, vp: &Viewport, m: &dyn Measure) -> Option<EditTarget> {
+        self.make_edit_target(vp, m, None)
+    }
+
+    fn apply_edit_span(&mut self, span: &SourceSpan, new_inner: &str) -> bool {
+        if !self.supports_edit() {
+            return false;
+        }
+        let next = {
+            let Some(edit) = self.ensure_edit() else {
+                return false;
+            };
+            let norm = normalize_newlines(new_inner);
+            if span.kind == EditBlockKind::WholeText {
+                norm
+            } else if span.inner_start <= span.inner_end
+                && span.inner_end <= edit.raw.len()
+                && edit.raw.is_char_boundary(span.inner_start)
+                && edit.raw.is_char_boundary(span.inner_end)
+            {
+                let mut out = String::with_capacity(
+                    edit.raw.len() - (span.inner_end - span.inner_start) + norm.len(),
+                );
+                out.push_str(&edit.raw[..span.inner_start]);
+                out.push_str(&norm);
+                out.push_str(&edit.raw[span.inner_end..]);
+                out
+            } else {
+                return false;
+            }
+        };
+        let changed = {
+            let Some(edit) = self.edit.as_mut() else {
+                return false;
+            };
+            if next == edit.raw {
+                return false;
+            }
+            let old = std::mem::replace(&mut edit.raw, next);
+            edit.undo.push(old);
+            if edit.undo.len() > EDIT_UNDO_CAP {
+                edit.undo.remove(0);
+            }
+            edit.redo.clear();
+            true
+        };
+        if changed {
+            self.rebuild_after_edit();
+        }
+        changed
+    }
+
+    fn edit_undo(&mut self) -> bool {
+        let changed = {
+            let Some(edit) = self.edit.as_mut() else {
+                return false;
+            };
+            let Some(prev) = edit.undo.pop() else {
+                return false;
+            };
+            let cur = std::mem::replace(&mut edit.raw, prev);
+            edit.redo.push(cur);
+            if edit.redo.len() > EDIT_UNDO_CAP {
+                edit.redo.remove(0);
+            }
+            true
+        };
+        if changed {
+            self.rebuild_after_edit();
+        }
+        changed
+    }
+
+    fn edit_redo(&mut self) -> bool {
+        let changed = {
+            let Some(edit) = self.edit.as_mut() else {
+                return false;
+            };
+            let Some(next) = edit.redo.pop() else {
+                return false;
+            };
+            let cur = std::mem::replace(&mut edit.raw, next);
+            edit.undo.push(cur);
+            if edit.undo.len() > EDIT_UNDO_CAP {
+                edit.undo.remove(0);
+            }
+            true
+        };
+        if changed {
+            self.rebuild_after_edit();
+        }
+        changed
+    }
+
+    fn edit_save_bytes(&self) -> Option<Vec<u8>> {
+        if !self.supports_edit() {
+            return None;
+        }
+        if let Some(edit) = &self.edit {
+            Some(edit.serialize())
+        } else {
+            Some(self.bytes().to_vec())
+        }
+    }
+
+    fn mark_edit_saved(&mut self) {
+        if let Some(edit) = self.edit.as_mut() {
+            edit.saved_raw = edit.raw.clone();
+        }
+    }
+
+    fn discard_edits(&mut self) -> bool {
+        let changed = match self.edit.as_mut() {
+            Some(edit) if edit.raw != edit.saved_raw => {
+                edit.raw = edit.saved_raw.clone();
+                edit.undo.clear();
+                edit.redo.clear();
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.rebuild_after_edit();
+        }
+        changed
     }
 
     fn toggle_wrap(&mut self) -> Option<bool> {
@@ -1485,5 +1834,115 @@ mod tests {
         }
         let ini = doc_of(&big, "ini");
         assert_eq!(ini.outline().len(), OUTLINE_MAX_ITEMS);
+    }
+
+    #[test]
+    fn small_utf8_text_edit_roundtrip_bom_crlf_and_undo_redo() {
+        let raw = b"\xEF\xBB\xBF[app]\r\nname = \"old\"\r\nport = 8080\r\n";
+        let mut doc = from_bytes(Some(FileBytes::Owned(raw.to_vec().into_boxed_slice())), "toml");
+        assert!(doc.supports_edit());
+        assert!(!doc.edit_dirty());
+
+        let vp = Viewport::new(700, 400);
+        let f = doc.view(&vp, &FixedMeasure);
+        let line2_rect = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Text { rect, text, .. } if text.contains("name") => Some(*rect),
+                _ => None,
+            })
+            .expect("line 2");
+        let hit = doc.edit_hit_at(&vp, &FixedMeasure, line2_rect.x + 2, line2_rect.y + 2).expect("edit hit");
+        assert!(hit.whole_doc);
+        assert!(hit.mono);
+        assert_eq!(hit.span.kind, EditBlockKind::WholeText);
+        assert_eq!(hit.text, "[app]\nname = \"old\"\nport = 8080\n");
+        assert!(hit.caret_utf16 >= 6, "clicked line 2 should place caret past `[app]\\n`: {}", hit.caret_utf16);
+
+        let updated = "[app]\nname = \"new\"\n[server]\nport = 9090\n";
+        assert!(doc.apply_edit_span(&hit.span, updated));
+        assert!(doc.edit_dirty());
+        assert_eq!(
+            doc.edit_save_bytes().unwrap(),
+            b"\xEF\xBB\xBF[app]\r\nname = \"new\"\r\n[server]\r\nport = 9090\r\n"
+        );
+        // View & structured outline immediately reflect updated buffer.
+        let f2 = doc.view(&vp, &FixedMeasure);
+        assert!(f2.texts().join(" ").contains("9090"));
+        let titles: Vec<String> = doc.outline().into_iter().map(|o| o.title).collect();
+        assert_eq!(titles, vec!["app".to_string(), "server".to_string()]);
+
+        // Undo / redo / mark_edit_saved / discard_edits.
+        assert!(doc.edit_undo());
+        assert!(!doc.edit_dirty());
+        assert_eq!(doc.edit_save_bytes().unwrap(), raw);
+        assert!(doc.edit_redo());
+        assert!(doc.edit_dirty());
+        doc.mark_edit_saved();
+        assert!(!doc.edit_dirty());
+
+        let t2 = doc.edit_first_target(&vp, &FixedMeasure).unwrap();
+        assert!(doc.apply_edit_span(&t2.span, "[temp]\n"));
+        assert!(doc.edit_dirty());
+        assert!(doc.discard_edits());
+        assert!(!doc.edit_dirty());
+        assert_eq!(
+            doc.edit_save_bytes().unwrap(),
+            b"\xEF\xBB\xBF[app]\r\nname = \"new\"\r\n[server]\r\nport = 9090\r\n"
+        );
+
+        // Oversized, binary (NUL), non-UTF8, or capped (`offering`) files do not enable editing.
+        let big = vec![b'a'; EDIT_MAX_BYTES + 1];
+        assert!(!from_bytes(Some(FileBytes::Owned(big.into_boxed_slice())), "txt").supports_edit());
+        assert!(!from_bytes(Some(FileBytes::Owned(b"abc\0def".to_vec().into_boxed_slice())), "txt").supports_edit());
+        assert!(!from_bytes(Some(FileBytes::Owned(b"caf\xE9".to_vec().into_boxed_slice())), "txt").supports_edit());
+        let offered = doc_of("small", "txt").offering(super::super::show_all::cost_of(Some(10), 1, 100));
+        assert!(!offered.supports_edit());
+    }
+
+    #[test]
+    fn minified_prettified_json_disallowed_scripts_and_eager_mmap_release() {
+        // Minified JSON (> 200 bytes on a single line) gets auto-prettified -> editing MUST be disabled.
+        let minified = format!(
+            "{{\"key\":\"{}\",\"items\":[1,2,3,4,5,6,7,8,9,10],\"ok\":true}}",
+            "v".repeat(220)
+        );
+        assert!(syntax::looks_minified(minified.as_bytes()));
+        let pretty_json = doc_of(&minified, "json");
+        assert!(!pretty_json.supports_edit(), "auto-prettified JSON must not allow editing");
+
+        // Normally formatted JSON remains editable.
+        let formatted_json = doc_of("{\n  \"key\": \"value\",\n  \"ok\": true\n}\n", "json");
+        assert!(formatted_json.supports_edit());
+
+        // Disallowed executable script extensions like `.ps1` must not allow editing.
+        assert!(!doc_of("Write-Host 'hi'\n", "ps1").supports_edit());
+
+        // Opening an editable file on disk via Mmap and entering edit mode eagerly materializes Owned bytes.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "qview-text-mmap-release-{}-{}.txt",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::write(&path, b"hello world\n").unwrap();
+        struct Clean(PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _clean = Clean(path.clone());
+
+        let mut mapped_doc = open_text(&path, &OpenContext::default()).unwrap();
+        assert!(mapped_doc.supports_edit());
+        assert!(matches!(mapped_doc.map, Some(FileBytes::Mapped(_))));
+        let target = mapped_doc.edit_first_target(&Viewport::new(600, 300), &FixedMeasure);
+        assert!(target.is_some());
+        assert!(
+            matches!(mapped_doc.map, Some(FileBytes::Owned(_))),
+            "ensure_edit must release FileBytes::Mapped before disk save"
+        );
     }
 }

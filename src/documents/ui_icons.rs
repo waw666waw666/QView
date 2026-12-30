@@ -28,6 +28,10 @@ pub enum UiIcon {
     GripV,
     GripH,
     Layout,
+    Edit,
+    Save,
+    Check,
+    Ocr,
 }
 
 impl UiIcon {
@@ -329,6 +333,51 @@ pub fn draw(frame: &mut Frame, rect: Rect, icon: UiIcon, color: Color, stroke_px
                 }
             }
             frame.shape(rect, Arc::new(Vector { segs, fill: Some(Brush::Solid(color)), pen: None }));
+        }
+        UiIcon::Edit => {
+            push_stroke(frame, rect, vec![
+                Seg::Move(px(3.2), py(14.8)),
+                Seg::Line(px(4.1), py(11.0)),
+                Seg::Line(px(11.9), py(3.2)),
+                Seg::Line(px(14.8), py(6.1)),
+                Seg::Line(px(7.0), py(13.9)),
+                Seg::Close,
+                Seg::Move(px(10.1), py(5.0)),
+                Seg::Line(px(13.0), py(7.9)),
+            ], pen);
+        }
+        UiIcon::Save => {
+            let mut segs = rounded_rect_segs(px(3.0), py(3.0), 12.0 * s, 12.0 * s, 1.8 * s);
+            segs.extend([
+                Seg::Move(px(6.0), py(3.0)),
+                Seg::Line(px(6.0), py(7.2)),
+                Seg::Line(px(11.6), py(7.2)),
+                Seg::Line(px(11.6), py(3.0)),
+                Seg::Move(px(5.6), py(15.0)),
+                Seg::Line(px(5.6), py(10.4)),
+                Seg::Line(px(12.4), py(10.4)),
+                Seg::Line(px(12.4), py(15.0)),
+            ]);
+            push_stroke(frame, rect, segs, pen);
+        }
+        UiIcon::Check => {
+            push_stroke(frame, rect, vec![
+                Seg::Move(px(3.8), py(9.4)),
+                Seg::Line(px(7.4), py(13.0)),
+                Seg::Line(px(14.4), py(5.4)),
+            ], pen);
+        }
+        UiIcon::Ocr => {
+            push_stroke(frame, rect, vec![
+                // Corner scan brackets
+                Seg::Move(px(3.0), py(6.2)), Seg::Line(px(3.0), py(3.4)), Seg::Line(px(6.2), py(3.4)),
+                Seg::Move(px(11.8), py(3.4)), Seg::Line(px(15.0), py(3.4)), Seg::Line(px(15.0), py(6.2)),
+                Seg::Move(px(15.0), py(11.8)), Seg::Line(px(15.0), py(14.6)), Seg::Line(px(11.8), py(14.6)),
+                Seg::Move(px(6.2), py(14.6)), Seg::Line(px(3.0), py(14.6)), Seg::Line(px(3.0), py(11.8)),
+                // Inner recognized text lines
+                Seg::Move(px(5.6), py(7.6)), Seg::Line(px(12.4), py(7.6)),
+                Seg::Move(px(5.6), py(10.6)), Seg::Line(px(10.6), py(10.6)),
+            ], pen);
         }
     }
 }

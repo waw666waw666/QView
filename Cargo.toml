@@ -95,7 +95,12 @@ features = [
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_Accessibility",
   "Win32_UI_Controls",
+  "Win32_UI_Controls_RichEdit",
   "Win32_System_ApplicationInstallationAndServicing",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
 ]
 
 [profile.release]

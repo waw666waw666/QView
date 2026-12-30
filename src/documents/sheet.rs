@@ -221,6 +221,10 @@ impl CellPreviewBar {
         self.hit_button(x, y) != 0
     }
 
+    pub(super) fn over_bar(&self, x: i32, y: i32) -> bool {
+        self.rects.is_some_and(|(bar, _, _)| in_rect(bar, x, y))
+    }
+
     pub(super) fn hover(&mut self, x: i32, y: i32) -> bool {
         let next = if x < 0 || y < 0 { 0 } else { self.hit_button(x, y) };
         std::mem::replace(&mut self.hover, next) != next
@@ -370,6 +374,13 @@ impl CellPreviewBar {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ColDrag {
+    col: usize,
+    start_content_x: i32,
+    start_w: i32,
+}
+
 pub struct SheetDocument {
     path: PathBuf,
     max_rows: usize,
@@ -393,6 +404,10 @@ pub struct SheetDocument {
     hl_active: Arc<Bitmap>,
     /// Selected-cell full-content preview bar (modern chrome only).
     preview_bar: CellPreviewBar,
+    /// Active column-divider drag anchored in content X coordinates.
+    col_drag: Option<ColDrag>,
+    /// Per-sheet-tab resized column axes (lazily populated only when a column is resized).
+    col_overrides: HashMap<usize, Axis>,
 }
 
 /// Rows read before the first paint: a few screens, so a big sheet shows straight away.
@@ -477,6 +492,8 @@ struct Cells {
     /// Column widths and row heights; `None` for the grid's defaults (formats that do not
     /// say, or a package that could not be read for them).
     layout: Option<(Axis, Axis)>,
+    /// Lazily cloned column-width axis once the user interactively resizes a column.
+    col_override: Option<Axis>,
     /// The same sheet read up to the cap, while a background thread is still reading it.
     /// Dropped (another sheet, another file), it stops that read.
     rest: Option<Later<Cells>>,
@@ -547,9 +564,23 @@ impl Cells {
             Answer::None => None,
         };
         match got {
-            Some(cells) => *self = cells,
+            Some(mut cells) => {
+                cells.col_override = self.col_override.take();
+                *self = cells;
+            }
             None => self.rest = None,
         }
+    }
+
+    fn col_axis_mut(&mut self) -> &mut Axis {
+        if self.col_override.is_none() {
+            let base = match &self.layout {
+                Some((cols, _)) => cols.clone(),
+                None => grid::DEFAULT_COLS.clone(),
+            };
+            self.col_override = Some(base);
+        }
+        self.col_override.as_mut().expect("col_override initialized")
     }
 }
 
@@ -592,6 +623,9 @@ impl GridSource for Cells {
         })
     }
     fn col_axis(&self) -> &Axis {
+        if let Some(cols) = &self.col_override {
+            return cols;
+        }
         match &self.layout {
             Some((cols, _)) => cols,
             None => &grid::DEFAULT_COLS,
@@ -681,6 +715,8 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
         hl_match: sheet_hl_bitmap(false),
         hl_active: sheet_hl_bitmap(true),
         preview_bar: CellPreviewBar::default(),
+        col_drag: None,
+        col_overrides: HashMap::new(),
     }))
 }
 
@@ -946,6 +982,8 @@ impl Book {
             hl_match: sheet_hl_bitmap(false),
             hl_active: sheet_hl_bitmap(true),
             preview_bar: CellPreviewBar::default(),
+            col_drag: None,
+            col_overrides: HashMap::new(),
         })
     }
 }
@@ -1083,12 +1121,37 @@ impl SheetDocument {
             .map(|ct| ct.text.clone())
     }
 
+    fn grid_viewport(vp: &Viewport) -> (Viewport, i32) {
+        let sb_pad = if !super::page_stack::legacy_chrome() && !vp.text_only && vp.width > vp.px(80) {
+            vp.px(10)
+        } else {
+            0
+        };
+        let grid_vp = if sb_pad > 0 { Viewport { width: vp.width - sb_pad, ..*vp } } else { *vp };
+        (grid_vp, sb_pad)
+    }
+
+    fn apply_col_width(&mut self, col: usize, width: i32) {
+        let width = width.clamp(grid::MIN_COL_W, grid::MAX_COL_W);
+        self.cells.col_axis_mut().set_width(col, width);
+    }
+
     fn handle_click(&mut self, vp: &Viewport, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
         if self.preview_bar.handle_bar_click(x, y, self.bg.platform) {
             return Some(*vp);
         }
         if super::tabs::click_overflow(x, y) {
             return Some(*vp);
+        }
+        let (grid_vp, _) = Self::grid_viewport(vp);
+        if !ctrl && !shift {
+            if let Some(col) = grid::hit_col_divider(&self.cells, &grid_vp, x, y) {
+                let cur_w = self.cells.col_axis().size(col);
+                let frozen_cols = self.cells.frozen.1;
+                let start_content_x = if col < frozen_cols { x } else { x.saturating_add(vp.scroll_x) };
+                self.col_drag = Some(ColDrag { col, start_content_x, start_w: cur_w });
+                return Some(*vp);
+            }
         }
         if !super::page_stack::legacy_chrome() && !ctrl {
             if shift {
@@ -1183,9 +1246,14 @@ impl Document for SheetDocument {
             return true;
         }
         match load_first(&self.path, Some(name), self.max_rows, self.max_cols, self.bg) {
-            Ok((_, cells)) => {
+            Ok((_, mut cells)) => {
+                if let Some(ov) = self.cells.col_override.take() {
+                    self.col_overrides.insert(self.active, ov);
+                }
+                cells.col_override = self.col_overrides.remove(&index);
                 self.cells = cells;
                 self.active = index;
+                self.col_drag = None;
                 self.search_active = None;
                 self.preview_bar.clear();
                 self.rebuild_search_hits();
@@ -1209,6 +1277,52 @@ impl Document for SheetDocument {
 
     fn click_with(&mut self, vp: &Viewport, _measure: &dyn Measure, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
         self.handle_click(vp, x, y, ctrl, shift)
+    }
+
+    fn resize_cursor_at(&mut self, vp: &Viewport, x: i32, y: i32) -> bool {
+        if self.col_drag.is_some() {
+            return true;
+        }
+        if self.preview_bar.over_bar(x, y) {
+            return false;
+        }
+        let (grid_vp, _) = Self::grid_viewport(vp);
+        grid::hit_col_divider(&self.cells, &grid_vp, x, y).is_some()
+    }
+
+    fn drag(&mut self, vp: &Viewport, x: i32, _y: i32) -> bool {
+        let Some(drag) = self.col_drag else {
+            return false;
+        };
+        let frozen_cols = self.cells.frozen.1;
+        let cur_content_x = if drag.col < frozen_cols { x } else { x.saturating_add(vp.scroll_x) };
+        let delta = cur_content_x.saturating_sub(drag.start_content_x);
+        let delta_logical = (delta as f32 / vp.factor().max(0.01)).round() as i32;
+        let next_w = (drag.start_w + delta_logical).clamp(grid::MIN_COL_W, grid::MAX_COL_W);
+        self.apply_col_width(drag.col, next_w);
+        true
+    }
+
+    fn release_drag(&mut self) {
+        self.col_drag = None;
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.col_drag.is_some()
+    }
+
+    fn double_click_special(&mut self, vp: &Viewport, measure: &dyn Measure, x: i32, y: i32) -> bool {
+        if self.preview_bar.over_bar(x, y) {
+            return false;
+        }
+        let (grid_vp, _) = Self::grid_viewport(vp);
+        let Some(col) = grid::hit_col_divider(&self.cells, &grid_vp, x, y) else {
+            return false;
+        };
+        self.col_drag = None;
+        let width = grid::autofit_col_width(&mut self.cells, col, vp, measure);
+        self.apply_col_width(col, width);
+        true
     }
 
     fn search(&mut self, query: &str, vp: &Viewport, _measure: &dyn Measure) -> Vec<SearchHit> {
@@ -1291,12 +1405,7 @@ impl Document for SheetDocument {
         self.cells.dark_sheet = pal.dark && !self.cells.plain();
         // Reserve subtle right padding in modern chrome so the 6px vertical scrollbar never touches
         // right-aligned cell text.
-        let sb_pad = if !super::page_stack::legacy_chrome() && !vp.text_only && vp.width > vp.px(80) {
-            vp.px(10)
-        } else {
-            0
-        };
-        let grid_vp = if sb_pad > 0 { Viewport { width: vp.width - sb_pad, ..*vp } } else { *vp };
+        let (grid_vp, sb_pad) = Self::grid_viewport(vp);
         let mut f = grid::view(&mut self.cells, &grid_vp, m, &pal);
         if sb_pad > 0 {
             let inner_w = grid_vp.width;
@@ -1346,4 +1455,106 @@ impl Document for SheetDocument {
 fn whole_workbook(path: &Path) -> Result<calamine::Sheets<std::io::Cursor<Vec<u8>>>, String> {
     let bytes = crate::documents::file_access::read(path).map_err(|e| e.to_string())?;
     calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::FixedMeasure;
+
+    fn text_cell(s: &str) -> CellText {
+        CellText {
+            text: s.to_string(),
+            bits: CellText::pack(Align::Left, VAlign::Bottom, 0),
+            indent: 0,
+            angle: 0,
+            color: None,
+        }
+    }
+
+    #[test]
+    fn column_drag_resize_and_double_click_autofit() {
+        let mut cells = Cells::default();
+        cells.put(0, 0, text_cell("id"));
+        cells.put(0, 1, text_cell("notes"));
+        cells.put(1, 0, text_cell("1"));
+        cells.put(1, 1, text_cell("A moderately long spreadsheet note that needs extra room"));
+
+        let mut doc = SheetDocument {
+            path: PathBuf::new(),
+            max_rows: 1000,
+            max_cols: 100,
+            sheets: vec!["Sheet1".to_string()],
+            active: 0,
+            cells,
+            bg: Host::INLINE,
+            offers_all: false,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_active: None,
+            hl_match: sheet_hl_bitmap(false),
+            hl_active: sheet_hl_bitmap(true),
+            preview_bar: CellPreviewBar::default(),
+            col_drag: None,
+            col_overrides: HashMap::new(),
+        };
+
+        let vp = Viewport::new(800, 400);
+        // Unmodified sheet allocates no override axis.
+        assert!(doc.cells.col_override.is_none());
+        assert_eq!(doc.cells.col_axis().size(0), 110);
+
+        // Col 0 right border at 44 + 110 = 154.
+        assert!(doc.resize_cursor_at(&vp, 154, 10));
+        assert!(!doc.resize_cursor_at(&vp, 100, 10));
+        assert!(!doc.resize_cursor_at(&vp, 154, 30));
+
+        // Click on divider starts drag and consumes the click.
+        assert!(!doc.is_dragging());
+        assert!(doc.click(&vp, &FixedMeasure, 154, 10).is_some());
+        assert!(doc.is_dragging());
+        assert!(doc.resize_cursor_at(&vp, 100, 200));
+        assert!(doc.drag(&vp, 214, 10));
+        assert_eq!(doc.cells.col_axis().size(0), 170);
+
+        // Clamp to MIN_COL_W and MAX_COL_W.
+        assert!(doc.drag(&vp, -500, 10));
+        assert_eq!(doc.cells.col_axis().size(0), grid::MIN_COL_W);
+        assert!(doc.drag(&vp, 2000, 10));
+        assert_eq!(doc.cells.col_axis().size(0), grid::MAX_COL_W);
+
+        // Reset col 0 to 110 and release drag.
+        assert!(doc.drag(&vp, 154, 10));
+        assert_eq!(doc.cells.col_axis().size(0), 110);
+        doc.release_drag();
+        assert!(!doc.is_dragging());
+        assert!(!doc.drag(&vp, 220, 10));
+
+        // Scrolled drag stays anchored in content X when scroll_x clamps during shrink.
+        let scrolled = vp.scrolled(50, 0);
+        // Col 1 border at 44 + 110 + 110 - 50 = 214.
+        assert!(doc.click(&scrolled, &FixedMeasure, 214, 10).is_some());
+        assert!(doc.drag(&scrolled, 194, 10));
+        assert_eq!(doc.cells.col_axis().size(1), 90);
+        // Viewport scroll_x clamps down by 20 -> 30; same cursor at x=214 keeps width=90 instead of jumping back to 110.
+        let clamped_vp = vp.scrolled(30, 0);
+        assert!(doc.drag(&clamped_vp, 214, 10));
+        assert_eq!(doc.cells.col_axis().size(1), 90);
+        doc.release_drag();
+
+        // Modern chrome sb_pad (10px right scrollbar gutter) rejects divider hit-tests inside the gutter.
+        let prev_legacy = super::super::page_stack::legacy_chrome();
+        super::super::page_stack::set_show_label(false);
+        // Col 0 right border at 154; narrow viewport of 160 has grid_vp.width = 150 -> divider at 154 is hidden in gutter.
+        let gutter_vp = Viewport::new(160, 400);
+        assert!(!doc.resize_cursor_at(&gutter_vp, 154, 10));
+        assert!(!doc.resize_cursor_at(&gutter_vp, 152, 10));
+        super::super::page_stack::set_show_label(prev_legacy);
+
+        // Double-click col 1 divider (44 + 110 + 90 = 244) auto-fits to the long note.
+        assert!(!doc.double_click_special(&vp, &FixedMeasure, 200, 10));
+        assert!(doc.double_click_special(&vp, &FixedMeasure, 244, 10));
+        let fitted = doc.cells.col_axis().size(1);
+        assert!(fitted > 250 && fitted <= 480, "unexpected autofit width {fitted}");
+    }
 }

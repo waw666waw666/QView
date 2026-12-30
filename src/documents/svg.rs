@@ -138,12 +138,12 @@ mod tests {
     #[test]
     fn only_relative_pictures_are_opened() {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-        let pic = assets.join("screenshots").join("hero-light.webp");
+        let pic = assets.join("screenshots").join("preview-md.png");
         assert!(pic.is_file());
         let here = || Some(assets.clone());
 
-        assert_eq!(shown("screenshots/hero-light.webp", here()), 1, "a picture beside the drawing is shown");
-        assert_eq!(shown("screenshots%2Fhero-light.webp", here()), 1);
+        assert_eq!(shown("screenshots/preview-md.png", here()), 1, "a picture beside the drawing is shown");
+        assert_eq!(shown("screenshots%2Fpreview-md.png", here()), 1);
         // The same file named by an absolute path is never opened: on Windows that path could
         // be `\\server\share\pic.png`, and opening it signs in to the server.
         // An absolute path to a file on this computer is a drive path on Windows (loaded) and

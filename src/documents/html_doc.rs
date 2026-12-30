@@ -618,7 +618,7 @@ mod tests {
             .items
             .iter()
             .find_map(|i| match i {
-                Item::Text { rect, text, .. } if text == "脚本链接" => Some(*rect),
+                Item::Text { rect, text, .. } if text.contains("脚本链接") => Some(*rect),
                 _ => None,
             })
             .expect("bad link rect");

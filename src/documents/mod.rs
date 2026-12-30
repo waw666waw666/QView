@@ -344,6 +344,11 @@ pub trait Document {
         false
     }
 
+    /// Current clockwise 90-degree rotation step (`0..=3`) for rotated images.
+    fn image_rotate_steps(&self) -> u8 {
+        0
+    }
+
     /// Toggle transparent checkerboard backdrop behind images (returns true if supported).
     fn toggle_image_checker(&mut self) -> bool {
         false
@@ -504,6 +509,135 @@ pub trait Document {
     fn extension_sha256(&self) -> Option<&str> {
         None
     }
+
+    /// True if this document supports in-place editing (local Markdown or small plain text/config).
+    fn supports_edit(&self) -> bool {
+        false
+    }
+
+    /// True if the document holds unsaved in-memory edits.
+    fn edit_dirty(&self) -> bool {
+        false
+    }
+
+    /// Resolves the editable block & caret index at document-viewport point `(x, y)`.
+    fn edit_hit_at(&mut self, _vp: &Viewport, _measure: &dyn Measure, _x: i32, _y: i32) -> Option<EditTarget> {
+        None
+    }
+
+    /// Resolves the first visible editable block in `vp` (used by the topbar Edit button / `Ctrl+E`).
+    fn edit_first_target(&mut self, _vp: &Viewport, _measure: &dyn Measure) -> Option<EditTarget> {
+        None
+    }
+
+    /// Applies edited inner text for `span`, recording an undo entry and re-parsing immediately.
+    /// Returns true if the document content changed.
+    fn apply_edit_span(&mut self, _span: &SourceSpan, _new_inner: &str) -> bool {
+        false
+    }
+
+    /// Document-level undo (`Ctrl+Z` outside an active inline editor). Returns true if undone.
+    fn edit_undo(&mut self) -> bool {
+        false
+    }
+
+    /// Document-level redo (`Ctrl+Y` / `Ctrl+Shift+Z`). Returns true if redone.
+    fn edit_redo(&mut self) -> bool {
+        false
+    }
+
+    /// Full serialized document bytes (preserving original UTF-8 BOM and CRLF/LF) for atomic disk save.
+    fn edit_save_bytes(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Clears the dirty flag after Helper confirms atomic save to disk.
+    fn mark_edit_saved(&mut self) {}
+
+    /// Discards all unsaved edits and restores the last saved state. Returns true if changed.
+    fn discard_edits(&mut self) -> bool {
+        false
+    }
+
+    /// Renders a crisp high-resolution bitmap of the current page (e.g. PDF 2x) for "Copy page as image".
+    fn copy_page_image(&mut self, _vp: &Viewport) -> Option<Bitmap> {
+        None
+    }
+
+    /// True when pointer at `(x, y)` sits on a draggable grid column border (shows `ResizeEW`).
+    fn resize_cursor_at(&mut self, _vp: &Viewport, _x: i32, _y: i32) -> bool {
+        false
+    }
+
+    /// Handles a document-specific double-click (e.g. grid column divider auto-fit).
+    /// Returns true if handled (suppresses default word selection).
+    fn double_click_special(&mut self, _vp: &Viewport, _measure: &dyn Measure, _x: i32, _y: i32) -> bool {
+        false
+    }
+
+    /// Ends any active document-internal pointer drag (e.g. grid column width drag).
+    fn release_drag(&mut self) {}
+
+    /// True while a document-internal pointer drag (e.g. grid column width drag) is active.
+    fn is_dragging(&self) -> bool {
+        false
+    }
+}
+
+/// Kind of editable block inside a document (determines outer syntax wrapping and Enter behavior).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditBlockKind {
+    /// Whole-document plain text / config / code editing.
+    WholeText,
+    /// Markdown paragraph.
+    Paragraph,
+    /// Markdown heading (`1..=6`).
+    Heading(u8),
+    /// Markdown blockquote.
+    Quote,
+    /// Markdown list item (including optional task list checkbox).
+    ListItem { marker: String, task: Option<bool> },
+    /// Markdown fenced code block (` ```lang ... ``` `).
+    CodeFence { lang: String },
+    /// Markdown display math block (`$$ ... $$`).
+    MathBlock,
+    /// Markdown AI collapsible tag block (`<think>...</think>` or `<UpdateVariable>...</UpdateVariable>`).
+    AiBlock,
+    /// Markdown pipe-delimited table cell.
+    TableCell,
+}
+
+/// Exact byte offsets of an editable block inside the original UTF-8 buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceSpan {
+    /// Full syntactic span including outer markers (`# `, `` ```lang\n...\n``` ``, etc.).
+    pub outer_start: usize,
+    pub outer_end: usize,
+    /// Editable inner text span (excludes code fences / math delimiters / AI tags / table pipes).
+    pub inner_start: usize,
+    pub inner_end: usize,
+    pub kind: EditBlockKind,
+}
+
+/// Resolved target when double-clicking a block or entering inline edit mode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditTarget {
+    /// Block bounding box in document-viewport client pixels (already scroll-shifted).
+    pub rect: Rect,
+    /// Byte span to splice back on commit.
+    pub span: SourceSpan,
+    /// Editable inner text (normalized to `\n` for editor display).
+    pub text: String,
+    /// Approximate 0-based UTF-16 code unit caret index at the clicked point.
+    pub caret_utf16: usize,
+    /// Display font size in device pixels (already DPI + zoom scaled).
+    pub font_px: i32,
+    /// True for monospace blocks (code fences, math, plain text/code).
+    pub mono: bool,
+    /// True for bold blocks (headings).
+    pub bold: bool,
+    /// True for whole-document edit mode (fills the document viewport).
+    pub whole_doc: bool,
 }
 
 /// One search match inside a document for `Ctrl+F` navigation.

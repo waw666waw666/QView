@@ -251,9 +251,16 @@ fn the_app_deletes_nothing_but_its_own_copies_and_stale_update_files() {
                 // `.backup-*` dirs, `state.<pid>.<nanos>.tmp`/`.bak`, and validated `is_valid_ext_id`
                 // subdirectories on explicit user uninstall.
                 || (path == "src/extensions.rs" && matches!(d, "remove_file" | "remove_dir_all"))
-                // Scoped strictly to `%LOCALAPPDATA%\QView\plugin_cache`: cleans temporary plugin
-                // output files via RAII drop guard, delete-pending unlink, and stale cache sweep.
-                || (path == "src/win/decoder_broker.rs" && d == "remove_file")
+                // Scoped strictly to:
+                // (1) `%LOCALAPPDATA%\QView\plugin_cache`: cleans temporary plugin output files
+                //     via RAII drop guard, delete-pending unlink, and stale cache sweep;
+                // (2) `save_bytes_atomically`: removes failed `.qview-save-<pid>-<seq>.tmp`
+                //     sibling files created with `create_new(true)` and falls back to
+                //     `MoveFileExW` only after `ReplaceFileW` fails on a verified regular file.
+                || (path == "src/win/decoder_broker.rs" && matches!(d, "remove_file" | "MoveFileEx"))
+                // Scoped strictly to `%LOCALAPPDATA%\QView\clipboard_preview`: cleans prior
+                // clipboard preview staging files and failed `create_new` writes inside QView's folder.
+                || (path == "src/win/helper.rs" && d == "remove_file")
                 // Scoped strictly to `%LOCALAPPDATA%\QView\word_pdf_cache`: cleans `_tmp/` input
                 // copies, failed `.tmp.pdf` outputs, and LRU-evicted cached PDFs.
                 || (path == "src/win/word_worker.rs" && d == "remove_file")
@@ -353,4 +360,32 @@ fn the_app_replaces_only_files_it_owns() {
         assert!(!kinds.contains("rename") || text.contains("rename("), "{path} no longer renames");
         assert!(!kinds.contains("write") || text.contains("fs::write(") || text.contains("File::create(") || text.contains("set_len(0)"), "{path} no longer writes");
     }
+}
+
+#[test]
+fn decoder_broker_atomic_save_is_scoped_and_verified() {
+    let text = read_prod("src/win/decoder_broker.rs");
+    assert_eq!(text.matches("ReplaceFileW(").count(), 1, "single ReplaceFileW site inside save_bytes_atomically");
+    assert_eq!(text.matches("MoveFileExW(").count(), 1, "single MoveFileExW fallback inside save_bytes_atomically");
+    assert!(text.contains(".qview-save-{pid}-{seq}.tmp"), "atomic save uses unique sibling temp name");
+    assert!(text.contains(".create_new(true).open(&cand)"), "atomic save temp file uses create_new");
+    assert!(text.contains("is_allowed_edit_ext(&target_real)"), "atomic save verifies canonical extension allowlist");
+    assert!(text.contains("FILE_FLAG_OPEN_REPARSE_POINT"), "atomic save refuses reparse points");
+    assert!(text.contains("nNumberOfLinks != 1"), "atomic save refuses hard-linked targets");
+    assert!(text.contains("MOVEFILE_WRITE_THROUGH"), "non-NTFS fallback enforces write-through");
+    assert!(text.contains("VirtualQuery("), "shared-memory save verifies mapping geometry before reading");
+    assert!(text.contains("read_volatile("), "shared-memory save avoids slice UB via read_volatile");
+}
+
+#[test]
+fn helper_clipboard_staging_deletes_only_inside_clipboard_preview_dir() {
+    let text = read_prod("src/win/helper.rs");
+    assert_eq!(
+        text.matches("remove_file(").count(),
+        2,
+        "only the clipboard_preview dir sweep and failed create_new cleanup"
+    );
+    assert!(text.contains("d.join(\"clipboard_preview\")"), "deletes are scoped to clipboard_preview");
+    assert!(text.contains(".create_new(true)"), "clipboard staging files use create_new");
+    assert!(text.contains("FILE_ATTRIBUTE_REPARSE_POINT"), "clipboard staging rejects reparse points");
 }

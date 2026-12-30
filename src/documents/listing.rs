@@ -2380,6 +2380,10 @@ impl Document for Listing {
         self.inside.as_mut().is_some_and(|i| i.doc.rotate_image_cw())
     }
 
+    fn image_rotate_steps(&self) -> u8 {
+        self.inside.as_ref().map_or(0, |i| i.doc.image_rotate_steps())
+    }
+
     fn toggle_image_checker(&mut self) -> bool {
         self.inside.as_mut().is_some_and(|i| i.doc.toggle_image_checker())
     }
@@ -2473,6 +2477,79 @@ impl Document for Listing {
 
     fn exif_info(&mut self) -> Vec<(&'static str, String)> {
         self.inside.as_mut().map_or_else(Vec::new, |i| i.doc.exif_info())
+    }
+
+    fn supports_edit(&self) -> bool {
+        // Only real on-disk folder subviews may be edited; archive extracted temp copies stay read-only.
+        self.inside.as_ref().is_some_and(|i| i.disk_path.is_some() && i.doc.supports_edit())
+    }
+
+    fn edit_dirty(&self) -> bool {
+        self.inside.as_ref().is_some_and(|i| i.disk_path.is_some() && i.doc.edit_dirty())
+    }
+
+    fn edit_hit_at(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> Option<super::EditTarget> {
+        let i = self.inside.as_mut()?;
+        i.disk_path.as_ref()?;
+        i.doc.edit_hit_at(vp, m, x, y)
+    }
+
+    fn edit_first_target(&mut self, vp: &Viewport, m: &dyn Measure) -> Option<super::EditTarget> {
+        let i = self.inside.as_mut()?;
+        i.disk_path.as_ref()?;
+        i.doc.edit_first_target(vp, m)
+    }
+
+    fn apply_edit_span(&mut self, span: &super::SourceSpan, new_inner: &str) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.disk_path.is_some() && i.doc.apply_edit_span(span, new_inner))
+    }
+
+    fn edit_undo(&mut self) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.disk_path.is_some() && i.doc.edit_undo())
+    }
+
+    fn edit_redo(&mut self) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.disk_path.is_some() && i.doc.edit_redo())
+    }
+
+    fn edit_save_bytes(&self) -> Option<Vec<u8>> {
+        let i = self.inside.as_ref()?;
+        i.disk_path.as_ref()?;
+        i.doc.edit_save_bytes()
+    }
+
+    fn mark_edit_saved(&mut self) {
+        if let Some(i) = self.inside.as_mut() {
+            if i.disk_path.is_some() {
+                i.doc.mark_edit_saved();
+            }
+        }
+    }
+
+    fn discard_edits(&mut self) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.disk_path.is_some() && i.doc.discard_edits())
+    }
+
+    fn copy_page_image(&mut self, vp: &Viewport) -> Option<Bitmap> {
+        self.inside.as_mut().and_then(|i| i.doc.copy_page_image(vp))
+    }
+
+    fn resize_cursor_at(&mut self, vp: &Viewport, x: i32, y: i32) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.doc.resize_cursor_at(vp, x, y))
+    }
+
+    fn double_click_special(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.doc.double_click_special(vp, m, x, y))
+    }
+
+    fn release_drag(&mut self) {
+        if let Some(i) = self.inside.as_mut() {
+            i.doc.release_drag();
+        }
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.inside.as_ref().is_some_and(|i| i.doc.is_dragging())
     }
 
     fn toggle_search_filter(&mut self) -> Option<bool> {

@@ -18,8 +18,10 @@ mod helper;
 mod icon;
 mod instance;
 mod low_spawn;
+mod md_editor;
 mod media;
 mod mfplat;
+mod ocr;
 mod package;
 mod paint;
 mod photo_child;
@@ -150,6 +152,27 @@ pub fn run(role: Role) {
         _ if admin_window => admin_window::run(),
         Role::Helper => helper::run(),
         Role::Viewer(args) => {
+            // If launched directly at Medium integrity (Windows "Open With" / CLI) while the
+            // resident Helper is running, forward the open to the Helper's UIPI-protected CLI
+            // gate so the file opens inside a full AppContainer Viewer tracked by the Helper
+            // (enabling atomic Save, OCR, Word COM PDF, and Explorer Spacebar follow).
+            if !container::active()
+                && !sandbox::already_low()
+                && !args.bench
+                && args.host.is_none()
+                && !args.toggle
+            {
+                let abs = if args.file.is_relative() {
+                    std::env::current_dir()
+                        .map(|cwd| cwd.join(&args.file))
+                        .unwrap_or_else(|_| args.file.clone())
+                } else {
+                    args.file.clone()
+                };
+                if helper::forward_cli_open(&abs) {
+                    return;
+                }
+            }
             // With the log open and the panic hook set, and before any file is read.
             // Started at low integrity by the Helper: sandboxed whatever the settings say.
             // Without the low-integrity step the rest protects little: no file is read then.

@@ -111,6 +111,15 @@ pub const MAX_PINNED: usize = 3;
 /// Class of the Helper's message-only window, where Viewers report pin changes.
 pub const HELPER_WINDOW_CLASS: &str = "qlite_helper";
 
+/// Class of the Helper's UIPI-protected message-only CLI gate window (never relaxed via
+/// `ChangeWindowMessageFilterEx`), so only Medium-integrity (or higher) processes can forward
+/// "Open With" / CLI file opens into an AppContainer Viewer managed by the Helper.
+pub const CLI_GATE_WINDOW_CLASS: &str = "qlite_cli_gate";
+
+/// Medium-integrity CLI/Open-With stub -> Helper's `CLI_GATE_WINDOW_CLASS`: open this path in
+/// an AppContainer Viewer managed by the Helper.
+pub const CLI_OPEN_PATH: usize = 0x7176_636f; // "qvco"
+
 /// `COPYDATASTRUCT::dwData` tags. To the Helper's window:
 /// - [`PINNED`]: the live Preview was pinned (no payload).
 /// - [`UNPINNED`]: a pinned window became the live Preview again (payload: its UTF-16 path).
@@ -317,6 +326,252 @@ pub fn parse_shell_icon_request(data: &str) -> Option<ShellIconRequest> {
     Some(ShellIconRequest { pid, px, key: key.to_string() })
 }
 
+/// Viewer -> the decoder broker: atomically save edited UTF-8 bytes of a previewed Markdown
+/// or small plain-text/config file back to disk. Bytes travel via an anonymous shared-memory
+/// section duplicated out of the Viewer (`section`), verified against caller PID, preview
+/// HWND, AppContainer anchor handle, extension allowlist, and original file `(mtime, len)`.
+/// Returns [`SAVE_DOC_OK`], [`SAVE_DOC_CONFLICT`], or [`SAVE_DOC_FAILED`].
+pub const SAVE_DOC_REQUEST: usize = 0x7176_7364; // "qvsd"
+pub const SAVE_DOC_FAILED: usize = 0;
+pub const SAVE_DOC_OK: usize = 1;
+pub const SAVE_DOC_CONFLICT: usize = 2;
+/// Maximum byte size accepted by [`SAVE_DOC_REQUEST`] (4 MiB).
+pub const MAX_SAVE_DOC_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveDocRequest {
+    pub pid: u32,
+    pub hwnd: isize,
+    pub anchor: isize,
+    pub expected_mtime_ns: u128,
+    pub expected_len: u64,
+    pub force: bool,
+    pub section: isize,
+    pub byte_len: usize,
+    pub path: PathBuf,
+}
+
+/// Encodes [`SAVE_DOC_REQUEST`]: `pid|hwnd|anchor|mtime_ns|expected_len|force|section|byte_len|path`.
+#[allow(clippy::too_many_arguments)]
+pub fn save_doc_request(
+    pid: u32,
+    hwnd: isize,
+    anchor: isize,
+    expected_mtime_ns: u128,
+    expected_len: u64,
+    force: bool,
+    section: isize,
+    byte_len: usize,
+    path: &Path,
+) -> String {
+    let f = if force { 1 } else { 0 };
+    format!(
+        "{pid}|{hwnd}|{anchor}|{expected_mtime_ns}|{expected_len}|{f}|{section}|{byte_len}|{}",
+        path.to_string_lossy()
+    )
+}
+
+/// Parses and strictly validates [`SAVE_DOC_REQUEST`].
+pub fn parse_save_doc_request(data: &str) -> Option<SaveDocRequest> {
+    let mut parts = data.splitn(9, '|');
+    let pid: u32 = parts.next()?.parse().ok().filter(|&p| p != 0)?;
+    let hwnd: isize = parts.next()?.parse().ok().filter(|&h| h != 0)?;
+    let anchor: isize = parts.next()?.parse().ok()?;
+    let expected_mtime_ns: u128 = parts.next()?.parse().ok()?;
+    let expected_len: u64 = parts.next()?.parse().ok()?;
+    let force = match parts.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let section: isize = parts.next()?.parse().ok()?;
+    let byte_len: usize = parts.next()?.parse().ok().filter(|&n| n <= MAX_SAVE_DOC_BYTES)?;
+    let path = crate::helper::intake::preview_path(parts.next()?)?;
+    let anchor_ok = anchor == 0 || (anchor > 0 && anchor % 4 == 0);
+    let section_ok = section > 0 && section % 4 == 0;
+    (anchor_ok && section_ok).then_some(SaveDocRequest {
+        pid,
+        hwnd,
+        anchor,
+        expected_mtime_ns,
+        expected_len,
+        force,
+        section,
+        byte_len,
+        path,
+    })
+}
+
+/// Returns `true` if `path` contains an NTFS Alternate Data Stream (`:` outside a leading
+/// drive prefix like `C:\`) or an embedded NUL character.
+fn has_path_ads(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.contains('\0') {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    let rest = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        &raw[2..]
+    } else {
+        raw.as_ref()
+    };
+    rest.contains(':') || path.file_name().is_some_and(|n| n.to_string_lossy().contains(':'))
+}
+
+/// Strict extension allowlist for inline document editing & atomic save back to disk.
+/// Rejects ADS, parent-directory traversal (`..`), trailing `.` or space on the filename,
+/// dotfiles without a safe extension (e.g. `.env`, `.bashrc`, `.ssh`, `.gitignore`), and all
+/// runnable scripts/binaries/web-active files.
+pub fn is_allowed_edit_ext(path: &Path) -> bool {
+    if has_path_ads(path) || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.is_empty() || name.ends_with('.') || name.ends_with(' ') || name.contains(':') {
+        return false;
+    }
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "md" | "markdown"
+                | "mdown"
+                | "mkd"
+                | "mkdn"
+                | "txt"
+                | "log"
+                | "rst"
+                | "json"
+                | "jsonl"
+                | "jsonc"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "config"
+                | "properties"
+                | "csv"
+                | "tsv"
+                | "xml"
+                | "css"
+                | "scss"
+                | "less"
+                | "sql"
+                | "diff"
+                | "patch"
+                | "srt"
+                | "nfo"
+        )
+    })
+}
+
+/// Strict extension allowlist for offline Windows OCR (WIC raster formats only).
+/// Rejects ADS, parent-directory traversal (`..`), and trailing `.` or space.
+pub fn is_allowed_ocr_ext(path: &Path) -> bool {
+    if has_path_ads(path) || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.is_empty() || name.ends_with('.') || name.ends_with(' ') || name.contains(':') {
+        return false;
+    }
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "jpe"
+                | "jfif"
+                | "webp"
+                | "bmp"
+                | "dib"
+                | "gif"
+                | "tif"
+                | "tiff"
+                | "heic"
+                | "avif"
+                | "ico"
+        )
+    })
+}
+
+/// Viewer -> the decoder broker: run offline Windows 11 native OCR (`Windows.Media.Ocr`) on
+/// the previewed image file off the hook thread; result comes back via [`OCR_IMAGE_READY`].
+pub const OCR_IMAGE_REQUEST: usize = 0x7176_6f63; // "qvoc"
+/// Helper -> Viewer: result of [`OCR_IMAGE_REQUEST`] (`ok|path|text`).
+pub const OCR_IMAGE_READY: usize = 0x7176_6f72; // "qvor"
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrImageRequest {
+    pub pid: u32,
+    pub hwnd: isize,
+    pub anchor: isize,
+    pub rotate_steps: u8,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrImageReady {
+    pub ok: bool,
+    pub path: PathBuf,
+    pub text: String,
+}
+
+/// Encodes [`OCR_IMAGE_REQUEST`]: `pid|hwnd|anchor|rot|path` (`rot` masked to `0..=3`).
+pub fn ocr_image_request(
+    pid: u32,
+    hwnd: isize,
+    anchor: isize,
+    rotate_steps: u8,
+    path: &Path,
+) -> String {
+    let rot = rotate_steps & 3;
+    format!("{pid}|{hwnd}|{anchor}|{rot}|{}", path.to_string_lossy())
+}
+
+/// Parses and validates [`OCR_IMAGE_REQUEST`] (`pid|hwnd|anchor|rot|path`, `rot` in `0..=3`).
+pub fn parse_ocr_image_request(data: &str) -> Option<OcrImageRequest> {
+    let mut parts = data.splitn(5, '|');
+    let pid: u32 = parts.next()?.parse().ok().filter(|&p| p != 0)?;
+    let hwnd: isize = parts.next()?.parse().ok().filter(|&h| h != 0)?;
+    let anchor: isize = parts.next()?.parse().ok()?;
+    let rotate_steps: u8 = parts.next()?.parse().ok().filter(|&r| r <= 3)?;
+    let path = crate::helper::intake::preview_path(parts.next()?)?;
+    let anchor_ok = anchor == 0 || (anchor > 0 && anchor % 4 == 0);
+    anchor_ok.then_some(OcrImageRequest { pid, hwnd, anchor, rotate_steps, path })
+}
+
+/// Encodes [`OCR_IMAGE_READY`]: `1|path|text` or `0|path|error_msg`.
+/// Windows paths never contain `|`, so `text` preserves arbitrary lines, Unicode, and `|`.
+pub fn ocr_image_ready(ok: bool, path: &Path, text: &str) -> String {
+    let flag = if ok { 1 } else { 0 };
+    let bounded: String = text.chars().filter(|&c| c != '\0').take(65_536).collect();
+    format!("{flag}|{}|{bounded}", path.to_string_lossy())
+}
+
+/// Parses [`OCR_IMAGE_READY`].
+pub fn parse_ocr_image_ready(data: &str) -> Option<OcrImageReady> {
+    let mut parts = data.splitn(3, '|');
+    let ok = match parts.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let path = crate::helper::intake::preview_path(parts.next()?)?;
+    let text = parts.next()?.chars().filter(|&c| c != '\0').take(65_536).collect();
+    Some(OcrImageReady { ok, path, text })
+}
+
 /// Anyone -> a Viewer in an AppContainer: a path message ([`SHOW_PATH`], [`TOGGLE_PATH`],
 /// [`SWITCH_PATH`], said by [`How`]) with the file, already open. Such a Viewer can't open the
 /// user's files by name, so whoever hands it a file opens it and copies the handle in, and
@@ -331,6 +586,11 @@ pub const GIVEN_PATH: usize = 0x716c_6770; // "qlgp"
 /// not the file named), as opposed to 0, which says no to the path itself (pinned, or going
 /// away).
 pub const FILE_REFUSED: usize = 2;
+
+/// The answer to [`SHOW_PATH`], [`TOGGLE_PATH`], [`SWITCH_PATH`], or [`GIVEN_PATH`] when the
+/// Viewer holds unsaved inline edits, opened its confirmation modal, and kept the current
+/// file open. Distinct from `0` (refused), `1` (switched), and [`FILE_REFUSED`] (`2`).
+pub const HANDOVER_PROMPTED: usize = 3;
 
 /// Which path message a [`GIVEN_PATH`] carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1178,6 +1438,207 @@ mod qview_ipc_tests {
             "12|20",
         ] {
             assert_eq!(parse_shell_icon_request(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn save_doc_and_ocr_requests_round_trip_and_validate() {
+        let md = Path::new(r"D:\Notes\日记.md");
+        let msg = save_doc_request(1234, 0x2000, 0x1a4, 1_700_000_000_000_000_000, 512, false, 0x208, 600, md);
+        assert_eq!(
+            parse_save_doc_request(&msg),
+            Some(SaveDocRequest {
+                pid: 1234,
+                hwnd: 0x2000,
+                anchor: 0x1a4,
+                expected_mtime_ns: 1_700_000_000_000_000_000,
+                expected_len: 512,
+                force: false,
+                section: 0x208,
+                byte_len: 600,
+                path: md.to_path_buf(),
+            })
+        );
+        for bad in [
+            "",
+            r"0|100|4|0|10|0|8|10|C:\a.md",
+            r"12|0|4|0|10|0|8|10|C:\a.md",
+            r"12|100|-4|0|10|0|8|10|C:\a.md",
+            r"12|100|6|0|10|0|8|10|C:\a.md",
+            r"12|100|4|0|10|2|8|10|C:\a.md",
+            r"12|100|4|0|10|0|0|10|C:\a.md",
+            r"12|100|4|0|10|0|-4|10|C:\a.md",
+            r"12|100|4|0|10|0|6|10|C:\a.md",
+            r"12|100|4|0|10|0|8|5000000|C:\a.md",
+            r"12|100|4|0|10|0|8|10|relative.md",
+        ] {
+            assert_eq!(parse_save_doc_request(bad), None, "{bad}");
+        }
+
+        let img = Path::new(r"D:\Shots\screen.png");
+        let ocr_req = ocr_image_request(2468, 0x3000, 0x1c0, 2, img);
+        assert_eq!(
+            parse_ocr_image_request(&ocr_req),
+            Some(OcrImageRequest {
+                pid: 2468,
+                hwnd: 0x3000,
+                anchor: 0x1c0,
+                rotate_steps: 2,
+                path: img.to_path_buf(),
+            })
+        );
+        // Encoder masks rotate_steps with `& 3`.
+        let wrapped = ocr_image_request(2468, 0x3000, 0, 5, img);
+        assert_eq!(
+            parse_ocr_image_request(&wrapped),
+            Some(OcrImageRequest {
+                pid: 2468,
+                hwnd: 0x3000,
+                anchor: 0,
+                rotate_steps: 1,
+                path: img.to_path_buf(),
+            })
+        );
+        for bad in [
+            r"0|100|4|0|C:\a.png",
+            r"12|0|4|0|C:\a.png",
+            r"12|100|6|0|C:\a.png",
+            r"12|100|4|4|C:\a.png",
+            r"12|100|4|-1|C:\a.png",
+            r"12|100|4|C:\a.png",
+        ] {
+            assert_eq!(parse_ocr_image_request(bad), None, "{bad}");
+        }
+
+        let ready = ocr_image_ready(true, img, "第一行 | 带竖线\n第二行");
+        assert_eq!(
+            parse_ocr_image_ready(&ready),
+            Some(OcrImageReady { ok: true, path: img.to_path_buf(), text: "第一行 | 带竖线\n第二行".into() })
+        );
+        assert_eq!(parse_ocr_image_ready("2|C:\\a.png|hi"), None);
+    }
+
+    #[test]
+    fn handover_prompted_is_distinct_and_ext_allowlists_are_strict() {
+        assert_eq!(HANDOVER_PROMPTED, 3);
+        assert_ne!(HANDOVER_PROMPTED, 0);
+        assert_ne!(HANDOVER_PROMPTED, 1);
+        assert_ne!(HANDOVER_PROMPTED, FILE_REFUSED);
+
+        for ok_edit in [
+            r"C:\docs\README.md",
+            r"C:\docs\guide.MARKDOWN",
+            r"C:\docs\note.mdown",
+            r"C:\docs\note.mkd",
+            r"C:\docs\note.mkdn",
+            r"C:\docs\a.txt",
+            r"C:\docs\run.log",
+            r"C:\docs\doc.rst",
+            r"C:\docs\data.json",
+            r"C:\docs\events.jsonl",
+            r"C:\docs\tsconfig.jsonc",
+            r"C:\docs\ci.yaml",
+            r"C:\docs\ci.yml",
+            r"C:\docs\Cargo.toml",
+            r"C:\docs\app.ini",
+            r"C:\docs\app.cfg",
+            r"C:\docs\nginx.conf",
+            r"C:\docs\web.config",
+            r"C:\docs\app.properties",
+            r"C:\docs\table.csv",
+            r"C:\docs\table.tsv",
+            r"C:\docs\pom.xml",
+            r"C:\docs\style.css",
+            r"C:\docs\theme.scss",
+            r"C:\docs\vars.less",
+            r"C:\docs\schema.sql",
+            r"C:\docs\fix.diff",
+            r"C:\docs\fix.patch",
+            r"C:\docs\subs.srt",
+            r"C:\docs\info.nfo",
+        ] {
+            assert!(is_allowed_edit_ext(Path::new(ok_edit)), "must allow edit {ok_edit}");
+        }
+        for bad_edit in [
+            r"C:\docs\deploy.ps1",
+            r"C:\docs\mod.psm1",
+            r"C:\docs\mod.psd1",
+            r"C:\docs\run.bat",
+            r"C:\docs\run.cmd",
+            r"C:\docs\build.sh",
+            r"C:\docs\build.bash",
+            r"C:\docs\app.js",
+            r"C:\docs\mod.mjs",
+            r"C:\docs\mod.cjs",
+            r"C:\docs\App.jsx",
+            r"C:\docs\app.ts",
+            r"C:\docs\App.tsx",
+            r"C:\docs\script.py",
+            r"C:\docs\tool.rb",
+            r"C:\docs\index.php",
+            r"C:\docs\script.pl",
+            r"C:\docs\hook.vbs",
+            r"C:\docs\hook.vbe",
+            r"C:\docs\keys.reg",
+            r"C:\docs\setup.inf",
+            r"C:\docs\index.html",
+            r"C:\docs\index.htm",
+            r"C:\docs\index.xhtml",
+            r"C:\docs\app.exe",
+            r"C:\docs\lib.dll",
+            r"C:\docs\setup.msi",
+            r"C:\docs\shortcut.lnk",
+            r"C:\docs\saver.scr",
+            r"C:\docs\legacy.com",
+            r"C:\docs\legacy.pif",
+            r"C:\docs\app.hta",
+            r"C:\docs\panel.cpl",
+            r"C:\docs\prod.env",
+            r"C:\docs\.env",
+            r"C:\docs\.gitignore",
+            r"C:\docs\.bashrc",
+            r"C:\docs\.ssh",
+            r"C:\docs\noext",
+            r"C:\docs\note.md.",
+            r"C:\docs\note.md ",
+            r"C:\docs\note.md:evil",
+            r"C:\docs\note.txt::$DATA",
+            r"C:\docs\..\note.md",
+            "中.md:evil",
+        ] {
+            assert!(!is_allowed_edit_ext(Path::new(bad_edit)), "must reject edit {bad_edit}");
+        }
+
+        for ok_ocr in [
+            r"C:\pics\a.png",
+            r"C:\pics\a.JPG",
+            r"C:\pics\a.jpeg",
+            r"C:\pics\a.jpe",
+            r"C:\pics\a.jfif",
+            r"C:\pics\a.webp",
+            r"C:\pics\a.bmp",
+            r"C:\pics\a.dib",
+            r"C:\pics\a.gif",
+            r"C:\pics\a.tif",
+            r"C:\pics\a.tiff",
+            r"C:\pics\a.heic",
+            r"C:\pics\a.avif",
+            r"C:\pics\a.ico",
+        ] {
+            assert!(is_allowed_ocr_ext(Path::new(ok_ocr)), "must allow OCR {ok_ocr}");
+        }
+        for bad_ocr in [
+            r"C:\pics\doc.pdf",
+            r"C:\pics\note.md",
+            r"C:\pics\vec.svg",
+            r"C:\pics\app.exe",
+            r"C:\pics\a.png.",
+            r"C:\pics\a.png ",
+            r"C:\pics\a.png:evil",
+            r"C:\pics\..\a.png",
+            r"C:\pics\noext",
+        ] {
+            assert!(!is_allowed_ocr_ext(Path::new(bad_ocr)), "must reject OCR {bad_ocr}");
         }
     }
 }

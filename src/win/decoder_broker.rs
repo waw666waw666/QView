@@ -28,12 +28,15 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub use qlite::handover::{is_allowed_edit_ext, is_allowed_ocr_ext};
 use qlite::{
     documents::Bitmap,
     extensions::{self, MAX_EXT_EXTRACTED_BYTES, MAX_PLUGIN_OUTPUT_BYTES, MAX_PLUGIN_TIMEOUT_SECS},
     handover::{
-        self, PluginConvertRequest, ShellIconRequest, WordPdfRequest, DECODER_BROKER_CLASS,
-        PLUGIN_CONVERT_READY, PLUGIN_CONVERT_REQUEST, SHELL_ICON_REQUEST, SPAWN_DECODER,
+        self, OcrImageRequest, PluginConvertRequest, SaveDocRequest, ShellIconRequest,
+        WordPdfRequest, DECODER_BROKER_CLASS, MAX_SAVE_DOC_BYTES, OCR_IMAGE_READY,
+        OCR_IMAGE_REQUEST, PLUGIN_CONVERT_READY, PLUGIN_CONVERT_REQUEST, SAVE_DOC_CONFLICT,
+        SAVE_DOC_FAILED, SAVE_DOC_OK, SAVE_DOC_REQUEST, SHELL_ICON_REQUEST, SPAWN_DECODER,
         WORD_PDF_READY, WORD_PDF_REQUEST,
     },
     helper::intake::{self, Request},
@@ -43,13 +46,16 @@ use windows::{
     core::PCWSTR,
     Win32::{
         Foundation::{
-            CloseHandle, DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS,
-            DUPLICATE_SAME_ACCESS, GENERIC_READ, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
-            LRESULT, WAIT_TIMEOUT, WPARAM,
+            CloseHandle, DuplicateHandle, GetLastError, DUPLICATE_CLOSE_SOURCE,
+            DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, ERROR_INVALID_FUNCTION,
+            ERROR_NOT_SUPPORTED, GENERIC_READ, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+            LRESULT, WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
         },
         Storage::FileSystem::{
-            GetFileType, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_TYPE_PIPE,
+            GetFileInformationByHandle, GetFileType, MoveFileExW, ReplaceFileW,
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_PIPE,
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, REPLACEFILE_IGNORE_MERGE_ERRORS,
         },
         System::{
             DataExchange::COPYDATASTRUCT,
@@ -61,8 +67,8 @@ use windows::{
             },
             LibraryLoader::GetModuleHandleW,
             Memory::{
-                CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
-                PAGE_READWRITE,
+                CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualQuery, FILE_MAP_READ,
+                FILE_MAP_WRITE, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_MAPPED, PAGE_READWRITE,
             },
             Pipes::CreatePipe,
             Threading::{
@@ -139,6 +145,14 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             // Native Windows Shell / UWP icon bitmap for a sandboxed Viewer, delivered via an
             // anonymous FILE_MAP_READ shared-memory section (zero disk writes).
             Some(Request::ShellIcon(req)) => unsafe { serve_shell_icon(&req) },
+            // Atomic document save for edited Markdown / plain-text files.
+            Some(Request::SaveDoc(req)) => {
+                return LRESULT(unsafe { serve_save_doc(&req) } as isize);
+            }
+            // Off-thread Windows 11 native OCR on a previewed image.
+            Some(Request::OcrImage(req)) => {
+                return LRESULT(dispatch_ocr_image(req) as isize);
+            }
             _ => None,
         };
         return LRESULT(handle.unwrap_or(0));
@@ -497,6 +511,58 @@ fn word_worker_loop() {
         };
         process_word_pdf(generation, pending);
     }
+}
+
+/// Per-PID Helper-side source-path authorization for `serve_save_doc` and `process_ocr_image`:
+/// 1. Rejects `AC\Temp` / `LocalLow` paths (`is_untrusted_temp_path`) and (when `is_write`)
+///    ephemeral clipboard staging paths (`is_clipboard_staging_path`).
+/// 2. For AppContainer / anchored callers, verifies `anchor` via `verify_anchor_file` (also
+///    checking the anchor's real path). For non-contained unanchored callers, checks
+///    `is_authorized_viewer_path_for_pid(pid, req_path)` BEFORE touching the filesystem, then
+///    calls `verify_plain_file(req_path)`.
+/// 3. Always enforces `!is_untrusted_temp_path(&verified_path)`, (when `is_write`)
+///    `!is_clipboard_staging_path(&verified_path)`, and
+///    `is_authorized_viewer_path_for_pid(pid, &verified_path)` — never accepting cross-PID or
+///    unauthenticated fallback paths.
+fn authorize_broker_source_for_pid(
+    pid: u32,
+    req_path: &Path,
+    anchor: Option<&File>,
+    is_contained: bool,
+    is_write: bool,
+) -> Option<PathBuf> {
+    if super::helper::is_untrusted_temp_path(req_path) {
+        return None;
+    }
+    if is_write && super::helper::is_clipboard_staging_path(req_path) {
+        return None;
+    }
+    let verified_path = if is_contained || anchor.is_some() {
+        let anchor_file = anchor?;
+        let anchor_real = super::container::anchor_final_path(anchor_file)?;
+        if super::helper::is_untrusted_temp_path(&anchor_real) {
+            return None;
+        }
+        if is_write && super::helper::is_clipboard_staging_path(&anchor_real) {
+            return None;
+        }
+        super::container::verify_anchor_file(anchor_file, req_path, false)?
+    } else {
+        if !super::helper::is_authorized_viewer_path_for_pid(pid, req_path) {
+            return None;
+        }
+        super::container::verify_plain_file(req_path)?
+    };
+    if super::helper::is_untrusted_temp_path(&verified_path) {
+        return None;
+    }
+    if is_write && super::helper::is_clipboard_staging_path(&verified_path) {
+        return None;
+    }
+    if !super::helper::is_authorized_viewer_path_for_pid(pid, &verified_path) {
+        return None;
+    }
+    Some(verified_path)
 }
 
 /// Shared Helper-side source-path authorization for `process_word_pdf` and
@@ -1648,6 +1714,558 @@ pub fn request_shell_icon(broker: HWND, key: &str, px: i32) -> Option<Arc<Bitmap
     }
 }
 
+// ---- Atomic document save broker (`SAVE_DOC_REQUEST`) -------------------------------------
+
+static SAVE_DOC_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Encodes `path` as a NUL-terminated UTF-16 buffer for Win32 file APIs, adding the `\\?\`
+/// (or `\\?\UNC\`) verbatim prefix when `path` is 240+ UTF-16 code units long so paths beyond
+/// `MAX_PATH` (260 chars) succeed reliably.
+fn to_win_long_path(path: &Path) -> Vec<u16> {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let already_verbatim = raw.len() >= 4
+        && raw[0] == b'\\' as u16
+        && raw[1] == b'\\' as u16
+        && raw[2] == b'?' as u16
+        && raw[3] == b'\\' as u16;
+    if raw.len() < 240 || already_verbatim {
+        let mut out = raw;
+        out.push(0);
+        return out;
+    }
+    let normalized: Vec<u16> = raw
+        .into_iter()
+        .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+        .collect();
+    let is_unc = normalized.len() >= 2
+        && normalized[0] == b'\\' as u16
+        && normalized[1] == b'\\' as u16;
+    let mut out = Vec::with_capacity(normalized.len() + 9);
+    if is_unc {
+        out.extend(r"\\?\UNC\".encode_utf16());
+        out.extend_from_slice(&normalized[2..]);
+    } else {
+        out.extend(r"\\?\".encode_utf16());
+        out.extend_from_slice(&normalized);
+    }
+    out.push(0);
+    out
+}
+
+fn metadata_mtime_and_len(meta: &fs::Metadata) -> Option<(u128, u64)> {
+    let mtime_ns = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len()))
+}
+
+/// Returns `(mtime_ns_since_unix_epoch, byte_len)` for `path` through `file_access::metadata`,
+/// working both in normal processes and inside an AppContainer Viewer.
+pub fn file_mtime_and_len(path: &Path) -> Option<(u128, u64)> {
+    let meta = qlite::documents::file_access::metadata(path).ok()?;
+    metadata_mtime_and_len(&meta)
+}
+
+/// Atomically saves valid UTF-8 `bytes` (without embedded NULs) over an existing non-reparse,
+/// single-link regular disk file at `path` whose extension passes [`is_allowed_edit_ext`],
+/// checking `(expected_mtime_ns, expected_len)` against on-disk state unless `force == true`.
+///
+/// Writes to a sibling `.qview-save-<pid>-<seq>.tmp` via `create_new(true)`, calls
+/// `sync_all()`, re-checks the target right before swap, and swaps atomically via Win32
+/// `ReplaceFileW` (falling back to `MoveFileExW` with write-through ONLY on non-NTFS /
+/// unsupported `ReplaceFileW` error codes, never on access-denied or sharing violations).
+/// Returns [`SAVE_DOC_OK`], [`SAVE_DOC_CONFLICT`], or [`SAVE_DOC_FAILED`].
+pub fn save_bytes_atomically(
+    path: &Path,
+    bytes: &[u8],
+    expected_mtime_ns: u128,
+    expected_len: u64,
+    force: bool,
+) -> usize {
+    if bytes.len() > MAX_SAVE_DOC_BYTES || !is_allowed_edit_ext(path) {
+        return SAVE_DOC_FAILED;
+    }
+    if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+        return SAVE_DOC_FAILED;
+    }
+    if !force && expected_mtime_ns == 0 {
+        return SAVE_DOC_CONFLICT;
+    }
+
+    // Open existing target without following reparse points to verify regular disk file
+    // identity, hardlink count == 1, canonical path, and on-disk (mtime, len) before
+    // creating any temp file.
+    let existing = match fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(_) => return SAVE_DOC_FAILED,
+    };
+    if unsafe { GetFileType(HANDLE(existing.as_raw_handle())) } != FILE_TYPE_DISK {
+        return SAVE_DOC_FAILED;
+    }
+    let mut handle_info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(HANDLE(existing.as_raw_handle()), &mut handle_info) }
+        .is_err()
+        || handle_info.nNumberOfLinks != 1
+    {
+        return SAVE_DOC_FAILED;
+    }
+    let Ok(meta) = existing.metadata() else {
+        return SAVE_DOC_FAILED;
+    };
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 || !meta.is_file() {
+        return SAVE_DOC_FAILED;
+    }
+    let Some(target_real) = super::container::anchor_final_path(&existing) else {
+        return SAVE_DOC_FAILED;
+    };
+    if !is_allowed_edit_ext(&target_real) {
+        return SAVE_DOC_FAILED;
+    }
+    let Some((disk_mtime_ns, disk_len)) = metadata_mtime_and_len(&meta) else {
+        return SAVE_DOC_FAILED;
+    };
+    drop(existing);
+
+    if !force && (disk_mtime_ns != expected_mtime_ns || disk_len != expected_len) {
+        return SAVE_DOC_CONFLICT;
+    }
+
+    let Some(parent) = target_real.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return SAVE_DOC_FAILED;
+    };
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..8 {
+        let seq = SAVE_DOC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = parent.join(format!(".qview-save-{pid}-{seq}.tmp"));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(f) => {
+                created = Some((cand, f));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return SAVE_DOC_FAILED,
+        }
+    }
+    let Some((temp_path, mut temp_file)) = created else {
+        return SAVE_DOC_FAILED;
+    };
+
+    if temp_file.write_all(bytes).is_err() || temp_file.sync_all().is_err() {
+        drop(temp_file);
+        let _ = fs::remove_file(&temp_path);
+        return SAVE_DOC_FAILED;
+    }
+    drop(temp_file);
+
+    // Re-open & re-check target right before replacement to minimize the post-sync TOCTOU window.
+    let recheck = (|| -> Option<usize> {
+        let cur = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&target_real)
+            .ok()?;
+        if unsafe { GetFileType(HANDLE(cur.as_raw_handle())) } != FILE_TYPE_DISK {
+            return Some(SAVE_DOC_FAILED);
+        }
+        let mut cur_info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(HANDLE(cur.as_raw_handle()), &mut cur_info) }
+            .is_err()
+            || cur_info.nNumberOfLinks != 1
+        {
+            return Some(SAVE_DOC_FAILED);
+        }
+        let cur_meta = cur.metadata().ok()?;
+        if (cur_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 || !cur_meta.is_file()
+        {
+            return Some(SAVE_DOC_FAILED);
+        }
+        let (cur_mtime_ns, cur_len) = metadata_mtime_and_len(&cur_meta)?;
+        if !force && (cur_mtime_ns != expected_mtime_ns || cur_len != expected_len) {
+            return Some(SAVE_DOC_CONFLICT);
+        }
+        Some(SAVE_DOC_OK)
+    })();
+    match recheck {
+        Some(SAVE_DOC_OK) => {}
+        Some(SAVE_DOC_CONFLICT) => {
+            let _ = fs::remove_file(&temp_path);
+            return SAVE_DOC_CONFLICT;
+        }
+        _ => {
+            let _ = fs::remove_file(&temp_path);
+            return SAVE_DOC_FAILED;
+        }
+    }
+
+    let target_w = to_win_long_path(&target_real);
+    let temp_w = to_win_long_path(&temp_path);
+    const ERROR_UNABLE_TO_REMOVE_REPLACED: WIN32_ERROR = WIN32_ERROR(1175);
+    let replaced = unsafe {
+        if ReplaceFileW(
+            PCWSTR(target_w.as_ptr()),
+            PCWSTR(temp_w.as_ptr()),
+            PCWSTR::null(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS,
+            None,
+            None,
+        )
+        .is_ok()
+        {
+            true
+        } else {
+            // Only fall back to MoveFileExW when GetLastError indicates a non-NTFS / unsupported
+            // filesystem error, never on access-denied or sharing violations (which would strip
+            // NTFS ACLs or Mark of the Web).
+            let err = GetLastError();
+            let allow_fallback = err == ERROR_INVALID_FUNCTION
+                || err == ERROR_NOT_SUPPORTED
+                || err == ERROR_UNABLE_TO_REMOVE_REPLACED;
+            allow_fallback
+                && MoveFileExW(
+                    PCWSTR(temp_w.as_ptr()),
+                    PCWSTR(target_w.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+                .is_ok()
+        }
+    };
+    if !replaced {
+        let _ = fs::remove_file(&temp_path);
+        return SAVE_DOC_FAILED;
+    }
+    SAVE_DOC_OK
+}
+
+/// Helper-side handler for [`SAVE_DOC_REQUEST`]: verifies caller PID/HWND/`same_exe`,
+/// extension allowlist, strict per-PID authorization & AppContainer anchor (rejecting
+/// untrusted temp, clipboard staging, and unauthorized UNC paths), duplicates the Viewer's
+/// shared-memory section with `FILE_MAP_READ` only, validates mapping geometry with
+/// `VirtualQuery`, copies bytes via `read_volatile`, and atomically replaces the target file
+/// via [`save_bytes_atomically`].
+unsafe fn serve_save_doc(req: &SaveDocRequest) -> usize {
+    let target_hwnd = HWND(req.hwnd as *mut _);
+    if req.pid == GetCurrentProcessId()
+        || req.byte_len > MAX_SAVE_DOC_BYTES
+        || !is_allowed_edit_ext(&req.path)
+        || !hwnd_belongs_to(target_hwnd, req.pid)
+        || super::instance::our_preview_pid(target_hwnd, Some(req.pid)).is_none()
+    {
+        return SAVE_DOC_FAILED;
+    }
+    // Reject unauthorized UNC paths before touching SMB or blocking the broker thread.
+    if super::container::is_unc_path(&req.path)
+        && !super::helper::is_authorized_viewer_path_for_pid(req.pid, &req.path)
+    {
+        return SAVE_DOC_FAILED;
+    }
+
+    let Ok(viewer) = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, false, req.pid) else {
+        return SAVE_DOC_FAILED;
+    };
+    let _viewer_guard = HandleGuard(viewer);
+    if !super::instance::same_exe(viewer) {
+        return SAVE_DOC_FAILED;
+    }
+
+    let is_contained = super::container::is_contained_process(viewer);
+    if is_contained && req.anchor == 0 {
+        return SAVE_DOC_FAILED;
+    }
+    let anchor = if is_contained || req.anchor != 0 {
+        let Some(h) = super::container::dup_anchor_handle(viewer, req.anchor) else {
+            return SAVE_DOC_FAILED;
+        };
+        Some(h)
+    } else {
+        None
+    };
+
+    let verified_path = authorize_broker_source_for_pid(
+        req.pid,
+        &req.path,
+        anchor.as_ref(),
+        is_contained,
+        true,
+    );
+    drop(anchor);
+    let Some(verified_path) = verified_path.filter(|p| is_allowed_edit_ext(p)) else {
+        return SAVE_DOC_FAILED;
+    };
+
+    let mut local_section = HANDLE::default();
+    if DuplicateHandle(
+        viewer,
+        HANDLE(req.section as *mut _),
+        GetCurrentProcess(),
+        &mut local_section,
+        FILE_MAP_READ.0,
+        false,
+        DUPLICATE_HANDLE_OPTIONS(0),
+    )
+    .is_err()
+    {
+        return SAVE_DOC_FAILED;
+    }
+    let _sec_guard = HandleGuard(local_section);
+
+    let map_len = req.byte_len.max(1);
+    let view = MapViewOfFile(local_section, FILE_MAP_READ, 0, 0, map_len);
+    if view.Value.is_null() {
+        return SAVE_DOC_FAILED;
+    }
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let queried = VirtualQuery(
+        Some(view.Value.cast_const()),
+        &mut mbi,
+        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    );
+    if queried == 0
+        || mbi.State != MEM_COMMIT
+        || mbi.Type != MEM_MAPPED
+        || mbi.RegionSize < map_len
+    {
+        let _ = UnmapViewOfFile(view);
+        return SAVE_DOC_FAILED;
+    }
+    let bytes = if req.byte_len == 0 {
+        Vec::new()
+    } else {
+        // Copy via read_volatile so a malicious Viewer mutating its writable mapping cannot
+        // introduce Rust slice data-race UB in the Helper.
+        let base = view.Value as *const u8;
+        let mut copied = Vec::with_capacity(req.byte_len);
+        for i in 0..req.byte_len {
+            copied.push(std::ptr::read_volatile(base.add(i)));
+        }
+        copied
+    };
+    let _ = UnmapViewOfFile(view);
+
+    drop(_sec_guard);
+    drop(_viewer_guard);
+    save_bytes_atomically(
+        &verified_path,
+        &bytes,
+        req.expected_mtime_ns,
+        req.expected_len,
+        req.force,
+    )
+}
+
+/// Viewer -> Helper broker: atomically save edited UTF-8 `bytes` for `path` back to disk
+/// through an anonymous shared-memory section (timeout 5000 ms).
+/// Returns [`SAVE_DOC_OK`], [`SAVE_DOC_CONFLICT`], or [`SAVE_DOC_FAILED`].
+pub fn request_save_doc(
+    hwnd: HWND,
+    path: &Path,
+    bytes: &[u8],
+    expected_mtime_ns: u128,
+    expected_len: u64,
+    force: bool,
+) -> usize {
+    if bytes.len() > MAX_SAVE_DOC_BYTES {
+        return SAVE_DOC_FAILED;
+    }
+    let Some(broker) = window() else {
+        return SAVE_DOC_FAILED;
+    };
+    let anchor_file = super::container::anchor_for(path);
+    let anchor = anchor_file.as_ref().map_or(0, |f| f.as_raw_handle() as isize);
+    let map_size = bytes.len().max(1);
+    let mapping = match unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            None,
+            PAGE_READWRITE,
+            0,
+            map_size as u32,
+            PCWSTR::null(),
+        )
+    } {
+        Ok(h) => h,
+        Err(_) => return SAVE_DOC_FAILED,
+    };
+    let _map_guard = HandleGuard(mapping);
+
+    if !bytes.is_empty() {
+        unsafe {
+            let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, bytes.len());
+            if view.Value.is_null() {
+                return SAVE_DOC_FAILED;
+            }
+            let dst = std::slice::from_raw_parts_mut(view.Value as *mut u8, bytes.len());
+            dst.copy_from_slice(bytes);
+            let _ = UnmapViewOfFile(view);
+        }
+    }
+
+    let msg = handover::save_doc_request(
+        unsafe { GetCurrentProcessId() },
+        hwnd.0 as isize,
+        anchor,
+        expected_mtime_ns,
+        expected_len,
+        force,
+        mapping.0 as isize,
+        bytes.len(),
+        path,
+    );
+    let answer = ask(broker, SAVE_DOC_REQUEST, &msg, 5000);
+    drop(anchor_file);
+    match answer {
+        Some(SAVE_DOC_OK) => SAVE_DOC_OK,
+        Some(SAVE_DOC_CONFLICT) => SAVE_DOC_CONFLICT,
+        _ => SAVE_DOC_FAILED,
+    }
+}
+
+// ---- Off-thread Windows 11 native OCR broker (`OCR_IMAGE_REQUEST`) ------------------------
+
+const MAX_ACTIVE_OCR: usize = 2;
+static ACTIVE_OCR_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+struct OcrSlotGuard;
+
+impl OcrSlotGuard {
+    fn acquire() -> Option<Self> {
+        let mut cur = ACTIVE_OCR_JOBS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_ACTIVE_OCR {
+                return None;
+            }
+            match ACTIVE_OCR_JOBS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(OcrSlotGuard),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for OcrSlotGuard {
+    fn drop(&mut self) {
+        ACTIVE_OCR_JOBS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn process_ocr_image(
+    req: OcrImageRequest,
+    anchor: Option<File>,
+    is_contained: bool,
+    _slot: OcrSlotGuard,
+) {
+    let target_hwnd = HWND(req.hwnd as *mut _);
+    let verified_path = authorize_broker_source_for_pid(
+        req.pid,
+        &req.path,
+        anchor.as_ref(),
+        is_contained,
+        false,
+    );
+    drop(anchor);
+
+    let Some(resolved_path) = verified_path.filter(|p| is_allowed_ocr_ext(p)) else {
+        if hwnd_belongs_to(target_hwnd, req.pid)
+            && super::instance::our_preview_pid(target_hwnd, Some(req.pid)).is_some()
+        {
+            let msg = handover::ocr_image_ready(false, &req.path, "图片路径安全校验未通过");
+            let _ = super::instance::send(target_hwnd, OCR_IMAGE_READY, Some(Path::new(&msg)));
+        }
+        return;
+    };
+
+    let result = super::ocr::recognize_path_rotated(&resolved_path, req.rotate_steps);
+    if !hwnd_belongs_to(target_hwnd, req.pid)
+        || super::instance::our_preview_pid(target_hwnd, Some(req.pid)).is_none()
+    {
+        return;
+    }
+    let payload = match result {
+        Ok(text) => handover::ocr_image_ready(true, &req.path, &text),
+        Err(err) => handover::ocr_image_ready(false, &req.path, &err),
+    };
+    let _ = super::instance::send(target_hwnd, OCR_IMAGE_READY, Some(Path::new(&payload)));
+}
+
+fn dispatch_ocr_image(req: OcrImageRequest) -> bool {
+    if !is_allowed_ocr_ext(&req.path) || req.rotate_steps > 3 {
+        return false;
+    }
+    let target_hwnd = HWND(req.hwnd as *mut _);
+    let (anchor, is_contained) = unsafe {
+        if req.pid == GetCurrentProcessId()
+            || !hwnd_belongs_to(target_hwnd, req.pid)
+            || super::instance::our_preview_pid(target_hwnd, Some(req.pid)).is_none()
+        {
+            return false;
+        }
+        let Ok(viewer) = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, false, req.pid) else {
+            return false;
+        };
+        let _viewer_guard = HandleGuard(viewer);
+        if !super::instance::same_exe(viewer) {
+            return false;
+        }
+        let is_contained = super::container::is_contained_process(viewer);
+        if is_contained && req.anchor == 0 {
+            return false;
+        }
+        let anchor = if is_contained || req.anchor != 0 {
+            let Some(h) = super::container::dup_anchor_handle(viewer, req.anchor) else {
+                return false;
+            };
+            Some(h)
+        } else {
+            None
+        };
+        (anchor, is_contained)
+    };
+
+    let Some(slot) = OcrSlotGuard::acquire() else {
+        return false;
+    };
+    std::thread::Builder::new()
+        .name("ocr-image".into())
+        .spawn(move || process_ocr_image(req, anchor, is_contained, slot))
+        .is_ok()
+}
+
+/// Viewer -> Helper broker: request off-thread Windows 11 native OCR for `path` with
+/// `rotate_steps & 3` clockwise 90-degree rotations applied in WIC.
+/// Non-blocking: validates caller/anchor, spawns a bounded worker thread (<= 2 concurrent),
+/// returns `true` immediately, and delivers [`OCR_IMAGE_READY`] to `hwnd`.
+pub fn request_ocr_image(hwnd: HWND, path: &Path, rotate_steps: u8) -> bool {
+    let Some(broker) = window() else {
+        return false;
+    };
+    let anchor_file = super::container::anchor_for(path);
+    let anchor = anchor_file.as_ref().map_or(0, |f| f.as_raw_handle() as isize);
+    let msg = handover::ocr_image_request(
+        unsafe { GetCurrentProcessId() },
+        hwnd.0 as isize,
+        anchor,
+        rotate_steps & 3,
+        path,
+    );
+    let ok = ask(broker, OCR_IMAGE_REQUEST, &msg, 1500) == Some(1);
+    drop(anchor_file);
+    ok
+}
+
 // ---- the Viewer's end ---------------------------------------------------------------------
 
 /// The Helper's broker window, if a Helper is running.
@@ -1812,5 +2430,234 @@ mod tests {
         let s3 = ViewerPluginGuard::acquire(0x1003).expect("slot freed after viewer 2 drop");
         drop(s1_new);
         drop(s3);
+    }
+
+    #[test]
+    fn edit_and_ocr_extension_allowlists_enforce_strict_bounds_and_block_ads() {
+        for ok_edit in [
+            r"C:\docs\README.md",
+            r"C:\docs\guide.MARKDOWN",
+            r"C:\docs\note.mdown",
+            r"C:\docs\note.mkd",
+            r"C:\docs\note.mkdn",
+            r"C:\docs\a.txt",
+            r"C:\docs\run.log",
+            r"C:\docs\guide.rst",
+            r"C:\docs\data.json",
+            r"C:\docs\events.jsonl",
+            r"C:\docs\settings.jsonc",
+            r"C:\docs\ci.yaml",
+            r"C:\docs\ci.yml",
+            r"C:\docs\Cargo.toml",
+            r"C:\docs\app.ini",
+            r"C:\docs\app.cfg",
+            r"C:\docs\nginx.conf",
+            r"C:\docs\web.config",
+            r"C:\docs\app.properties",
+            r"C:\docs\table.csv",
+            r"C:\docs\table.tsv",
+            r"C:\docs\pom.xml",
+            r"C:\docs\style.css",
+            r"C:\docs\theme.scss",
+            r"C:\docs\vars.less",
+            r"C:\docs\schema.sql",
+            r"C:\docs\fix.diff",
+            r"C:\docs\fix.patch",
+            r"C:\docs\subs.srt",
+            r"C:\docs\release.nfo",
+        ] {
+            assert!(is_allowed_edit_ext(Path::new(ok_edit)), "must allow edit {ok_edit}");
+        }
+        for bad_edit in [
+            r"C:\docs\deploy.ps1",
+            r"C:\docs\mod.psm1",
+            r"C:\docs\mod.psd1",
+            r"C:\docs\run.bat",
+            r"C:\docs\run.cmd",
+            r"C:\docs\build.sh",
+            r"C:\docs\build.bash",
+            r"C:\docs\app.js",
+            r"C:\docs\mod.mjs",
+            r"C:\docs\mod.cjs",
+            r"C:\docs\App.jsx",
+            r"C:\docs\app.ts",
+            r"C:\docs\App.tsx",
+            r"C:\docs\script.py",
+            r"C:\docs\tool.rb",
+            r"C:\docs\index.php",
+            r"C:\docs\script.pl",
+            r"C:\docs\hook.vbs",
+            r"C:\docs\hook.vbe",
+            r"C:\docs\keys.reg",
+            r"C:\docs\setup.inf",
+            r"C:\docs\index.html",
+            r"C:\docs\index.htm",
+            r"C:\docs\index.xhtml",
+            r"C:\docs\app.exe",
+            r"C:\docs\lib.dll",
+            r"C:\docs\setup.msi",
+            r"C:\docs\shortcut.lnk",
+            r"C:\docs\saver.scr",
+            r"C:\docs\legacy.com",
+            r"C:\docs\legacy.pif",
+            r"C:\docs\app.hta",
+            r"C:\docs\panel.cpl",
+            r"C:\docs\prod.env",
+            r"C:\docs\.env",
+            r"C:\docs\.gitignore",
+            r"C:\docs\.bashrc",
+            r"C:\docs\.ssh",
+            r"C:\docs\doc.pdf",
+            r"C:\docs\pic.png",
+            r"C:\docs\noext",
+            r"C:\docs\note.md.",
+            r"C:\docs\note.md ",
+            r"C:\docs\note.md:evil",
+            r"C:\docs\note.txt::$DATA",
+            r"C:\docs\..\note.md",
+        ] {
+            assert!(!is_allowed_edit_ext(Path::new(bad_edit)), "must reject edit {bad_edit}");
+        }
+
+        for ok_img in [
+            r"C:\pics\a.png",
+            r"C:\pics\a.JPG",
+            r"C:\pics\a.jpeg",
+            r"C:\pics\a.jpe",
+            r"C:\pics\a.jfif",
+            r"C:\pics\a.webp",
+            r"C:\pics\a.bmp",
+            r"C:\pics\a.dib",
+            r"C:\pics\a.gif",
+            r"C:\pics\a.tif",
+            r"C:\pics\a.tiff",
+            r"C:\pics\a.heic",
+            r"C:\pics\a.avif",
+            r"C:\pics\a.ico",
+        ] {
+            assert!(is_allowed_ocr_ext(Path::new(ok_img)), "must allow OCR {ok_img}");
+        }
+        for bad_img in [
+            r"C:\pics\doc.pdf",
+            r"C:\pics\note.md",
+            r"C:\pics\app.exe",
+            r"C:\pics\a.png:evil",
+            r"C:\pics\..\a.png",
+            r"C:\pics\noext",
+        ] {
+            assert!(!is_allowed_ocr_ext(Path::new(bad_img)), "must reject OCR {bad_img}");
+        }
+    }
+
+    #[test]
+    fn save_bytes_atomically_enforces_conflict_detection_force_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!(
+            "qview-save-doc-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        struct DirCleanup(PathBuf);
+        impl Drop for DirCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = DirCleanup(dir.clone());
+
+        let md = dir.join("notes.md");
+        fs::write(&md, b"# Initial\n").unwrap();
+        let (mtime0, len0) = file_mtime_and_len(&md).expect("initial metadata");
+        assert_eq!(len0, 10);
+
+        // `expected_mtime_ns == 0` with `!force` must return SAVE_DOC_CONFLICT (no 0-wildcard bypass).
+        assert_eq!(
+            save_bytes_atomically(&md, b"# Zero Mtime Bypass\n", 0, len0, false),
+            SAVE_DOC_CONFLICT
+        );
+        assert_eq!(fs::read(&md).unwrap(), b"# Initial\n");
+
+        // Matching (mtime, len) succeeds atomically and leaves no temp files behind.
+        assert_eq!(
+            save_bytes_atomically(&md, b"# Updated Content\n", mtime0, len0, false),
+            SAVE_DOC_OK
+        );
+        assert_eq!(fs::read(&md).unwrap(), b"# Updated Content\n");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".qview-save-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
+
+        // Stale (mtime0, len0) without force triggers SAVE_DOC_CONFLICT without overwriting disk.
+        assert_eq!(
+            save_bytes_atomically(&md, b"# Stale Overwrite\n", mtime0, len0, false),
+            SAVE_DOC_CONFLICT
+        );
+        assert_eq!(fs::read(&md).unwrap(), b"# Updated Content\n");
+
+        // `force = true` overrides stale metadata cleanly.
+        assert_eq!(
+            save_bytes_atomically(&md, b"# Forced Save\n", mtime0, len0, true),
+            SAVE_DOC_OK
+        );
+        assert_eq!(fs::read(&md).unwrap(), b"# Forced Save\n");
+
+        // Empty file save works cleanly.
+        assert_eq!(save_bytes_atomically(&md, b"", 0, 0, true), SAVE_DOC_OK);
+        assert_eq!(fs::read(&md).unwrap(), b"");
+
+        // Embedded NUL bytes and invalid UTF-8 fail closed even when force == true.
+        assert_eq!(save_bytes_atomically(&md, b"hello\0world", 0, 0, true), SAVE_DOC_FAILED);
+        assert_eq!(save_bytes_atomically(&md, &[0xFF, 0xFE, b'a'], 0, 0, true), SAVE_DOC_FAILED);
+        assert_eq!(fs::read(&md).unwrap(), b"");
+
+        // Hard-linked files (nNumberOfLinks > 1) are rejected so edits cannot clobber hardlink targets.
+        let hl = dir.join("notes_hardlink.md");
+        if fs::hard_link(&md, &hl).is_ok() {
+            assert_eq!(save_bytes_atomically(&md, b"# Hardlink Write\n", 0, 0, true), SAVE_DOC_FAILED);
+            assert_eq!(fs::read(&hl).unwrap(), b"");
+            let _ = fs::remove_file(&hl);
+        }
+
+        // Non-existent target, disallowed extension, ADS path, and oversized payload fail closed.
+        assert_eq!(save_bytes_atomically(&dir.join("missing.md"), b"x", 0, 0, true), SAVE_DOC_FAILED);
+        let exe = dir.join("bad.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        assert_eq!(save_bytes_atomically(&exe, b"MZ2", 0, 0, true), SAVE_DOC_FAILED);
+        let ps1 = dir.join("script.ps1");
+        fs::write(&ps1, b"Write-Host 1").unwrap();
+        assert_eq!(save_bytes_atomically(&ps1, b"Write-Host 2", 0, 0, true), SAVE_DOC_FAILED);
+        assert_eq!(save_bytes_atomically(Path::new(&format!("{}:ads", md.display())), b"x", 0, 0, true), SAVE_DOC_FAILED);
+        let too_big = vec![b'a'; MAX_SAVE_DOC_BYTES + 1];
+        assert_eq!(save_bytes_atomically(&md, &too_big, 0, 0, true), SAVE_DOC_FAILED);
+
+        // Long-path helper preserves short paths and adds `\\?\` / `\\?\UNC\` at >= 240 chars.
+        let short = to_win_long_path(Path::new(r"C:\docs\a.md"));
+        assert_eq!(String::from_utf16_lossy(&short[..short.len() - 1]), r"C:\docs\a.md");
+        let long_drive = format!(r"C:\{}\notes.md", "a".repeat(240));
+        let long_drive_w = to_win_long_path(Path::new(&long_drive));
+        assert_eq!(
+            String::from_utf16_lossy(&long_drive_w[..long_drive_w.len() - 1]),
+            format!(r"\\?\{long_drive}")
+        );
+        let long_unc = format!(r"\\srv\share\{}\notes.md", "b".repeat(240));
+        let long_unc_w = to_win_long_path(Path::new(&long_unc));
+        assert_eq!(
+            String::from_utf16_lossy(&long_unc_w[..long_unc_w.len() - 1]),
+            format!(r"\\?\UNC\{}", &long_unc[2..])
+        );
+    }
+
+    #[test]
+    fn ocr_slot_guard_bounds_concurrent_jobs() {
+        let g1 = OcrSlotGuard::acquire().expect("first OCR slot");
+        let g2 = OcrSlotGuard::acquire().expect("second OCR slot");
+        assert!(OcrSlotGuard::acquire().is_none(), "must cap concurrent OCR jobs at 2");
+        drop(g1);
+        let g3 = OcrSlotGuard::acquire().expect("slot freed after drop");
+        drop(g2);
+        drop(g3);
     }
 }

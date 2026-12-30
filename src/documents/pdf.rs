@@ -38,6 +38,45 @@ const CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// pdfium render flag: draw annotations (not form widgets).
 const FPDF_ANNOT: i32 = 0x01;
 
+/// High-resolution "Copy current page as image" targets & memory caps (< 16 MiB BGRx).
+const COPY_TARGET_LONG_EDGE: f64 = 1800.0;
+const COPY_MAX_SIDE: i32 = 2400;
+const COPY_MAX_PIXELS: i64 = 4_000_000;
+
+/// Computes crisp high-resolution pixel dimensions for copying a PDF page rotated by
+/// `rotate_steps & 3`, rejecting degenerate boxes (`< 4 pt`), capping upscale at `4.0x`,
+/// and staying strictly within per-side and 4M-pixel (16 MiB DIB) caps.
+fn copy_page_pixel_size(orig_w: f32, orig_h: f32, rotate_steps: u8) -> Option<(i32, i32)> {
+    if !orig_w.is_finite() || !orig_h.is_finite() || orig_w < 4.0 || orig_h < 4.0 {
+        return None;
+    }
+    let (rw, rh) = if rotate_steps & 1 == 1 {
+        (orig_h as f64, orig_w as f64)
+    } else {
+        (orig_w as f64, orig_h as f64)
+    };
+    let long_edge = rw.max(rh);
+    let mut scale = (COPY_TARGET_LONG_EDGE / long_edge).clamp(0.25, 4.0);
+    if rw * scale > COPY_MAX_SIDE as f64 {
+        scale = COPY_MAX_SIDE as f64 / rw;
+    }
+    if rh * scale > COPY_MAX_SIDE as f64 {
+        scale = COPY_MAX_SIDE as f64 / rh;
+    }
+    let area = (rw * scale) * (rh * scale);
+    if area > COPY_MAX_PIXELS as f64 {
+        scale *= (COPY_MAX_PIXELS as f64 / area).sqrt();
+    }
+    let mut w = (rw * scale).round().clamp(1.0, COPY_MAX_SIDE as f64) as i32;
+    let mut h = (rh * scale).round().clamp(1.0, COPY_MAX_SIDE as f64) as i32;
+    if (w as i64) * (h as i64) > COPY_MAX_PIXELS {
+        let shrink = (COPY_MAX_PIXELS as f64 / ((w as f64) * (h as f64))).sqrt();
+        w = ((w as f64 * shrink).floor() as i32).clamp(1, COPY_MAX_SIDE);
+        h = ((h as f64 * shrink).floor() as i32).clamp(1, COPY_MAX_SIDE);
+    }
+    Some((w, h))
+}
+
 /// Outline walk caps.
 const MAX_OUTLINE_DEPTH: u8 = 3;
 const MAX_OUTLINE_ITEMS: usize = 200;
@@ -351,6 +390,30 @@ impl Document for PdfDocumentView {
             src.run_search(query, count);
             src.search_active = active;
         }
+    }
+
+    fn copy_page_image(&mut self, vp: &Viewport) -> Option<Bitmap> {
+        let page_count = self.inner.stack().len();
+        if page_count == 0 {
+            return None;
+        }
+        let page_idx = self.page_at(vp).unwrap_or(0).min(page_count - 1);
+        let pdf_idx = PdfPageIndex::try_from(page_idx).ok()?;
+        let src = self.inner.source();
+        let (orig_w, orig_h) = src.orig_sizes.get(page_idx).copied()?;
+        let rot = src.rotate_steps & 3;
+        let (page_w, page_h) = copy_page_pixel_size(orig_w, orig_h, rot)?;
+        let b = src.pdfium.bindings();
+        let page = src.doc.pages().get(pdf_idx).ok()?;
+        render_tile(
+            b,
+            b.get_handle_from_page(&page),
+            page_w,
+            page_h,
+            rot,
+            Rect::new(0, 0, page_w, page_h),
+            false,
+        )
     }
 }
 
@@ -922,5 +985,46 @@ mod tests {
         assert_eq!(pdf_rect_to_screen(page_0, 600.0, 800.0, 1.0, 2, 60.0, 750.0, 160.0, 700.0), (450, 720, 550, 770));
         // 270° CW: top-left moves to bottom-left: x=[50..100], y=[440..540].
         assert_eq!(pdf_rect_to_screen(page_90, 600.0, 800.0, 1.0, 3, 60.0, 750.0, 160.0, 700.0), (60, 460, 110, 560));
+    }
+
+    #[test]
+    fn copy_page_pixel_size_scales_rotates_and_caps() {
+        // Standard A4 portrait (~595x842 pt): long edge ~1800px, aspect ratio preserved.
+        let (w0, h0) = copy_page_pixel_size(595.0, 842.0, 0).unwrap();
+        assert_eq!(h0, 1800);
+        assert!((w0 - 1272).abs() <= 1, "got {w0}x{h0}");
+        assert!((w0 as i64) * (h0 as i64) <= COPY_MAX_PIXELS);
+
+        // 90° and 270° swap output dimensions; 180° keeps portrait.
+        assert_eq!(copy_page_pixel_size(595.0, 842.0, 1), Some((h0, w0)));
+        assert_eq!(copy_page_pixel_size(595.0, 842.0, 2), Some((w0, h0)));
+        assert_eq!(copy_page_pixel_size(595.0, 842.0, 3), Some((h0, w0)));
+
+        // Landscape A4 (~842x595 pt) stays crisp under 4M pixels.
+        let (wl, hl) = copy_page_pixel_size(842.0, 595.0, 0).unwrap();
+        assert_eq!((wl, hl), (h0, w0));
+        assert!((wl as i64) * (hl as i64) <= COPY_MAX_PIXELS);
+
+        // Square and oversized pages stay within side & 4M pixel caps.
+        let (ws, hs) = copy_page_pixel_size(5000.0, 5000.0, 0).unwrap();
+        assert!(ws <= COPY_MAX_SIDE && hs <= COPY_MAX_SIDE);
+        assert!((ws as i64) * (hs as i64) <= COPY_MAX_PIXELS);
+
+        // Small valid pages cap upscaling at 4x instead of blowing up to 1800px.
+        assert_eq!(copy_page_pixel_size(50.0, 50.0, 0), Some((200, 200)));
+
+        // Extreme aspect ratio stays within side/pixel caps and >= 1px on short edge.
+        let (wb, hb) = copy_page_pixel_size(10000.0, 10.0, 0).unwrap();
+        assert!(wb <= COPY_MAX_SIDE && wb >= 1800, "got {wb}x{hb}");
+        assert!(hb >= 1);
+        assert!((wb as i64) * (hb as i64) <= COPY_MAX_PIXELS);
+
+        // Degenerate (< 4 pt) and invalid dimensions return None instead of upscaling corrupt pages.
+        assert_eq!(copy_page_pixel_size(1.0, 1.0, 0), None);
+        assert_eq!(copy_page_pixel_size(3.5, 800.0, 0), None);
+        assert_eq!(copy_page_pixel_size(800.0, 3.5, 0), None);
+        assert_eq!(copy_page_pixel_size(0.0, 800.0, 0), None);
+        assert_eq!(copy_page_pixel_size(-10.0, 800.0, 0), None);
+        assert_eq!(copy_page_pixel_size(f32::NAN, 800.0, 0), None);
     }
 }

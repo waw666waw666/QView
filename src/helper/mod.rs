@@ -271,6 +271,9 @@ pub enum Event {
     /// The live Preview switched itself to a sibling file (`Alt+←/→` or topbar `<`/`>`):
     /// updates `Helper::shown` so Explorer Spacebar and arrow keys stay in sync.
     ViewerNavigated(PathBuf),
+    /// A Medium-integrity CLI / "Open With" launch handed its file to the Helper so it opens
+    /// inside an AppContainer Viewer tracked by `SHOWN_TO_VIEWER`.
+    OpenCliPath(PathBuf),
 }
 
 /// What [`Action::RaisePinned`] found among the pinned windows.
@@ -349,6 +352,8 @@ pub enum TrayCommand {
     StartWithWindows { on_now: bool, exe: PathBuf },
     /// Open the settings window (`qview.exe --settings`).
     OpenSettings,
+    /// Preview the current clipboard content (image, pretty-printed JSON, Markdown, or text).
+    PreviewClipboard,
     /// Draw previews light, dark, or as Windows is.
     Theme(Choice),
     /// Close any open Preview and stop the Helper.
@@ -401,6 +406,8 @@ pub enum Action {
     SetStartup(Option<String>),
     /// Open the settings window (`qlite.exe --settings`).
     OpenSettings,
+    /// Capture current clipboard (image / JSON / Markdown / text) and open it in the Preview.
+    PreviewClipboard,
     /// Save this theme choice to the settings file, show it in the tray menu, and tell every
     /// open Preview (pinned ones too) to redraw in it.
     SetTheme(Choice),
@@ -542,6 +549,7 @@ impl Helper {
                 vec![Action::SetStartup((!on_now).then(|| startup_command(&exe)))]
             }
             Event::Tray(TrayCommand::OpenSettings) => vec![Action::OpenSettings],
+            Event::Tray(TrayCommand::PreviewClipboard) => vec![Action::PreviewClipboard],
             Event::Tray(TrayCommand::Theme(choice)) => {
                 self.settings.theme = choice;
                 vec![Action::SetTheme(choice)]
@@ -583,6 +591,18 @@ impl Helper {
                     self.shown = Some(path);
                 }
                 vec![]
+            }
+            Event::OpenCliPath(path) => {
+                self.settling = None;
+                self.asked_by = None;
+                self.failed = None;
+                if self.pins_open {
+                    self.pending_space = Some(path.clone());
+                    vec![Action::RaisePinned(path)]
+                } else {
+                    self.shown = Some(path.clone());
+                    vec![Action::Show(path)]
+                }
             }
             Event::PinnedChecked(check) => {
                 self.pins_open = check.any_open;

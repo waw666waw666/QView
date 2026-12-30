@@ -75,6 +75,55 @@ struct ActiveTransition {
     duration_ms: u32,
 }
 
+#[derive(Clone, Debug)]
+enum PendingLeaveAction {
+    Dismiss,
+    ClosePreviewKey,
+    NavigateSibling(i8),
+    GoBack,
+    GoBackTo(usize),
+    SwapPath(PathBuf),
+    Reload,
+    Pin,
+    Unpin,
+    OpenAsText,
+    OpenAsHex,
+    ShowAll,
+    SaveConflict,
+}
+
+/// Process-wide reading position LRU memory (last 64 long documents: `(lowercase_path, scroll_y)`).
+static SCROLL_MEMORY: std::sync::Mutex<Vec<(String, i32)>> = std::sync::Mutex::new(Vec::new());
+const MAX_SCROLL_MEMORY: usize = 64;
+
+fn remembers_scroll_kind(kind: &str) -> bool {
+    matches!(kind, "markdown" | "pdf" | "docx" | "doc" | "rtf" | "odt" | "text" | "epub" | "html")
+}
+
+fn remember_reading_pos(path: &Path, kind: &str, scroll_y: i32) {
+    if !remembers_scroll_kind(kind) {
+        return;
+    }
+    let key = path.to_string_lossy().to_lowercase();
+    let mut mem = SCROLL_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    mem.retain(|(k, _)| k != &key);
+    if scroll_y > 40 {
+        if mem.len() >= MAX_SCROLL_MEMORY {
+            mem.remove(0);
+        }
+        mem.push((key, scroll_y));
+    }
+}
+
+fn lookup_reading_pos(path: &Path, kind: &str) -> Option<i32> {
+    if !remembers_scroll_kind(kind) {
+        return None;
+    }
+    let key = path.to_string_lossy().to_lowercase();
+    let mem = SCROLL_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    mem.iter().rev().find(|(k, _)| k == &key).map(|(_, y)| *y)
+}
+
 struct Viewer {
     /// The file on show, its document, and whether it is pinned.
     shown: ShownFile,
@@ -133,6 +182,20 @@ struct Viewer {
     last_dark_scheme: Scheme,
     /// Cached outline presence (`outline.len() >= 2`) so `paint` calls `outline()` once per frame.
     has_outline: bool,
+    /// Native borderless Win32 RichEdit child overlay for Markdown block / plain-text editing.
+    editor: super::md_editor::InlineEditor,
+    /// True while interactive editing mode is active for the current document.
+    edit_mode: bool,
+    /// True once the user modifies text inside an open `RICHEDIT50W` child before committing.
+    editor_dirty: bool,
+    /// Deferred leave/save action awaiting user choice in the unsaved/conflict confirmation modal.
+    pending_leave: Option<PendingLeaveAction>,
+    /// Last known `(mtime_ns, byte_len)` of the active editable file for conflict detection.
+    disk_stamp: Option<(u128, u64)>,
+    /// Suppresses self-triggered `Watch` reload events immediately after QView saves a pinned file.
+    suppress_watch_until: Option<Instant>,
+    /// True while an off-thread Windows 11 offline OCR request is running.
+    ocr_running: bool,
 }
 
 /// The window menu's Pin item (a system command id: below 0xF000, low four bits clear).
@@ -164,6 +227,9 @@ const TRANSITION_TIMER: usize = 9;
 const TRANSITION_FRAME_MS: u32 = 16;
 const TRANSITION_NAV_MS: u32 = 175;
 const TRANSITION_SWAP_MS: u32 = 115;
+/// Watchdog timer for off-thread Windows 11 offline OCR requests (ID 10 to avoid colliding with TRANSITION_TIMER = 9).
+const OCR_TIMEOUT_TIMER: usize = 10;
+const OCR_TIMEOUT_MS: u32 = 25_000;
 /// Sent once the mouse leaves the window, after a `TrackMouseEvent` (in Win32::UI::Controls,
 /// a feature this crate does not otherwise need).
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -276,6 +342,89 @@ fn in_archive_subview(v: &Viewer) -> bool {
     doc.in_subview() && doc.subview_path().is_none()
 }
 
+/// Synchronizes cached metadata (`disk_stamp`, `file_size`, `has_outline`) with the currently
+/// active document (outer file or drilled-in folder child).
+fn sync_doc_meta(v: &mut Viewer) {
+    let ap = active_path(v);
+    v.disk_stamp = if in_archive_subview(v) {
+        None
+    } else {
+        super::decoder_broker::file_mtime_and_len(&ap)
+    };
+    v.file_size = active_file_size(v);
+    v.has_outline = v.shown.preview().outline().len() >= 2;
+}
+
+/// Unified edit eligibility check: document supports editing, not inside an archive subview,
+/// extension is on the strict edit allowlist, and not a temporary clipboard-staging file.
+fn can_edit_active(v: &Viewer) -> bool {
+    if in_archive_subview(v) || !v.shown.preview().supports_edit() {
+        return false;
+    }
+    let ap = active_path(v);
+    handover::is_allowed_edit_ext(&ap) && !super::helper::is_clipboard_staging_path(&ap)
+}
+
+/// Unified OCR eligibility check: image document, not inside an archive subview, and extension
+/// is on the strict OCR allowlist.
+fn can_ocr_active(v: &Viewer) -> bool {
+    if in_archive_subview(v) || v.shown.preview().document().view_key() != Some("image") {
+        return false;
+    }
+    handover::is_allowed_ocr_ext(&active_path(v))
+}
+
+/// True while the modal unsaved-changes or save-conflict prompt is displayed.
+fn is_prompt_open() -> bool {
+    !hosted() && STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.chrome.is_prompt_open()))
+}
+
+/// Temporarily detaches the active [`InlineEditor`] out of `STATE` so Win32 RichEdit calls
+/// never execute while `STATE`'s `RefCell` is borrowed.
+fn take_editor() -> super::md_editor::InlineEditor {
+    STATE.with(|s| {
+        s.borrow_mut()
+            .as_mut()
+            .map(|v| std::mem::take(&mut v.editor))
+            .unwrap_or_default()
+    })
+}
+
+/// Restores a detached [`InlineEditor`] back into `STATE`.
+fn put_editor(ed: super::md_editor::InlineEditor) {
+    let mut stray = Some(ed);
+    STATE.with(|s| {
+        if let Some(v) = s.borrow_mut().as_mut() {
+            if let Some(ed) = stray.take() {
+                v.editor = ed;
+            }
+        }
+    });
+}
+
+/// Closes any open `InlineEditor` strictly outside any `STATE` borrow.
+fn close_editor_detached() {
+    let mut ed = take_editor();
+    ed.close();
+    put_editor(ed);
+    STATE.with(|s| {
+        if let Some(v) = s.borrow_mut().as_mut() {
+            v.editor_dirty = false;
+        }
+    });
+}
+
+/// Applies the active QView theme to an open `InlineEditor` strictly outside any `STATE` borrow.
+fn apply_editor_theme_detached() {
+    let ui = documents::theme::ui_colors();
+    let pal = documents::theme::palette();
+    let ed = take_editor();
+    if ed.is_open() {
+        ed.apply_theme(&ui, &pal);
+    }
+    put_editor(ed);
+}
+
 /// Resolves the active colour scheme from `theme` (`System` / `Light` / `Dark`), `ui_scheme`,
 /// and the remembered light/dark scheme preferences.
 fn resolve_effective_scheme(theme: Choice, ui_scheme: Scheme, last_light: Scheme, last_dark: Scheme) -> Scheme {
@@ -381,6 +530,7 @@ unsafe fn read_ime_comp_str(hwnd: HWND) -> String {
 /// outline scroll, jump flash, wheel accumulators, search bar, inline page-jump) and stops
 /// their async timers so stale UI never leaks across document switches.
 fn reset_transient_chrome(hwnd: HWND) {
+    close_editor_detached();
     STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
             v.chrome.reset_transient();
@@ -399,7 +549,10 @@ fn reset_transient_chrome(hwnd: HWND) {
             v.high_surrogate = None;
             v.page_jump = None;
             v.shown.preview_mut().set_search_highlight("", None);
-            v.has_outline = v.shown.preview().outline().len() >= 2;
+            v.edit_mode = false;
+            v.pending_leave = None;
+            v.ocr_running = false;
+            sync_doc_meta(v);
         }
     });
     unsafe {
@@ -409,6 +562,7 @@ fn reset_transient_chrome(hwnd: HWND) {
         let _ = KillTimer(hwnd, UPGRADE_TIMER);
         let _ = KillTimer(hwnd, TOOLTIP_TIMER);
         let _ = KillTimer(hwnd, FLASH_TIMER);
+        let _ = KillTimer(hwnd, OCR_TIMEOUT_TIMER);
     }
 }
 
@@ -599,7 +753,7 @@ unsafe fn leave_host(hwnd: HWND) {
     }
     win_theme::title_bar(hwnd, documents::theme::is_dark());
     let visible = IsWindowVisible(hwnd).as_bool();
-    let style = WS_OVERLAPPEDWINDOW.0 | if visible { WS_VISIBLE.0 } else { 0 };
+    let style = WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0 | if visible { WS_VISIBLE.0 } else { 0 };
     SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
     apply_win_chrome_attrs(hwnd);
     STATE.with(|s| {
@@ -729,11 +883,17 @@ pub fn run(args: ViewerArgs, settings: Settings) {
     log_open(false, &shown, opening, args.failed);
     let title = qview_title(&shown);
     let file_size = query_file_size(shown.path());
+    let disk_stamp = super::decoder_broker::file_mtime_and_len(shown.path());
     let has_outline = shown.preview().outline().len() >= 2;
     let mut shown = shown;
     shown.preview_mut().set_legacy_overlays(false);
     if let Some(key) = shown.preview().document().view_key() {
         shown.preview_mut().set_mode(settings.view_mode(key));
+    }
+    if !args.bench {
+        if let Some(saved_y) = lookup_reading_pos(shown.path(), shown.preview().document().kind()) {
+            shown.preview_mut().set_pending_scroll_y(saved_y);
+        }
     }
     if args.bench {
         // A bench run cannot be pinned: no Pin button.
@@ -782,6 +942,13 @@ pub fn run(args: ViewerArgs, settings: Settings) {
             last_light_scheme,
             last_dark_scheme,
             has_outline,
+            editor: super::md_editor::InlineEditor::new(),
+            edit_mode: false,
+            editor_dirty: false,
+            pending_leave: None,
+            disk_stamp,
+            suppress_watch_until: None,
+            ocr_running: false,
         })
     });
 
@@ -850,7 +1017,8 @@ unsafe fn set_title(hwnd: HWND) {
 
 /// A path handed to this Preview: [`SHOW_PATH`] shows it; [`handover::TOGGLE_PATH`] closes the
 /// Preview if it shows that path already; [`handover::SWITCH_PATH`] shows it only if the
-/// Preview is open. Nonzero if taken.
+/// Preview is open. Nonzero if taken, or [`handover::HANDOVER_PROMPTED`] when held by an
+/// unsaved-changes confirmation modal.
 unsafe fn path_message(hwnd: HWND, tag: usize, path: &Path) -> LRESULT {
     match tag {
         handover::TOGGLE_PATH => {
@@ -858,29 +1026,60 @@ unsafe fn path_message(hwnd: HWND, tag: usize, path: &Path) -> LRESULT {
             if same {
                 // Closing: the frame stays as it was, and the host hears `closed`.
                 PENDING_HOST.with(|p| p.borrow_mut().take());
-                close_on_preview_key(hwnd);
+                if !close_on_preview_key(hwnd) {
+                    raise(hwnd);
+                    let _ = SetFocus(hwnd);
+                    return LRESULT(handover::HANDOVER_PROMPTED as isize);
+                }
                 LRESULT(1)
             } else {
+                if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.pinned())) {
+                    return LRESULT(0);
+                }
+                if !guard_unsaved(hwnd, PendingLeaveAction::SwapPath(path.to_path_buf())) {
+                    PENDING_HOST.with(|p| p.borrow_mut().take());
+                    raise(hwnd);
+                    let _ = SetFocus(hwnd);
+                    return LRESULT(handover::HANDOVER_PROMPTED as isize);
+                }
                 host_for_next_show(hwnd);
-                LRESULT(swap_to(hwnd, path) as isize)
+                LRESULT(swap_to_unchecked(hwnd, path) as isize)
             }
         }
         handover::SWITCH_PATH => {
             let open = STATE.with(|s| s.borrow().as_ref().is_some_and(|v| !v.hidden));
             if open {
+                if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.pinned())) {
+                    return LRESULT(0);
+                }
+                if !guard_unsaved(hwnd, PendingLeaveAction::SwapPath(path.to_path_buf())) {
+                    PENDING_HOST.with(|p| p.borrow_mut().take());
+                    raise(hwnd);
+                    let _ = SetFocus(hwnd);
+                    return LRESULT(handover::HANDOVER_PROMPTED as isize);
+                }
                 // Switching keeps the frame unless the switch brings a new spec.
                 if PENDING_HOST.with(|p| p.borrow().is_some()) {
                     host_for_next_show(hwnd);
                 }
-                LRESULT(swap_to(hwnd, path) as isize)
+                LRESULT(swap_to_unchecked(hwnd, path) as isize)
             } else {
                 PENDING_HOST.with(|p| p.borrow_mut().take());
                 LRESULT(1)
             }
         }
         _ => {
+            if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.pinned())) {
+                return LRESULT(0);
+            }
+            if !guard_unsaved(hwnd, PendingLeaveAction::SwapPath(path.to_path_buf())) {
+                PENDING_HOST.with(|p| p.borrow_mut().take());
+                raise(hwnd);
+                let _ = SetFocus(hwnd);
+                return LRESULT(handover::HANDOVER_PROMPTED as isize);
+            }
             host_for_next_show(hwnd);
-            LRESULT(swap_to(hwnd, path) as isize)
+            LRESULT(swap_to_unchecked(hwnd, path) as isize)
         }
     }
 }
@@ -888,7 +1087,21 @@ unsafe fn path_message(hwnd: HWND, tag: usize, path: &Path) -> LRESULT {
 /// Shows another file in this Preview (handed over by the Helper or a second Viewer). A pinned
 /// window keeps its file and answers false.
 fn swap_to(hwnd: HWND, path: &Path) -> bool {
+    if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.pinned())) {
+        return false;
+    }
+    if !guard_unsaved(hwnd, PendingLeaveAction::SwapPath(path.to_path_buf())) {
+        return true;
+    }
+    swap_to_unchecked(hwnd, path)
+}
+
+fn swap_to_unchecked(hwnd: HWND, path: &Path) -> bool {
+    if STATE.with(|s| s.borrow().as_ref().is_none_or(|v| v.shown.pinned())) {
+        return false;
+    }
     trace(&format!("swap {}", path.display()));
+    close_editor_detached();
     let mut was_hidden = false;
     let mut recenter_ui: Option<UiSettings> = None;
     let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
@@ -896,6 +1109,10 @@ fn swap_to(hwnd: HWND, path: &Path) -> bool {
     let swapped = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(v) = s.as_mut() else { return false };
+        if !v.hidden {
+            remember_reading_pos(&active_path(v), v.shown.preview().document().kind(), v.shown.preview().viewport().scroll_y);
+        }
+        v.edit_mode = false;
         let should_transition = visible && !v.hidden && !v.bench && !hosted() && !v.shown.pinned() && !same_path(v.shown.path(), path);
         let pre_snap = if should_transition { capture_doc_snapshot(v) } else { None };
         let opening = Instant::now();
@@ -906,7 +1123,7 @@ fn swap_to(hwnd: HWND, path: &Path) -> bool {
         v.list_press = None;
         super::copy_out::note_shown(std::process::id(), path);
         was_hidden = std::mem::take(&mut v.hidden);
-        v.file_size = active_file_size(v);
+        sync_doc_meta(v);
         v.shown.preview_mut().set_legacy_overlays(hosted());
         if hosted() {
             // The host owns the frame: no Pin button inside it.
@@ -917,6 +1134,11 @@ fn swap_to(hwnd: HWND, path: &Path) -> bool {
         if let Some(key) = v.shown.preview().document().view_key() {
             // As last saved: a change in a pinned window or the settings window is sent here.
             v.shown.preview_mut().set_mode(v.settings.view_mode(key));
+        }
+        if !v.bench {
+            if let Some(saved_y) = lookup_reading_pos(path, v.shown.preview().document().kind()) {
+                v.shown.preview_mut().set_pending_scroll_y(saved_y);
+            }
         }
         log_open(true, &v.shown, opening, false);
         v.swapped_at = Some(opening);
@@ -1024,11 +1246,15 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// Space or the preview key: closes the Preview. A pinned window stays open; Esc or the close
-/// box close it.
-unsafe fn close_on_preview_key(hwnd: HWND) {
+/// box close it. Returns `false` when deferred by the unsaved-changes confirmation modal.
+unsafe fn close_on_preview_key(hwnd: HWND) -> bool {
     if STATE.with(|s| s.borrow().as_ref().is_none_or(|v| v.shown.closes_on_space())) {
-        dismiss(hwnd);
+        if !guard_unsaved(hwnd, PendingLeaveAction::ClosePreviewKey) {
+            return false;
+        }
+        dismiss_unchecked(hwnd);
     }
+    true
 }
 
 /// The live Preview closes. Its Viewer does not exit at once: it hides, lets go of the document
@@ -1036,10 +1262,24 @@ unsafe fn close_on_preview_key(hwnd: HWND) {
 /// Helper then hands over to it (no process start). Pinned windows, audio and video (the
 /// player must be fully stopped), bench runs and a Viewer already hidden end as before.
 unsafe fn dismiss(hwnd: HWND) {
+    if !guard_unsaved(hwnd, PendingLeaveAction::Dismiss) {
+        return;
+    }
+    dismiss_unchecked(hwnd);
+}
+
+unsafe fn dismiss_unchecked(hwnd: HWND) {
     // Already hidden (the Helper's Esc came after the window's own): nothing to do.
     if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.hidden)) {
         return;
     }
+    close_editor_detached();
+    STATE.with(|s| {
+        if let Some(v) = s.borrow_mut().as_mut() {
+            remember_reading_pos(&active_path(v), v.shown.preview().document().kind(), v.shown.preview().viewport().scroll_y);
+            v.edit_mode = false;
+        }
+    });
     let lingers = STATE.with(|s| {
         s.borrow().as_ref().is_some_and(|v| {
             !v.bench && v.shown.lingers() && !v.shown.preview().document().stop_before_exit()
@@ -1095,8 +1335,17 @@ unsafe fn raise(hwnd: HWND) {
 }
 
 /// Opens the file on show again, keeping the scroll position and zoom (F5, or a pinned
-/// window's file was saved).
-fn reload(hwnd: HWND) {
+/// window's file was saved). Returns `true` when reload executed, `false` if blocked by prompt.
+fn reload(hwnd: HWND) -> bool {
+    if !guard_unsaved(hwnd, PendingLeaveAction::Reload) {
+        return false;
+    }
+    reload_unchecked(hwnd);
+    true
+}
+
+fn reload_unchecked(hwnd: HWND) {
+    close_editor_detached();
     unsafe {
         cancel_transition(hwnd);
     }
@@ -1105,12 +1354,14 @@ fn reload(hwnd: HWND) {
             trace(&format!("reload {}", v.shown.path().display()));
             let opening = Instant::now();
             v.list_press = None;
+            v.edit_mode = false;
+            v.pending_leave = None;
             // An editor may have replaced the file: a contained Viewer's handle on it points at
             // the old one, so file access reaches for the new one.
             qlite::documents::file_access::refresh(v.shown.path());
             v.shown.reload();
-            v.file_size = active_file_size(v);
             v.shown.preview_mut().set_legacy_overlays(hosted());
+            sync_doc_meta(v);
             log_open(true, &v.shown, opening, false);
         }
     });
@@ -1127,12 +1378,22 @@ fn reload(hwnd: HWND) {
 /// where it was. A document that reads its rest on a thread (a sheet) shows its first rows
 /// straight away; one that doesn't holds the window for as long as reading it takes.
 fn show_all(hwnd: HWND) {
+    if !guard_unsaved(hwnd, PendingLeaveAction::ShowAll) {
+        return;
+    }
+    show_all_unchecked(hwnd);
+}
+
+fn show_all_unchecked(hwnd: HWND) {
+    close_editor_detached();
     STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
             trace(&format!("show all {}", v.shown.path().display()));
             let opening = Instant::now();
+            v.edit_mode = false;
             qlite::documents::file_access::refresh(v.shown.path());
             v.shown.show_all();
+            sync_doc_meta(v);
             log_open(true, &v.shown, opening, false);
         }
     });
@@ -1160,12 +1421,38 @@ fn toggle_pin(hwnd: HWND) {
 
 fn pin(hwnd: HWND) {
     let others = win_instance::pinned_windows().len();
+    let (already_pinned, allowed) = STATE.with(|s| {
+        let pinned = s.borrow().as_ref().is_some_and(|v| v.shown.pinned());
+        (pinned, !pinned && handover::pin_allowed(others))
+    });
+    if already_pinned {
+        return;
+    }
+    if !allowed {
+        show_toast(hwnd, "最多同时钉住 3 个窗口");
+        if let Some(helper) = win_instance::helper_window() {
+            win_instance::send(helper, PIN_REFUSED, None);
+        }
+        return;
+    }
+    if !guard_unsaved(hwnd, PendingLeaveAction::Pin) {
+        return;
+    }
+    pin_unchecked(hwnd);
+}
+
+fn pin_unchecked(hwnd: HWND) {
+    close_editor_detached();
+    let others = win_instance::pinned_windows().len();
     let pinned = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let v = s.as_mut()?;
         let opening = Instant::now();
         let outcome = v.shown.pin(others);
         if outcome == (Pin::Pinned { reloaded: true }) {
+            v.edit_mode = false;
+            v.shown.preview_mut().set_legacy_overlays(hosted());
+            sync_doc_meta(v);
             log_open(true, &v.shown, opening, false);
         }
         Some(outcome)
@@ -1210,8 +1497,16 @@ fn pin(hwnd: HWND) {
 
 fn unpin(hwnd: HWND) {
     let live_open = win_instance::held(VIEWER_MUTEX);
-    let what = STATE.with(|s| s.borrow_mut().as_mut().map_or(Unpin::Close, |v| v.shown.unpin(live_open)));
-    if what == Unpin::Close {
+    if handover::unpin(live_open) == Unpin::Close && !guard_unsaved(hwnd, PendingLeaveAction::Unpin) {
+        return;
+    }
+    unpin_unchecked(hwnd);
+}
+
+fn unpin_unchecked(hwnd: HWND) {
+    let live_open = win_instance::held(VIEWER_MUTEX);
+    if handover::unpin(live_open) == Unpin::Close {
+        close_editor_detached();
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -1223,6 +1518,21 @@ fn unpin(hwnd: HWND) {
         if let Some(m) = mutex {
             win_instance::release(m);
         }
+        if !guard_unsaved(hwnd, PendingLeaveAction::Unpin) {
+            return;
+        }
+        close_editor_detached();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    }
+    let what = STATE.with(|s| s.borrow_mut().as_mut().map_or(Unpin::Close, |v| v.shown.unpin(false)));
+    if what == Unpin::Close {
+        if let Some(m) = mutex {
+            win_instance::release(m);
+        }
+        close_editor_detached();
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -1353,8 +1663,9 @@ unsafe fn run_window(
         class,
         PCWSTR(wide.as_ptr()),
         // Not WS_VISIBLE: show and paint in one step below rather than waiting for WM_PAINT
-        // to come off the queue after everything else.
-        WS_OVERLAPPEDWINDOW,
+        // to come off the queue after everything else. WS_CLIPCHILDREN keeps parent repaints
+        // from painting over an active child RICHEDIT50W overlay.
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         at.x,
         at.y,
         at.width,
@@ -1542,6 +1853,7 @@ fn toggle_toc(hwnd: HWND) {
     if hosted() {
         return;
     }
+    commit_active_editor(hwnd, false);
     let next = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let v = s.as_mut()?;
@@ -1654,6 +1966,14 @@ fn reveal_in_explorer(hwnd: HWND) {
 
 /// Forces opening the currently shown file (or drilled-in folder child) as plain text.
 fn open_as_text(hwnd: HWND) {
+    if !guard_unsaved(hwnd, PendingLeaveAction::OpenAsText) {
+        return;
+    }
+    open_as_text_unchecked(hwnd);
+}
+
+fn open_as_text_unchecked(hwnd: HWND) {
+    close_editor_detached();
     let switched = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(v) = s.as_mut() else { return false };
@@ -1666,6 +1986,8 @@ fn open_as_text(hwnd: HWND) {
         v.shown.preview_mut().swap(doc);
         v.shown.preview_mut().set_legacy_overlays(hosted());
         v.list_press = None;
+        v.edit_mode = false;
+        sync_doc_meta(v);
         true
     });
     if switched {
@@ -1682,6 +2004,13 @@ fn open_as_text(hwnd: HWND) {
 /// Switches to the previous (`dir < 0`) or next (`dir > 0`) sibling file in the same folder.
 /// Runs strictly OUTSIDE `STATE.borrow_mut()` so Helper IPC never causes RefCell reentrancy.
 fn navigate_sibling(hwnd: HWND, dir: i8) {
+    if !guard_unsaved(hwnd, PendingLeaveAction::NavigateSibling(dir)) {
+        return;
+    }
+    navigate_sibling_unchecked(hwnd, dir);
+}
+
+fn navigate_sibling_unchecked(hwnd: HWND, dir: i8) {
     let info = STATE.with(|s| {
         let s = s.borrow();
         let v = s.as_ref()?;
@@ -1735,6 +2064,33 @@ fn navigate_sibling(hwnd: HWND, dir: i8) {
 
 /// Forces opening the currently shown file (or drilled-in folder child) in the virtualized Hex viewer.
 fn open_as_hex(hwnd: HWND) {
+    let precheck = STATE.with(|s| {
+        let s = s.borrow();
+        let v = s.as_ref()?;
+        if v.shown.preview().is_hex() {
+            return Some(0u8);
+        }
+        if in_archive_subview(v) || v.shown.preview().document().kind() == "folder" || v.file_size.is_none() {
+            return Some(1u8);
+        }
+        Some(2u8)
+    });
+    match precheck {
+        None | Some(0) => return,
+        Some(1) => {
+            show_toast(hwnd, "文件夹或压缩包内文件暂不支持直接切换 Hex 视图");
+            return;
+        }
+        _ => {}
+    }
+    if !guard_unsaved(hwnd, PendingLeaveAction::OpenAsHex) {
+        return;
+    }
+    open_as_hex_unchecked(hwnd);
+}
+
+fn open_as_hex_unchecked(hwnd: HWND) {
+    close_editor_detached();
     let outcome = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(v) = s.as_mut() else { return None };
@@ -1755,6 +2111,8 @@ fn open_as_hex(hwnd: HWND) {
         v.shown.preview_mut().swap(doc);
         v.shown.preview_mut().set_legacy_overlays(hosted());
         v.list_press = None;
+        v.edit_mode = false;
+        sync_doc_meta(v);
         Some((old_snap, false, is_hex_doc))
     });
     match outcome {
@@ -1793,11 +2151,12 @@ fn toggle_hex_mode(hwnd: HWND) {
         v.shown.preview().is_hex().then(|| capture_doc_snapshot(v))
     });
     if let Some(old_snap) = hex_snap {
-        reload(hwnd);
-        show_toast(hwnd, "已返回常规预览");
-        unsafe {
-            if old_snap.is_some() {
-                start_transition(hwnd, old_snap, TransitionKind::Swap, TRANSITION_SWAP_MS);
+        if reload(hwnd) {
+            show_toast(hwnd, "已返回常规预览");
+            unsafe {
+                if old_snap.is_some() {
+                    start_transition(hwnd, old_snap, TransitionKind::Swap, TRANSITION_SWAP_MS);
+                }
             }
         }
     } else {
@@ -1953,10 +2312,14 @@ fn install_extension_action(hwnd: HWND) {
                     v.shown.update_context(&v.settings);
                     if has_theme && !hosted() {
                         qlite::settings::apply_ui_theme(&v.settings.ui);
-                        if documents::theme::is_dark() != was_dark && !v.shown.preview().document().in_subview() {
+                        if documents::theme::is_dark() != was_dark
+                            && !v.shown.preview().document().in_subview()
+                            && !v.shown.preview().edit_dirty()
+                            && !v.editor.is_open()
+                        {
                             v.shown.reload();
                             v.shown.preview_mut().set_legacy_overlays(false);
-                            v.has_outline = v.shown.preview().outline().len() >= 2;
+                            sync_doc_meta(v);
                         }
                     }
                     let _ = v.shown.preview_mut().document_mut().install_extension_done(true, &msg);
@@ -1964,6 +2327,7 @@ fn install_extension_action(hwnd: HWND) {
             });
             if has_theme && !hosted() {
                 win_theme::title_bar(hwnd, documents::theme::is_dark());
+                apply_editor_theme_detached();
                 unsafe {
                     apply_win_chrome_attrs(hwnd);
                 }
@@ -2147,6 +2511,7 @@ fn toggle_docx_mode(hwnd: HWND) {
 
 /// M or HTML context button/menu: switches standalone HTML between rendered web view and HTML source.
 fn toggle_html_mode(hwnd: HWND) {
+    commit_active_editor(hwnd, false);
     let outcome = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let v = s.as_mut()?;
@@ -2184,6 +2549,7 @@ fn toggle_html_mode(hwnd: HWND) {
 
 /// C or Clean button: toggles Markdown AI `<think>` / `<UpdateVariable>` default folding.
 fn toggle_md_filter_ai(hwnd: HWND) {
+    commit_active_editor(hwnd, false);
     let next = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let v = s.as_mut()?;
@@ -2261,6 +2627,7 @@ fn toggle_exif_info(hwnd: HWND) {
         v.chrome.close_more_menu();
         v.chrome.close_context_menu();
         v.chrome.close_help();
+        v.chrome.close_ocr();
         v.chrome.open_exif(rows);
         true
     });
@@ -2279,6 +2646,7 @@ fn toggle_help_overlay(hwnd: HWND) {
     let changed = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(v) = s.as_mut() else { return false };
+        v.chrome.close_ocr();
         v.chrome.toggle_help();
         true
     });
@@ -2358,6 +2726,7 @@ fn quick_toggle_theme(hwnd: HWND) {
         (Some(next_scheme), had_custom)
     });
     if let Some(scheme) = next {
+        apply_editor_theme_detached();
         win_theme::title_bar(hwnd, scheme.is_dark());
         unsafe {
             apply_win_chrome_attrs(hwnd);
@@ -2381,9 +2750,22 @@ fn quick_toggle_theme(hwnd: HWND) {
     }
 }
 
-/// Ctrl+C or Copy button: copies selected text/cells if any, else copies image/video frame (`CF_DIB`),
-/// and with `fallback_path` falls back to copying the active file path.
+/// Ctrl+C or Copy button: copies open OCR text if any, else selected text/cells, else image/video
+/// frame (`CF_DIB`), and with `fallback_path` falls back to copying the active file path.
 fn copy_action(hwnd: HWND, fallback_path: bool) {
+    if !hosted() {
+        let ocr_text = STATE.with(|s| {
+            let s = s.borrow();
+            let v = s.as_ref()?;
+            (v.chrome.is_ocr_open() && !v.chrome.ocr_text().is_empty())
+                .then(|| v.chrome.ocr_text().to_string())
+        });
+        if let Some(text) = ocr_text {
+            put_on_clipboard(hwnd, &text);
+            show_toast(hwnd, "已复制识别文字");
+            return;
+        }
+    }
     let copied = STATE.with(|s| s.borrow_mut().as_mut().and_then(|v| v.shown.preview_mut().copy(&v.gdi)));
     if let Some(text) = copied {
         put_on_clipboard(hwnd, &text);
@@ -2433,6 +2815,550 @@ fn copy_file_path_action(hwnd: HWND) {
     if let Some(path) = STATE.with(|s| s.borrow().as_ref().map(|v| active_path(v).to_string_lossy().into_owned())) {
         put_on_clipboard(hwnd, &path);
         show_toast(hwnd, "已复制路径");
+    }
+}
+
+fn copy_markdown_table_action(hwnd: HWND) {
+    let md = STATE.with(|s| s.borrow_mut().as_mut().and_then(|v| v.shown.preview_mut().copy_markdown()));
+    if let Some(text) = md {
+        put_on_clipboard(hwnd, &text);
+        show_toast(hwnd, "已复制为 Markdown 表格");
+    } else {
+        show_toast(hwnd, "请先框选需要复制的表格单元格");
+    }
+}
+
+fn copy_pdf_page_image_action(hwnd: HWND) {
+    let bmp = STATE.with(|s| s.borrow_mut().as_mut().and_then(|v| v.shown.preview_mut().copy_page_image()));
+    if let Some(bmp) = bmp {
+        if put_image_on_clipboard(hwnd, &bmp) {
+            show_toast(hwnd, "已复制当前页为高清图片");
+        } else {
+            show_toast(hwnd, "复制当前页图片失败");
+        }
+    } else {
+        show_toast(hwnd, "复制当前页图片失败");
+    }
+}
+
+// ---- Inline Markdown / Plain-Text Editing, Atomic Save & Offline OCR ----------------------
+
+/// Commits any live RichEdit text into the document buffer (closing the editor unless
+/// `keep_whole_doc` is true and the active editor is a whole-document editor).
+fn commit_active_editor(hwnd: HWND, keep_whole_doc: bool) -> bool {
+    let mut ed = take_editor();
+    if !ed.is_open() {
+        put_editor(ed);
+        return false;
+    }
+    let span = ed.active_span().cloned();
+    let text = ed.current_text();
+    let whole = ed.is_whole_doc();
+    let closed = !(keep_whole_doc && whole);
+    if closed {
+        ed.close();
+    }
+    put_editor(ed);
+
+    let changed = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return false };
+        v.editor_dirty = false;
+        if let (Some(span), Some(text)) = (span, text) {
+            let applied = v.shown.preview_mut().apply_edit_span(&span, &text);
+            if applied {
+                v.has_outline = v.shown.preview().outline().len() >= 2;
+            }
+            applied
+        } else {
+            false
+        }
+    });
+    if closed {
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+                let _ = SetFocus(hwnd);
+            }
+        }
+    }
+    if changed || closed {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+    changed
+}
+
+/// Opens the native RichEdit child editor on `target`.
+fn open_editor_for_target(hwnd: HWND, target: qlite::documents::EditTarget) {
+    commit_active_editor(hwnd, false);
+    let prep = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let v = s.as_mut()?;
+        if !can_edit_active(v) {
+            return None;
+        }
+        v.chrome.close_more_menu();
+        v.chrome.close_context_menu();
+        v.chrome.close_exif();
+        v.chrome.close_ocr();
+        v.chrome.close_help();
+        v.page_jump = None;
+        let dr = v.chrome.doc_rect();
+        let wrap = v.shown.preview().wrap_enabled();
+        Some((dr, wrap))
+    });
+    let Some((dr, wrap)) = prep else { return };
+    let ui = documents::theme::ui_colors();
+    let pal = documents::theme::palette();
+    let mut ed = take_editor();
+    let opened = ed.open(hwnd, &target, dr, &ui, &pal, wrap);
+    put_editor(ed);
+    if opened {
+        STATE.with(|s| {
+            if let Some(v) = s.borrow_mut().as_mut() {
+                v.edit_mode = true;
+                v.editor_dirty = false;
+            }
+        });
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+/// `Ctrl+E` or topbar "编辑" button: enters or exits edit mode cleanly.
+fn toggle_edit_mode(hwnd: HWND) {
+    if hosted() {
+        return;
+    }
+    let already_edit = STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.edit_mode));
+    if already_edit {
+        exit_edit_mode(hwnd);
+        return;
+    }
+    let target = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let v = s.as_mut()?;
+        if !can_edit_active(v) {
+            return None;
+        }
+        v.shown.preview_mut().edit_first_target(&v.gdi)
+    });
+    if let Some(t) = target {
+        let whole = t.whole_doc;
+        open_editor_for_target(hwnd, t);
+        show_toast(
+            hwnd,
+            if whole {
+                "编辑模式：Ctrl+S 保存 · Esc 完成"
+            } else {
+                "编辑模式：单击/双击段落可改 · Ctrl+Enter 确认 · Ctrl+S 保存"
+            },
+        );
+    } else {
+        show_toast(hwnd, "当前文档不支持直接编辑");
+    }
+}
+
+fn exit_edit_mode(hwnd: HWND) {
+    commit_active_editor(hwnd, false);
+    close_editor_detached();
+    let dirty = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return false };
+        v.edit_mode = false;
+        v.shown.preview().edit_dirty()
+    });
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            let _ = SetFocus(hwnd);
+        }
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+    if dirty {
+        show_toast(hwnd, "已退出编辑（有未保存更改，按 Ctrl+S 保存）");
+    }
+}
+
+/// Atomically saves the active edited document via Helper broker (when sandboxed/AppContainer)
+/// or directly via [`super::decoder_broker::save_bytes_atomically`] in standalone Medium integrity.
+fn save_active_doc(hwnd: HWND, force: bool) -> bool {
+    commit_active_editor(hwnd, true);
+    let payload = STATE.with(|s| {
+        let s = s.borrow();
+        let v = s.as_ref()?;
+        if !can_edit_active(v) {
+            return None;
+        }
+        let bytes = v.shown.preview().edit_save_bytes()?;
+        let path = active_path(v);
+        let stamp = v.disk_stamp.unwrap_or((0, 0));
+        let dirty = v.shown.preview().edit_dirty();
+        Some((path, bytes, stamp, dirty))
+    });
+    let Some((path, bytes, (mtime_ns, expected_len), dirty)) = payload else {
+        return false;
+    };
+    if !dirty && !force {
+        show_toast(hwnd, "当前没有需要保存的更改");
+        return true;
+    }
+    let abs_path = if !super::container::active() && path.is_relative() {
+        std::env::current_dir().map(|cwd| cwd.join(&path)).unwrap_or(path)
+    } else {
+        path
+    };
+    let status = if super::container::active() || super::sandbox::active() {
+        super::decoder_broker::request_save_doc(hwnd, &abs_path, &bytes, mtime_ns, expected_len, force)
+    } else {
+        super::decoder_broker::save_bytes_atomically(&abs_path, &bytes, mtime_ns, expected_len, force)
+    };
+
+    match status {
+        handover::SAVE_DOC_OK => {
+            // Refresh AppContainer GIVEN handle BEFORE re-reading mtime/len so the new file
+            // inode from ReplaceFileW is visible on subsequent saves/conflict checks.
+            qlite::documents::file_access::refresh(&abs_path);
+            let new_stamp = super::decoder_broker::file_mtime_and_len(&abs_path);
+            let new_size = new_stamp.map(|(_, len)| len).or(Some(bytes.len() as u64));
+            STATE.with(|s| {
+                if let Some(v) = s.borrow_mut().as_mut() {
+                    v.shown.preview_mut().mark_edit_saved();
+                    v.disk_stamp = new_stamp;
+                    v.file_size = new_size;
+                    v.suppress_watch_until = Some(Instant::now() + std::time::Duration::from_millis(1200));
+                }
+            });
+            show_toast(hwnd, "已保存更改");
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            true
+        }
+        handover::SAVE_DOC_CONFLICT => {
+            close_editor_detached();
+            STATE.with(|s| {
+                if let Some(v) = s.borrow_mut().as_mut() {
+                    v.pending_leave = Some(PendingLeaveAction::SaveConflict);
+                    v.chrome.open_prompt(
+                        "检测到外部修改冲突",
+                        "此文件在打开后已被其他程序修改。是否用当前内容覆盖保存？",
+                        "覆盖保存",
+                        "放弃并重载",
+                        "取消",
+                    );
+                }
+            });
+            unsafe {
+                let _ = SetFocus(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            false
+        }
+        _ => {
+            show_toast(hwnd, "保存失败：文件可能为只读或已被其他程序占用");
+            false
+        }
+    }
+}
+
+/// Checks for unsaved changes before closing or switching files. Returns `true` if safe to
+/// proceed immediately; returns `false` after opening the confirmation modal.
+fn guard_unsaved(hwnd: HWND, action: PendingLeaveAction) -> bool {
+    let already_prompted = STATE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|v| v.chrome.is_prompt_open() || v.pending_leave.is_some())
+    });
+    if already_prompted {
+        unsafe {
+            raise(hwnd);
+            let _ = SetFocus(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        return false;
+    }
+
+    commit_active_editor(hwnd, false);
+    let dirty = STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.preview().edit_dirty()));
+    if !dirty {
+        return true;
+    }
+    close_editor_detached();
+    STATE.with(|s| {
+        if let Some(v) = s.borrow_mut().as_mut() {
+            v.pending_leave = Some(action);
+            v.chrome.open_prompt(
+                "当前文档有未保存的更改",
+                "是否先保存修改再继续？关闭或切换后未保存的内容将会丢失。",
+                "保存并继续",
+                "放弃更改",
+                "取消",
+            );
+        }
+    });
+    unsafe {
+        raise(hwnd);
+        let _ = SetFocus(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+    false
+}
+
+/// Executes user choice on the unsaved/conflict modal (`0 = Primary`, `1 = Secondary`, `2 = Cancel`).
+fn handle_prompt_choice(hwnd: HWND, choice: u8) {
+    let pending = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let v = s.as_mut()?;
+        v.chrome.close_prompt();
+        v.pending_leave.take()
+    });
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+    let Some(action) = pending else { return };
+    if choice == 2 {
+        return;
+    }
+    if matches!(action, PendingLeaveAction::SaveConflict) {
+        if choice == 0 {
+            let _ = save_active_doc(hwnd, true);
+        } else {
+            STATE.with(|s| {
+                if let Some(v) = s.borrow_mut().as_mut() {
+                    v.shown.preview_mut().discard_edits();
+                    v.edit_mode = false;
+                }
+            });
+            reload_unchecked(hwnd);
+            show_toast(hwnd, "已放弃更改并重新加载最新文件");
+        }
+        return;
+    }
+    if choice == 0 {
+        if !save_active_doc(hwnd, false) {
+            return;
+        }
+    } else {
+        STATE.with(|s| {
+            if let Some(v) = s.borrow_mut().as_mut() {
+                v.shown.preview_mut().discard_edits();
+                v.edit_mode = false;
+            }
+        });
+    }
+    match action {
+        PendingLeaveAction::Dismiss => unsafe { dismiss_unchecked(hwnd) },
+        PendingLeaveAction::ClosePreviewKey => unsafe { dismiss_unchecked(hwnd) },
+        PendingLeaveAction::NavigateSibling(dir) => navigate_sibling_unchecked(hwnd, dir),
+        PendingLeaveAction::GoBack => go_back_subview_unchecked(hwnd),
+        PendingLeaveAction::GoBackTo(depth) => go_back_to_depth_unchecked(hwnd, depth),
+        PendingLeaveAction::SwapPath(p) => {
+            let _ = swap_to_unchecked(hwnd, &p);
+        }
+        PendingLeaveAction::Reload => reload_unchecked(hwnd),
+        PendingLeaveAction::Pin => pin_unchecked(hwnd),
+        PendingLeaveAction::Unpin => unpin_unchecked(hwnd),
+        PendingLeaveAction::OpenAsText => open_as_text_unchecked(hwnd),
+        PendingLeaveAction::OpenAsHex => open_as_hex_unchecked(hwnd),
+        PendingLeaveAction::ShowAll => show_all_unchecked(hwnd),
+        PendingLeaveAction::SaveConflict => {}
+    }
+}
+
+/// Drains queued events posted by the subclassed Win32 RichEdit child control,
+/// discarding any stale event whose `session_id` does not match the active editor session.
+fn handle_editor_events(hwnd: HWND) {
+    use super::md_editor::{EditorEvent, InlineEditor};
+    for ev in InlineEditor::take_events() {
+        let active_id = STATE.with(|s| s.borrow().as_ref().map_or(0, |v| v.editor.active_session_id()));
+        if active_id == 0 || ev.session_id() != active_id {
+            continue;
+        }
+        match ev {
+            EditorEvent::Commit { span, text, .. } => {
+                let mut ed = take_editor();
+                let whole = ed.is_whole_doc();
+                ed.close();
+                put_editor(ed);
+                let mut repaint = false;
+                STATE.with(|s| {
+                    if let Some(v) = s.borrow_mut().as_mut() {
+                        if whole {
+                            v.edit_mode = false;
+                        }
+                        if v.shown.preview_mut().apply_edit_span(&span, &text) {
+                            v.has_outline = v.shown.preview().outline().len() >= 2;
+                        }
+                        repaint = true;
+                    }
+                });
+                if repaint {
+                    unsafe {
+                        if IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+                            let _ = SetFocus(hwnd);
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
+            EditorEvent::SaveRequested { span, text, .. } => {
+                let mut ed = take_editor();
+                let whole = ed.is_whole_doc();
+                if !whole {
+                    ed.close();
+                }
+                put_editor(ed);
+                STATE.with(|s| {
+                    if let Some(v) = s.borrow_mut().as_mut() {
+                        if v.shown.preview_mut().apply_edit_span(&span, &text) {
+                            v.has_outline = v.shown.preview().outline().len() >= 2;
+                        }
+                    }
+                });
+                let _ = save_active_doc(hwnd, false);
+                if !whole {
+                    unsafe {
+                        if IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+                            let _ = SetFocus(hwnd);
+                        }
+                    }
+                }
+            }
+            EditorEvent::Cancel { .. } => {
+                let mut ed = take_editor();
+                let whole = ed.is_whole_doc();
+                ed.close();
+                put_editor(ed);
+                STATE.with(|s| {
+                    if let Some(v) = s.borrow_mut().as_mut() {
+                        if whole {
+                            v.edit_mode = false;
+                        }
+                    }
+                });
+                unsafe {
+                    if IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+                        let _ = SetFocus(hwnd);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+        }
+    }
+}
+
+/// Repositions an open inline/whole-doc editor after scrolling or window resize.
+fn sync_editor_after_scroll(hwnd: HWND, old_sx: i32, old_sy: i32) {
+    let info = STATE.with(|s| {
+        let s = s.borrow();
+        let v = s.as_ref()?;
+        if !v.editor.is_open() {
+            return None;
+        }
+        let vp = v.shown.preview().viewport();
+        let dr = v.chrome.doc_rect();
+        Some((dr, vp.scroll_x - old_sx, vp.scroll_y - old_sy))
+    });
+    if let Some((dr, dx, dy)) = info {
+        let mut ed = take_editor();
+        ed.reposition(dr, dx, dy);
+        put_editor(ed);
+    }
+    let _ = hwnd;
+}
+
+/// `O` key or image OCR button/menu: runs Windows 11 native offline OCR on the shown image.
+fn trigger_ocr(hwnd: HWND) {
+    if hosted() {
+        return;
+    }
+    let req_info = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let v = s.as_mut()?;
+        if v.ocr_running {
+            return None;
+        }
+        if !can_ocr_active(v) {
+            return None;
+        }
+        if v.chrome.is_ocr_open() {
+            v.chrome.close_ocr();
+            return Some(None);
+        }
+        let path = active_path(v);
+        let rot = v.shown.preview().document().image_rotate_steps();
+        v.ocr_running = true;
+        Some(Some((path, rot)))
+    });
+    match req_info {
+        None => return,
+        Some(None) => {
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return;
+        }
+        Some(Some((path, rot))) => {
+            let abs_path = if !super::container::active() && path.is_relative() {
+                std::env::current_dir().map(|cwd| cwd.join(&path)).unwrap_or(path)
+            } else {
+                path
+            };
+            show_toast(hwnd, "正在离线识别图中文字...");
+            unsafe {
+                let _ = SetTimer(hwnd, OCR_TIMEOUT_TIMER, OCR_TIMEOUT_MS, None);
+            }
+            if super::decoder_broker::window().is_some() {
+                if !super::decoder_broker::request_ocr_image(hwnd, &abs_path, rot) {
+                    unsafe {
+                        let _ = KillTimer(hwnd, OCR_TIMEOUT_TIMER);
+                    }
+                    STATE.with(|s| {
+                        if let Some(v) = s.borrow_mut().as_mut() {
+                            v.ocr_running = false;
+                        }
+                    });
+                    show_toast(hwnd, "OCR 识别服务繁忙，请稍后重试");
+                }
+            } else if !super::container::active() {
+                let target_hwnd = hwnd.0 as isize;
+                let spawned = std::thread::Builder::new().name("viewer-ocr".into()).spawn(move || {
+                    let (ok, text) = match super::ocr::recognize_path_rotated(&abs_path, rot) {
+                        Ok(t) => (true, t),
+                        Err(e) => (false, e),
+                    };
+                    let payload = handover::ocr_image_ready(ok, &abs_path, &text);
+                    let _ = win_instance::send(
+                        HWND(target_hwnd as *mut _),
+                        handover::OCR_IMAGE_READY,
+                        Some(Path::new(&payload)),
+                    );
+                });
+                if spawned.is_err() {
+                    unsafe {
+                        let _ = KillTimer(hwnd, OCR_TIMEOUT_TIMER);
+                    }
+                    STATE.with(|s| {
+                        if let Some(v) = s.borrow_mut().as_mut() {
+                            v.ocr_running = false;
+                        }
+                    });
+                    show_toast(hwnd, "启动文字识别线程失败，请重试");
+                }
+            } else {
+                unsafe {
+                    let _ = KillTimer(hwnd, OCR_TIMEOUT_TIMER);
+                }
+                STATE.with(|s| {
+                    if let Some(v) = s.borrow_mut().as_mut() {
+                        v.ocr_running = false;
+                    }
+                });
+                show_toast(hwnd, "沙盒模式下需要 QView 后台托盘服务才能运行 OCR");
+            }
+        }
     }
 }
 
@@ -2612,6 +3538,7 @@ fn open_search(hwnd: HWND) {
     if hosted() {
         return;
     }
+    commit_active_editor(hwnd, false);
     let changed = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(v) = s.as_mut() else { return false };
@@ -2818,6 +3745,7 @@ fn toggle_page_jump(hwnd: HWND) {
 }
 
 fn commit_page_jump(hwnd: HWND) {
+    commit_active_editor(hwnd, false);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(v) = s.as_mut() else { return };
@@ -2844,6 +3772,7 @@ fn commit_page_jump(hwnd: HWND) {
 }
 
 fn zoom_step(hwnd: HWND, notches: i32) {
+    commit_active_editor(hwnd, false);
     STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
             v.shown.preview_mut().zoom_step(notches);
@@ -2855,6 +3784,7 @@ fn zoom_step(hwnd: HWND, notches: i32) {
 }
 
 fn zoom_reset(hwnd: HWND) {
+    commit_active_editor(hwnd, false);
     let outcome = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let v = s.as_mut()?;
@@ -2884,6 +3814,7 @@ fn cycle_sheet_tab(hwnd: HWND, forward: bool) {
 }
 
 fn toggle_wrap(hwnd: HWND) {
+    commit_active_editor(hwnd, false);
     let next = STATE.with(|s| {
         s.borrow_mut().as_mut().and_then(|v| v.shown.preview_mut().toggle_wrap())
     });
@@ -2898,18 +3829,32 @@ fn toggle_wrap(hwnd: HWND) {
 /// Jumps directly back to breadcrumb `depth` (`0` = root container, `1..` = nested folders),
 /// with reverse slide/crossfade transition and full transient state cleanup.
 fn go_back_to_depth(hwnd: HWND, depth: usize) {
+    if !guard_unsaved(hwnd, PendingLeaveAction::GoBackTo(depth)) {
+        return;
+    }
+    go_back_to_depth_unchecked(hwnd, depth);
+}
+
+fn go_back_to_depth_unchecked(hwnd: HWND, depth: usize) {
     let returned = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(v) = s.as_mut() else { return None };
         if !v.shown.preview().document().in_subview() {
             return None;
         }
+        if !v.bench && !in_archive_subview(v) {
+            remember_reading_pos(
+                &active_path(v),
+                v.shown.preview().document().kind(),
+                v.shown.preview().viewport().scroll_y,
+            );
+        }
         let old_snap = capture_doc_snapshot(v);
         if !v.shown.preview_mut().go_back_to(depth) {
             return None;
         }
         v.list_press = None;
-        v.file_size = active_file_size(v);
+        sync_doc_meta(v);
         if let Some(key) = v.shown.preview().document().view_key() {
             v.shown.preview_mut().set_mode(v.settings.view_mode(key));
         }
@@ -2927,25 +3872,40 @@ fn go_back_to_depth(hwnd: HWND, depth: usize) {
 }
 
 fn reload_with_toast(hwnd: HWND) {
-    reload(hwnd);
-    show_toast(hwnd, "已重新加载");
+    if reload(hwnd) {
+        show_toast(hwnd, "已刷新");
+    }
 }
 
 /// Pops one level of drilled-in folder/archive subview, restores the parent listing's scroll
 /// position, clears transient UI overlays/timers, and updates the title & topbar breadcrumb.
 fn go_back_subview(hwnd: HWND) {
+    if !guard_unsaved(hwnd, PendingLeaveAction::GoBack) {
+        return;
+    }
+    go_back_subview_unchecked(hwnd);
+}
+
+fn go_back_subview_unchecked(hwnd: HWND) {
     let returned = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(v) = s.as_mut() else { return None };
         if !v.shown.preview().document().in_subview() {
             return None;
         }
+        if !v.bench && !in_archive_subview(v) {
+            remember_reading_pos(
+                &active_path(v),
+                v.shown.preview().document().kind(),
+                v.shown.preview().viewport().scroll_y,
+            );
+        }
         let old_snap = capture_doc_snapshot(v);
         if !v.shown.preview_mut().go_back() {
             return None;
         }
         v.list_press = None;
-        v.file_size = active_file_size(v);
+        sync_doc_meta(v);
         if let Some(key) = v.shown.preview().document().view_key() {
             v.shown.preview_mut().set_mode(v.settings.view_mode(key));
         }
@@ -2980,6 +3940,7 @@ fn handle_chrome_action(hwnd: HWND, action: ChromeAction) {
         ChromeAction::NextSibling => navigate_sibling(hwnd, 1),
         ChromeAction::OpenSettings => open_settings(hwnd, None),
         ChromeAction::JumpOutline(idx) => {
+            commit_active_editor(hwnd, false);
             let jumped = STATE.with(|s| {
                 let mut s = s.borrow_mut();
                 let v = s.as_mut()?;
@@ -2999,25 +3960,42 @@ fn handle_chrome_action(hwnd: HWND, action: ChromeAction) {
                 }
             }
         }
-        ChromeAction::ResizeToc(_) => unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
-        },
+        ChromeAction::ResizeToc(_) => {
+            commit_active_editor(hwnd, false);
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
         ChromeAction::ScrollToY(y) => {
+            let (old_sx, old_sy) = STATE.with(|s| {
+                s.borrow().as_ref().map_or((0, 0), |v| {
+                    let vp = v.shown.preview().viewport();
+                    (vp.scroll_x, vp.scroll_y)
+                })
+            });
             STATE.with(|s| {
                 if let Some(v) = s.borrow_mut().as_mut() {
                     v.shown.preview_mut().scroll_to_y(y);
                 }
             });
+            sync_editor_after_scroll(hwnd, old_sx, old_sy);
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
         }
         ChromeAction::ScrollToX(x) => {
+            let (old_sx, old_sy) = STATE.with(|s| {
+                s.borrow().as_ref().map_or((0, 0), |v| {
+                    let vp = v.shown.preview().viewport();
+                    (vp.scroll_x, vp.scroll_y)
+                })
+            });
             STATE.with(|s| {
                 if let Some(v) = s.borrow_mut().as_mut() {
                     v.shown.preview_mut().scroll_to_x(x);
                 }
             });
+            sync_editor_after_scroll(hwnd, old_sx, old_sy);
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -3048,12 +4026,30 @@ fn handle_chrome_action(hwnd: HWND, action: ChromeAction) {
         ChromeAction::ToggleExifInfo => toggle_exif_info(hwnd),
         ChromeAction::ToggleHelpOverlay => toggle_help_overlay(hwnd),
         ChromeAction::CopySelection => copy_action(hwnd, false),
+        ChromeAction::CopyMarkdownTable => copy_markdown_table_action(hwnd),
         ChromeAction::CopyImage => copy_image_action(hwnd),
+        ChromeAction::CopyPdfPageImage => copy_pdf_page_image_action(hwnd),
         ChromeAction::CopyFilePath => copy_file_path_action(hwnd),
         ChromeAction::OpenSearch => open_search(hwnd),
         ChromeAction::ToggleWrap => toggle_wrap(hwnd),
         ChromeAction::ToggleHtmlMode => toggle_html_mode(hwnd),
         ChromeAction::ToggleHexMode => toggle_hex_mode(hwnd),
+        ChromeAction::ToggleEdit => toggle_edit_mode(hwnd),
+        ChromeAction::SaveDoc => {
+            let _ = save_active_doc(hwnd, false);
+        }
+        ChromeAction::DoneEdit => exit_edit_mode(hwnd),
+        ChromeAction::RunOcr => trigger_ocr(hwnd),
+        ChromeAction::CopyOcrText => {
+            let text = STATE.with(|s| s.borrow().as_ref().map(|v| v.chrome.ocr_text().to_string()).unwrap_or_default());
+            if !text.is_empty() {
+                put_on_clipboard(hwnd, &text);
+                show_toast(hwnd, "已复制全部识别文字");
+            }
+        }
+        ChromeAction::PromptPrimary => handle_prompt_choice(hwnd, 0),
+        ChromeAction::PromptSecondary => handle_prompt_choice(hwnd, 1),
+        ChromeAction::PromptCancel => handle_prompt_choice(hwnd, 2),
         ChromeAction::Brick(id) => match id.as_str() {
             "toc" => toggle_toc(hwnd),
             "pin" => toggle_pin(hwnd),
@@ -3152,6 +4148,7 @@ fn media_key(hwnd: HWND, key: qlite::documents::media::PlayKey) -> bool {
 }
 
 fn navigate(hwnd: HWND, nav: Nav) {
+    commit_active_editor(hwnd, false);
     STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
             v.shown.preview_mut().navigate(nav);
@@ -3164,6 +4161,7 @@ fn navigate(hwnd: HWND, nav: Nav) {
 
 /// Ctrl+wheel: zoom around the cursor at client point (`x`, `y`); paint clamps the scroll.
 fn zoom(hwnd: HWND, notches: i32, x: i32, y: i32) {
+    commit_active_editor(hwnd, false);
     STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
             v.shown.preview_mut().zoom_wheel(notches, x, y);
@@ -3186,9 +4184,17 @@ fn click(hwnd: HWND, x: i32, y: i32, shift: bool) {
         let after_trail = v.shown.preview().document().subview_trail();
         let subview_changed = after_trail != before_trail;
         if subview_changed {
-            v.file_size = active_file_size(v);
+            v.shown.preview_mut().reset_wrap_state();
+            sync_doc_meta(v);
             if let Some(key) = v.shown.preview().document().view_key() {
                 v.shown.preview_mut().set_mode(v.settings.view_mode(key));
+            }
+            if !v.bench && after_trail.len() > before_trail.len() && !in_archive_subview(v) {
+                let ap = active_path(v);
+                let kind = v.shown.preview().document().kind();
+                if let Some(saved_y) = lookup_reading_pos(&ap, kind) {
+                    v.shown.preview_mut().set_pending_scroll_y(saved_y);
+                }
             }
         }
         (switched, subview_changed, !after_trail.is_empty())
@@ -3232,7 +4238,7 @@ fn drag(hwnd: HWND, x: i32, y: i32) {
             let mut s = s.borrow_mut();
             let Some(v) = s.as_mut() else { return (false, false) };
             let p = v.shown.preview_mut();
-            let scrolls = over != 0 && !p.panning() && p.selects() != Kind::Nothing;
+            let scrolls = over != 0 && !p.panning() && !p.dragging_internal() && p.selects() != Kind::Nothing;
             if scrolls {
                 v.shown.preview_mut().scroll_by(over.clamp(-200, 200));
             }
@@ -3253,6 +4259,12 @@ fn drag(hwnd: HWND, x: i32, y: i32) {
 /// or for the Preview content (I-beam over text, open/closed hand over pannable content).
 fn set_pointer(hwnd: HWND) {
     unsafe {
+        if GetCapture() == hwnd
+            && STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.preview().dragging_internal()))
+        {
+            SetCursor(LoadCursorW(None, IDC_SIZEWE).unwrap_or_default());
+            return;
+        }
         let mut pt = windows::Win32::Foundation::POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = ScreenToClient(hwnd, &mut pt);
@@ -3282,6 +4294,7 @@ fn set_pointer(hwnd: HWND) {
             Pointer::Text => LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
             Pointer::Hand => super::cursor::open_hand(),
             Pointer::Grab => super::cursor::closed_hand(),
+            Pointer::ResizeEW => LoadCursorW(None, IDC_SIZEWE).unwrap_or_default(),
         };
         SetCursor(cursor);
     }
@@ -3314,6 +4327,7 @@ fn apply_theme(hwnd: HWND) {
     });
     let Some(scheme) = next_scheme else { return };
     win_theme::title_bar(hwnd, scheme.is_dark());
+    apply_editor_theme_detached();
     unsafe {
         apply_win_chrome_attrs(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
@@ -3399,7 +4413,66 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_SIZE => {
                 cancel_transition(hwnd);
+                let client_w = (lparam.0 & 0xFFFF) as i16 as i32;
+                let client_h = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let dr_opt = STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let v = s.as_mut()?;
+                    if v.editor.is_open() && client_w > 0 && client_h > 0 {
+                        let scale = v.shown.preview().viewport().scale;
+                        let is_image = v.shown.preview().document().view_key() == Some("image");
+                        Some(v.chrome.compute_doc_rect(client_w, client_h, scale, &v.settings.ui, v.has_outline, is_image))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(dr) = dr_opt {
+                    let mut ed = take_editor();
+                    ed.reposition(dr, 0, 0);
+                    put_editor(ed);
+                }
                 let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_NOTIFY => {
+                let dr_opt = STATE.with(|s| {
+                    let s = s.borrow();
+                    let v = s.as_ref()?;
+                    v.editor.is_open().then(|| v.chrome.doc_rect())
+                });
+                let resized = if let Some(dr) = dr_opt {
+                    let mut ed = take_editor();
+                    let r = ed.handle_notify(lparam, dr);
+                    put_editor(ed);
+                    r
+                } else {
+                    false
+                };
+                if resized {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                const EN_CHANGE: u32 = 0x0300;
+                if ((wparam.0 >> 16) as u32) == EN_CHANGE && lparam.0 != 0 {
+                    let changed = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let Some(v) = s.as_mut() else { return false };
+                        if v.editor.is_open() && !v.editor_dirty {
+                            v.editor_dirty = true;
+                            return true;
+                        }
+                        false
+                    });
+                    if changed {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            super::md_editor::WM_APP_EDITOR_EVENT => {
+                handle_editor_events(hwnd);
                 LRESULT(0)
             }
             WM_KEYDOWN => {
@@ -3407,12 +4480,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let vk = VIRTUAL_KEY(wparam.0 as u16);
                 let mods = current_mods();
 
+                // Highest priority: Unsaved / Conflict confirmation modal handles Enter/Esc only.
+                if !hosted() && STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.chrome.is_prompt_open())) {
+                    if vk == VK_RETURN && !mods.any() {
+                        handle_prompt_choice(hwnd, 0);
+                    } else if vk == VK_ESCAPE {
+                        handle_prompt_choice(hwnd, 2);
+                    }
+                    return LRESULT(0);
+                }
+
                 // Pressing Esc dismisses transient overlays first (never closing the window while one is open).
                 if vk == VK_ESCAPE && !hosted() {
                     let dismissed = STATE.with(|s| {
                         let mut s = s.borrow_mut();
                         let Some(v) = s.as_mut() else { return 0u8 };
                         if v.chrome.close_help() {
+                            return 1;
+                        }
+                        if v.chrome.close_ocr() {
                             return 1;
                         }
                         if v.chrome.close_exif() {
@@ -3430,6 +4516,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         if v.search_open {
                             return 2;
                         }
+                        if v.edit_mode {
+                            return 3;
+                        }
                         0
                     });
                     if dismissed == 1 {
@@ -3438,6 +4527,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     }
                     if dismissed == 2 {
                         close_search(hwnd);
+                        return LRESULT(0);
+                    }
+                    if dismissed == 3 {
+                        exit_edit_mode(hwnd);
                         return LRESULT(0);
                     }
                 }
@@ -3610,9 +4703,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 let subview_changed = after_trail != before_trail;
                                 let drilled_in = after_trail.len() > before_trail.len();
                                 if subview_changed {
-                                    v.file_size = active_file_size(v);
+                                    v.shown.preview_mut().reset_wrap_state();
+                                    sync_doc_meta(v);
                                     if let Some(vkey) = v.shown.preview().document().view_key() {
                                         v.shown.preview_mut().set_mode(v.settings.view_mode(vkey));
+                                    }
+                                    if !v.bench && drilled_in && !in_archive_subview(v) {
+                                        let ap = active_path(v);
+                                        let kind = v.shown.preview().document().kind();
+                                        if let Some(saved_y) = lookup_reading_pos(&ap, kind) {
+                                            v.shown.preview_mut().set_pending_scroll_y(saved_y);
+                                        }
                                     }
                                 }
                                 Some((old_snap, subview_changed, drilled_in, !after_trail.is_empty()))
@@ -3672,6 +4773,49 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     None => {
                         if vk == VK_F && mods.ctrl && !mods.shift && !mods.alt && !mods.win {
                             open_search(hwnd);
+                        } else if vk == VK_E && mods.ctrl && !mods.shift && !mods.alt && !mods.win {
+                            toggle_edit_mode(hwnd);
+                        } else if vk == VK_S && mods.ctrl && !mods.shift && !mods.alt && !mods.win {
+                            let _ = save_active_doc(hwnd, false);
+                        } else if vk == VK_Z && mods.ctrl && !mods.shift && !mods.alt && !mods.win {
+                            commit_active_editor(hwnd, false);
+                            let undone = STATE.with(|s| {
+                                let mut s = s.borrow_mut();
+                                let v = s.as_mut()?;
+                                v.shown.preview_mut().edit_undo().then(|| {
+                                    v.has_outline = v.shown.preview().outline().len() >= 2;
+                                })
+                            });
+                            if undone.is_some() {
+                                show_toast(hwnd, "已撤销");
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        } else if ((vk == VK_Y && mods.ctrl && !mods.shift) || (vk == VK_Z && mods.ctrl && mods.shift))
+                            && !mods.alt
+                            && !mods.win
+                        {
+                            commit_active_editor(hwnd, false);
+                            let redone = STATE.with(|s| {
+                                let mut s = s.borrow_mut();
+                                let v = s.as_mut()?;
+                                v.shown.preview_mut().edit_redo().then(|| {
+                                    v.has_outline = v.shown.preview().outline().len() >= 2;
+                                })
+                            });
+                            if redone.is_some() {
+                                show_toast(hwnd, "已重做");
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        } else if vk == VK_C && mods.ctrl && mods.shift && !mods.alt && !mods.win {
+                            let can_copy_page = STATE.with(|s| {
+                                s.borrow().as_ref().is_some_and(|v| {
+                                    let doc = v.shown.preview().document();
+                                    doc.kind() == "pdf" || doc.docx_exact_mode() == Some(true)
+                                })
+                            });
+                            if can_copy_page {
+                                copy_pdf_page_image_action(hwnd);
+                            }
                         } else if vk == VK_TAB && mods.ctrl && !mods.alt && !mods.win {
                             cycle_sheet_tab(hwnd, !mods.shift);
                         } else if vk == VK_OEM_COMMA && mods.ctrl && !mods.shift && !mods.alt && !mods.win {
@@ -3689,6 +4833,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 && STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.preview().is_media()));
                             match vk {
                                 VK_F1 => toggle_help_overlay(hwnd),
+                                VK_O => trigger_ocr(hwnd),
                                 VK_K if is_media => {
                                     media_key(hwnd, qlite::documents::media::PlayKey::Toggle);
                                 }
@@ -3734,6 +4879,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_CHAR => {
+                if is_prompt_open() {
+                    return LRESULT(0);
+                }
                 let unit = (wparam.0 & 0xFFFF) as u16;
                 // Inline page-jump accepts ASCII digits only.
                 let page_jump_handled = STATE.with(|s| {
@@ -3865,6 +5013,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             // An Alt+ preview key, Alt+Z line-wrap toggle, or Alt+Left/Right sibling switch arrives as a system key.
             WM_SYSKEYDOWN => {
+                if is_prompt_open() {
+                    return LRESULT(0);
+                }
                 let vk = VIRTUAL_KEY(wparam.0 as u16);
                 if key_action(vk) == Some(qlite::hotkey::Action::PreviewKey) {
                     STATE.with(|s| {
@@ -3918,6 +5069,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             // Suppress Windows error beep / system menu when WM_SYSKEYDOWN handled an Alt+ hotkey,
             // while keeping normal Alt+Space system menu intact when not bound as PreviewKey.
             WM_SYSCHAR => {
+                if is_prompt_open() {
+                    return LRESULT(0);
+                }
                 let suppress = STATE.with(|s| {
                     s.borrow_mut()
                         .as_mut()
@@ -3949,7 +5103,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             cleared = true;
                             blurred = true;
                         }
-                        if !v.chrome.is_help_open()
+                        if !v.chrome.is_prompt_open()
+                            && !v.chrome.is_help_open()
+                            && !v.chrome.is_ocr_open()
                             && !v.chrome.is_exif_open()
                             && !v.chrome.is_context_menu_open()
                             && !v.chrome.is_more_open()
@@ -3979,6 +5135,40 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     }
                 }
                 let (dx, dy) = to_doc_coords(x, y);
+                // If an inline block editor is open and the user clicks outside it on the document,
+                // commit the current block first and refresh layout before hit-testing.
+                if commit_active_editor(hwnd, false) {
+                    super::md_editor::purge_events();
+                    STATE.with(|s| {
+                        if let Some(v) = s.borrow_mut().as_mut() {
+                            let dr = v.chrome.doc_rect();
+                            if dr.w > 0 && dr.h > 0 {
+                                let _ = v.shown.preview_mut().paint(dr.w, dr.h, &v.gdi);
+                            }
+                        }
+                    });
+                }
+                // In Markdown edit mode, a single click on a non-clickable block opens it directly.
+                if !hosted() && wparam.0 & (MK_CONTROL | MK_SHIFT) == 0 {
+                    let direct_target = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let v = s.as_mut()?;
+                        if !v.edit_mode
+                            || !can_edit_active(v)
+                            || v.shown.preview().document().kind() != "markdown"
+                        {
+                            return None;
+                        }
+                        if v.shown.preview_mut().clickable_at(dx, dy, &v.gdi) {
+                            return None;
+                        }
+                        v.shown.preview_mut().edit_hit_at(dx, dy, &v.gdi)
+                    });
+                    if let Some(target) = direct_target {
+                        open_editor_for_target(hwnd, target);
+                        return LRESULT(0);
+                    }
+                }
                 // Legacy Pin button in hosted mode: the same as P.
                 if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.preview().over_pin(dx, dy))) {
                     toggle_pin(hwnd);
@@ -4016,9 +5206,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let after_trail = v.shown.preview().document().subview_trail();
                         let subview_changed = after_trail != before_trail;
                         if subview_changed {
-                            v.file_size = active_file_size(v);
+                            v.shown.preview_mut().reset_wrap_state();
+                            sync_doc_meta(v);
                             if let Some(key) = v.shown.preview().document().view_key() {
                                 v.shown.preview_mut().set_mode(v.settings.view_mode(key));
+                            }
+                            if !v.bench && after_trail.len() > before_trail.len() && !in_archive_subview(v) {
+                                let ap = active_path(v);
+                                let kind = v.shown.preview().document().kind();
+                                if let Some(saved_y) = lookup_reading_pos(&ap, kind) {
+                                    v.shown.preview_mut().set_pending_scroll_y(saved_y);
+                                }
                             }
                         }
                         (repaint, subview_changed, !after_trail.is_empty())
@@ -4045,6 +5243,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_RBUTTONDOWN => {
+                if is_prompt_open() {
+                    return LRESULT(0);
+                }
                 if !hosted() {
                     let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
                     let (repaint, blurred_search) = STATE.with(|s| {
@@ -4052,6 +5253,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let Some(v) = s.as_mut() else { return (false, false) };
                         let mut rep = false;
                         let mut blurred = false;
+                        if v.chrome.close_ocr() {
+                            rep = true;
+                        }
                         if v.chrome.close_exif() {
                             rep = true;
                         }
@@ -4083,6 +5287,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
+                if is_prompt_open() {
+                    return LRESULT(0);
+                }
                 if !hosted() {
                     let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
                     let (opened, closed_help) = STATE.with(|s| {
@@ -4109,6 +5316,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_XBUTTONDOWN => {
+                if is_prompt_open() {
+                    return LRESULT(0);
+                }
                 // Mouse side Back button (XBUTTON1 = 1) navigates back out of drilled-in subviews.
                 if ((wparam.0 >> 16) & 0xFFFF) == 1 {
                     go_back_subview(hwnd);
@@ -4118,12 +5328,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             // The middle button moves the content in any Preview, over text and cells too.
             WM_MBUTTONDOWN => {
+                if is_prompt_open() {
+                    return LRESULT(0);
+                }
                 let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
                 if !hosted() {
                     let consumed = STATE.with(|s| {
                         let mut s = s.borrow_mut();
                         let Some(v) = s.as_mut() else { return false };
                         if v.chrome.close_help()
+                            || v.chrome.close_ocr()
                             || v.chrome.close_exif()
                             || v.chrome.close_context_menu()
                             || v.chrome.close_more_menu()
@@ -4152,7 +5366,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if !hosted() {
                     let on_chrome = STATE.with(|s| {
                         s.borrow().as_ref().is_some_and(|v| {
-                            v.chrome.is_help_open()
+                            v.chrome.is_prompt_open()
+                                || v.chrome.is_help_open()
+                                || v.chrome.is_ocr_open()
                                 || v.chrome.is_exif_open()
                                 || v.chrome.is_context_menu_open()
                                 || v.chrome.is_more_open()
@@ -4164,6 +5380,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     }
                 }
                 let (dx, dy) = to_doc_coords(x, y);
+                // Commit any open editor, drop stale queued events, and refresh layout BEFORE
+                // hit-testing so `edit_hit_at` always sees post-commit byte offsets.
+                if !hosted() && STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.editor.is_open())) {
+                    let committed = commit_active_editor(hwnd, false);
+                    super::md_editor::purge_events();
+                    if committed {
+                        STATE.with(|s| {
+                            if let Some(v) = s.borrow_mut().as_mut() {
+                                let dr = v.chrome.doc_rect();
+                                if dr.w > 0 && dr.h > 0 {
+                                    let _ = v.shown.preview_mut().paint(dr.w, dr.h, &v.gdi);
+                                }
+                            }
+                        });
+                    }
+                }
                 let (is_image, on_clickable, is_release_row) = STATE.with(|s| {
                     let mut s = s.borrow_mut();
                     let Some(v) = s.as_mut() else { return (false, false, false) };
@@ -4183,6 +5415,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if is_image {
                     toggle_view(hwnd);
                     return LRESULT(0);
+                }
+                // Double-clicking an editable Markdown block (or plain text) opens the native
+                // inline editor right at the clicked character!
+                if !hosted() {
+                    let edit_target = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let v = s.as_mut()?;
+                        if !can_edit_active(v) {
+                            return None;
+                        }
+                        v.shown.preview_mut().edit_hit_at(dx, dy, &v.gdi)
+                    });
+                    if let Some(target) = edit_target {
+                        open_editor_for_target(hwnd, target);
+                        return LRESULT(0);
+                    }
                 }
                 if STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|v| v.shown.preview_mut().double_click(dx, dy, &v.gdi))) {
                     let _ = InvalidateRect(hwnd, None, false);
@@ -4335,6 +5583,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == OCR_TIMEOUT_TIMER => {
+                let _ = KillTimer(hwnd, OCR_TIMEOUT_TIMER);
+                let was_running = STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let Some(v) = s.as_mut() else { return false };
+                    std::mem::replace(&mut v.ocr_running, false)
+                });
+                if was_running {
+                    show_toast(hwnd, "文字识别超时，请重试");
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wparam.0 == AUTOSCROLL_TIMER => {
                 let mut pt = windows::Win32::Foundation::POINT::default();
                 if GetCapture() == hwnd && GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
@@ -4467,6 +5727,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             // Preview while Explorer keeps the focus. Accumulates raw sub-notch deltas for
             // precision touchpads and high-resolution wheels.
             WM_MOUSEWHEEL => {
+                if is_prompt_open() {
+                    return LRESULT(0);
+                }
                 let delta = ((wparam.0 >> 16) as i16) as i32;
                 if delta != 0 {
                     let mut pt = windows::Win32::Foundation::POINT {
@@ -4476,6 +5739,39 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let _ = ScreenToClient(hwnd, &mut pt);
                     let ctrl = wparam.0 & MK_CONTROL != 0;
                     let shift = wparam.0 & MK_SHIFT != 0;
+
+                    if !hosted() {
+                        let modal_wheel = STATE.with(|s| {
+                            let mut s = s.borrow_mut();
+                            let Some(v) = s.as_mut() else { return None };
+                            let help_open = v.chrome.is_help_open();
+                            let ocr_open = !help_open && v.chrome.is_ocr_open();
+                            if !help_open && !ocr_open {
+                                return None;
+                            }
+                            if v.toc_wheel_accum != 0 && delta.signum() != v.toc_wheel_accum.signum() {
+                                v.toc_wheel_accum = 0;
+                            }
+                            let step = ((42.0 * v.shown.preview().viewport().scale).round() as i32).max(16);
+                            let total = v.toc_wheel_accum.saturating_add(delta.saturating_mul(step));
+                            let pixels = total / 120;
+                            v.toc_wheel_accum = total % 120;
+                            let moved = if pixels == 0 {
+                                false
+                            } else if help_open {
+                                v.chrome.scroll_help_pixels(-pixels)
+                            } else {
+                                v.chrome.scroll_ocr_pixels(-pixels)
+                            };
+                            Some(moved)
+                        });
+                        if let Some(moved) = modal_wheel {
+                            if moved {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return LRESULT(0);
+                        }
+                    }
 
                     if !hosted() && !ctrl && !shift {
                         let toc_handled = STATE.with(|s| {
@@ -4528,6 +5824,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         }
                     }
 
+                    let (old_sx, old_sy) = STATE.with(|s| {
+                        s.borrow().as_ref().map_or((0, 0), |v| {
+                            let vp = v.shown.preview().viewport();
+                            (vp.scroll_x, vp.scroll_y)
+                        })
+                    });
                     if shift {
                         // Shift+wheel scrolls sideways: away from the user (delta > 0) goes left.
                         let h_delta = -delta;
@@ -4544,6 +5846,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             pixels != 0 && v.shown.preview_mut().scroll_pixels_x(pixels)
                         });
                         if moved {
+                            sync_editor_after_scroll(hwnd, old_sx, old_sy);
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     } else if ctrl {
@@ -4575,6 +5878,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             pixels != 0 && v.shown.preview_mut().scroll_pixels_y(-pixels)
                         });
                         if moved {
+                            sync_editor_after_scroll(hwnd, old_sx, old_sy);
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     }
@@ -4583,6 +5887,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             // A tilt wheel or a touchpad's sideways swipe: positive is to the right.
             WM_MOUSEHWHEEL => {
+                if is_prompt_open() {
+                    return LRESULT(0);
+                }
+                if !hosted()
+                    && STATE.with(|s| {
+                        s.borrow()
+                            .as_ref()
+                            .is_some_and(|v| v.chrome.is_help_open() || v.chrome.is_ocr_open())
+                    })
+                {
+                    return LRESULT(0);
+                }
                 let delta = ((wparam.0 >> 16) as i16) as i32;
                 if delta != 0 {
                     let mut pt = windows::Win32::Foundation::POINT {
@@ -4613,6 +5929,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         }
                         return LRESULT(0);
                     }
+                    let (old_sx, old_sy) = STATE.with(|s| {
+                        s.borrow().as_ref().map_or((0, 0), |v| {
+                            let vp = v.shown.preview().viewport();
+                            (vp.scroll_x, vp.scroll_y)
+                        })
+                    });
                     let moved = STATE.with(|s| {
                         let mut s = s.borrow_mut();
                         let Some(v) = s.as_mut() else { return false };
@@ -4626,6 +5948,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         pixels != 0 && v.shown.preview_mut().scroll_pixels_x(pixels)
                     });
                     if moved {
+                        sync_editor_after_scroll(hwnd, old_sx, old_sy);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -4781,7 +6104,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             STATE.with(|s| {
                                 if let Some(v) = s.borrow_mut().as_mut() {
                                     let doc = v.shown.preview().document();
-                                    let should_reload = if plugin_route_changed {
+                                    let editing = v.shown.preview().edit_dirty() || v.editor.is_open();
+                                    let should_reload = if editing {
+                                        false
+                                    } else if plugin_route_changed {
                                         !v.hidden && !doc.in_subview()
                                     } else {
                                         !v.hidden
@@ -4796,8 +6122,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                         if let Some(key) = v.shown.preview().document().view_key() {
                                             v.shown.preview_mut().set_mode(v.settings.view_mode(key));
                                         }
-                                        v.file_size = active_file_size(v);
-                                        v.has_outline = v.shown.preview().outline().len() >= 2;
+                                        sync_doc_meta(v);
                                         if v.search_open {
                                             v.search_hits.clear();
                                             v.search_index = None;
@@ -4806,6 +6131,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                     }
                                 }
                             });
+                        }
+                        if !hosted() {
+                            apply_editor_theme_detached();
                         }
                         let _ = InvalidateRect(hwnd, None, false);
                         LRESULT(1)
@@ -5068,6 +6396,37 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         show_toast(hwnd, "当前目录没有可切换的相邻文件");
                         LRESULT(1)
                     }
+                    // Helper replied with offline Windows 11 OCR recognition result.
+                    Some((handover::OCR_IMAGE_READY, Some(data))) => {
+                        if let Some(ready) = handover::parse_ocr_image_ready(&data.to_string_lossy()) {
+                            let matched = STATE.with(|s| {
+                                let mut s = s.borrow_mut();
+                                let Some(v) = s.as_mut() else { return false };
+                                if v.hidden || !handover::same_file(&active_path(v), &ready.path) {
+                                    return false;
+                                }
+                                v.ocr_running = false;
+                                if ready.ok && !ready.text.trim().is_empty() {
+                                    v.chrome.open_ocr(ready.text.clone());
+                                }
+                                true
+                            });
+                            if matched {
+                                let _ = KillTimer(hwnd, OCR_TIMEOUT_TIMER);
+                                if !ready.ok {
+                                    show_toast(hwnd, ready.text);
+                                } else if ready.text.trim().is_empty() {
+                                    show_toast(hwnd, "图片中未识别到文字");
+                                } else {
+                                    show_toast(hwnd, "文字识别完成，点击「复制全部」即可复制");
+                                }
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            LRESULT(matched as isize)
+                        } else {
+                            LRESULT(0)
+                        }
+                    }
                     // Helper replied with friendly default app name for an extension.
                     Some((handover::DEFAULT_APP_REPLY, Some(data))) => {
                         if let Some((ext, name)) = handover::parse_default_app_reply(&data.to_string_lossy()) {
@@ -5095,9 +6454,29 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_FILE_CHANGED => {
-                // Saves come as bursts of writes: reload once they settle.
-                if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.reloads_on_change())) {
-                    SetTimer(hwnd, RELOAD_TIMER, RELOAD_SETTLE_MS, None);
+                // Saves come as bursts of writes: reload once they settle (unless QView itself
+                // just saved this file or the user is actively editing / holds unsaved edits).
+                let action = STATE.with(|s| {
+                    let s = s.borrow();
+                    let v = s.as_ref()?;
+                    let suppressed = v.suppress_watch_until.is_some_and(|t| Instant::now() < t);
+                    if !v.shown.reloads_on_change() || suppressed {
+                        return None;
+                    }
+                    if v.editor.is_open() || v.shown.preview().edit_dirty() {
+                        Some(false)
+                    } else {
+                        Some(true)
+                    }
+                });
+                match action {
+                    Some(true) => {
+                        SetTimer(hwnd, RELOAD_TIMER, RELOAD_SETTLE_MS, None);
+                    }
+                    Some(false) => {
+                        show_toast(hwnd, "文件已在外部更新，按 Ctrl+S 可处理冲突或按 F5 重载");
+                    }
+                    None => {}
                 }
                 LRESULT(0)
             }
@@ -5119,7 +6498,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_TIMER if wparam.0 == RELOAD_TIMER => {
                 let _ = KillTimer(hwnd, RELOAD_TIMER);
-                reload(hwnd);
+                let editing = STATE.with(|s| {
+                    s.borrow()
+                        .as_ref()
+                        .is_some_and(|v| v.editor.is_open() || v.shown.preview().edit_dirty())
+                });
+                if editing {
+                    show_toast(hwnd, "文件已在外部更新，按 Ctrl+S 可处理冲突或按 F5 重载");
+                } else {
+                    let _ = reload(hwnd);
+                }
                 LRESULT(0)
             }
             // A pinned window sits beside the user's work: when they leave it, hand its pages
@@ -5151,6 +6539,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_DPICHANGED => {
+                commit_active_editor(hwnd, false);
                 cancel_transition(hwnd);
                 let _ = KillTimer(hwnd, TOOLTIP_TIMER);
                 let scale = placement::dpi_changed(hwnd, wparam.0, lparam);
@@ -5303,6 +6692,15 @@ unsafe fn paint(hwnd: HWND) {
                     && doc.kind() != "folder"
                     && doc.kind() != "zip"
                     && v.file_size.is_some());
+            let supports_edit = can_edit_active(v);
+            let edit_dirty = supports_edit && (doc.edit_dirty() || v.editor_dirty);
+            let can_ocr = can_ocr_active(v);
+            let is_grid_selection = v.shown.preview().is_cell_selection();
+            let inline_edit_frame = if v.editor.is_open() && !v.editor.is_whole_doc() {
+                v.editor.current_frame_rect()
+            } else {
+                None
+            };
 
             let ctx = ChromeContext {
                 client_w,
@@ -5347,6 +6745,13 @@ unsafe fn paint(hwnd: HWND) {
                 image_checker: doc.image_checker(),
                 default_app,
                 now_ticks: GetTickCount(),
+                supports_edit,
+                edit_mode: v.edit_mode,
+                edit_dirty,
+                can_ocr,
+                ocr_running: v.ocr_running,
+                is_grid_selection,
+                inline_edit_frame,
             };
             let chrome_frame = v.chrome.build(&ctx, &v.gdi);
             let ui_bg = documents::theme::ui_colors().win_bg;

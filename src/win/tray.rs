@@ -40,6 +40,7 @@ const CMD_STARTUP: usize = 2;
 const CMD_SETTINGS: usize = 3;
 const CMD_EXIT: usize = 4;
 const CMD_DEBUG_LOG: usize = 5;
+const CMD_CLIPBOARD: usize = 6;
 /// Theme submenu: `CMD_THEME + Choice::code()`.
 const CMD_THEME: usize = 10;
 
@@ -242,11 +243,17 @@ pub fn machine_startup() -> Option<String> {
         .or_else(|| read_entry(HKEY_LOCAL_MACHINE, STARTUP_ENTRY_NAME))
 }
 
-/// Writes the machine-wide startup entry with `command`, or removes it. Needs an elevated
-/// administrator; the error is Windows' own (access denied otherwise).
+/// Writes the machine-wide startup entry with `command` (under `"QView"`, cleaning any
+/// legacy `"qlite"` entry), or removes both. Needs an elevated administrator; the error is
+/// Windows' own (access denied otherwise).
 pub fn set_machine_startup(command: Option<&str>) -> windows::core::Result<()> {
     match command {
-        Some(cmd) => write_named_entry(HKEY_LOCAL_MACHINE, STARTUP_ENTRY_NAME, Some(cmd)),
+        Some(cmd) => {
+            write_named_entry(HKEY_LOCAL_MACHINE, QVIEW_STARTUP_ENTRY, Some(cmd))?;
+            // Clean up legacy "qlite" entry so QView doesn't start twice at sign-in.
+            let _ = delete_entry(HKEY_LOCAL_MACHINE, STARTUP_ENTRY_NAME);
+            Ok(())
+        }
         None => {
             let r1 = delete_entry(HKEY_LOCAL_MACHINE, QVIEW_STARTUP_ENTRY);
             let r2 = delete_entry(HKEY_LOCAL_MACHINE, STARTUP_ENTRY_NAME);
@@ -402,6 +409,7 @@ unsafe fn show_menu(hwnd: HWND) {
         // Destroyed with `menu`.
         let _ = AppendMenuW(menu, MF_POPUP, themes.0 as usize, w!("外观主题"));
     }
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CLIPBOARD, w!("预览剪贴板 (Ctrl+Alt+Space)"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("自定义布局与设置..."));
     if super::debug::on() {
         let _ = AppendMenuW(menu, MF_STRING, CMD_DEBUG_LOG, w!("打开调试日志"));
@@ -423,6 +431,7 @@ unsafe fn show_menu(hwnd: HWND) {
                 send(Event::Tray(TrayCommand::StartWithWindows { on_now: startup_on(), exe }));
             }
         }
+        CMD_CLIPBOARD => send(Event::Tray(TrayCommand::PreviewClipboard)),
         CMD_SETTINGS => send(Event::Tray(TrayCommand::OpenSettings)),
         CMD_EXIT => send(Event::Tray(TrayCommand::Exit)),
         c if c >= CMD_THEME => {

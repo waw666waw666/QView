@@ -20,7 +20,7 @@ use super::media;
 use super::ooxml::{self, emu_px, on_off, Node, Package, PartError, Rel};
 use super::outline::OutlineItem;
 use super::show_all;
-use super::{Align, Color, Document, Format, Frame, Host, Measure, OpenContext, SearchHit, Selectable, Viewport};
+use super::{Align, Bitmap, Color, Document, Format, Frame, Host, Measure, OpenContext, SearchHit, Selectable, Viewport};
 
 pub const EXTENSIONS: &[&str] = &["docx", "docm", "dotx", "dotm"];
 
@@ -302,6 +302,10 @@ impl Document for WordHybridDoc {
 
     fn page_scroll(&self, vp: &Viewport, page: usize) -> Option<i32> {
         self.active().page_scroll(vp, page)
+    }
+
+    fn copy_page_image(&mut self, vp: &Viewport) -> Option<Bitmap> {
+        self.active_mut().copy_page_image(vp)
     }
 
     fn search(&mut self, query: &str, vp: &Viewport, measure: &dyn Measure) -> Vec<SearchHit> {

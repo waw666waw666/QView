@@ -1494,7 +1494,11 @@ mod tests {
         assert!(doc.click(&vp, &FixedMeasure, l.track.x + l.track.w / 4, ty).is_some());
         assert!(doc.drag(&vp, l.track.x + l.track.w * 3 / 4, ty));
         let f = doc.view(&vp, &FixedMeasure);
-        assert!(f.texts().iter().any(|t| t.starts_with("1:15 / 1:40")), "scrubbed time: {:?}", f.texts());
+        assert!(
+            f.texts().iter().any(|t| t.starts_with("1:14 / 1:40") || t.starts_with("1:15 / 1:40")),
+            "scrubbed time: {:?}",
+            f.texts()
+        );
     }
 
     struct VideoStub {

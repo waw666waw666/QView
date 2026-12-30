@@ -338,8 +338,8 @@ mod tests {
                 _ => None,
             })
             .expect("alpha");
-        // icon_w (18) + icon_gap (8) = 26 without any 16px empty arrow gutter.
-        assert_eq!(alpha_x - header_x, 26, "flat folder icons must sit flush with header");
+        // icon_w (20) + icon_gap (8) = 28 without any 16px empty arrow gutter.
+        assert_eq!(alpha_x - header_x, 28, "flat folder icons must sit flush with header");
 
         // Case-insensitive Ctrl+F search matches Report_2026.txt and highlights it.
         let hits = flat_doc.search("report", &vp, &FixedMeasure);
